@@ -6,7 +6,7 @@ export interface SmokeOptions {
 	installationId: number;
 	anchor: { number: number; title: string | null; isPullRequest?: boolean };
 	actor: string;
-	mode: "status" | "work";
+	mode: "status" | "work" | "review";
 	instructions: string;
 	baseUrl: string;
 	webhookSecret: string;
@@ -69,10 +69,17 @@ export function buildIssueCommentPayload(options: {
 }
 
 export function smokeCommand(options: {
-	mode: "status" | "work";
+	mode: "status" | "work" | "review";
 	instructions: string;
 }): string {
-	return options.mode === "status" ? "@pig status" : `@pig fix ${options.instructions}`;
+	switch (options.mode) {
+		case "status":
+			return "@pig status";
+		case "review":
+			return "@pig review";
+		case "work":
+			return `@pig fix ${options.instructions}`;
+	}
 }
 
 async function poll(

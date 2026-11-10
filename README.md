@@ -332,6 +332,7 @@ npm run doctor -- owner/name
 ```bash
 npm run smoke -- owner/name 7            # posts a signed @pig status delivery
 npm run smoke -- owner/name 7 --work     # posts @pig fix and opens a pull request
+npm run smoke -- owner/name 7 --review   # posts @pig review on pull request 7
 ```
 
 `smoke` starts the server in-process and posts a **signed** `issue_comment` delivery to `/api/github/webhooks` — the same shape GitHub sends — then waits for the job. That exercises signature verification, planning, admission, authorization, the job task, and GitHub output without waiting for a real webhook delivery. Use the number of an existing issue or pull request; `--actor=<login>` defaults to the installation account.

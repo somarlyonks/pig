@@ -70,6 +70,21 @@ test("a synthetic work delivery on a pull request targets its head branch", () =
 	assert.equal(request.source.type, "pull_request");
 });
 
+test("a synthetic review delivery plans a manual review on a pull request", () => {
+	const plan = planWebhook(
+		"issue_comment",
+		payload({ body: smokeCommand({ mode: "review", instructions: "" }), isPullRequest: true }),
+		"pig",
+		NOW,
+	);
+	assert.equal(plan.kind, "admit");
+	if (plan.kind !== "admit") return;
+	assert.equal(plan.admission.jobKind, "review");
+	const request = plan.admission.request;
+	assert.equal(request.kind, "review");
+	assert.equal(request.kind === "review" ? request.auto : null, false);
+});
+
 test("the smoke delivery carries a signature GitHub would accept", () => {
 	const body = JSON.stringify(payload());
 	const signature = signWebhookPayload("secret", body);

@@ -12,18 +12,22 @@ interface Args {
 	repo: string | null;
 	anchor: number | null;
 	actor: string | null;
-	mode: "status" | "work";
+	mode: "status" | "work" | "review";
 	instructions: string;
 }
 
 function parseArgs(argv: string[]): Args {
 	const positional: string[] = [];
 	let actor: string | null = null;
-	let mode: "status" | "work" = "status";
+	let mode: "status" | "work" | "review" = "status";
 	let instructions = "Add a file proving PiG can open a pull request.";
 	for (const argument of argv) {
 		if (argument === "--work") {
 			mode = "work";
+			continue;
+		}
+		if (argument === "--review") {
+			mode = "review";
 			continue;
 		}
 		if (argument.startsWith("--actor=")) {
@@ -46,7 +50,7 @@ async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2));
 	if (!args.repo || args.anchor === null) {
 		process.stderr.write(
-			"Usage: npm run smoke -- owner/name <issue-or-pr-number> [--work] [--actor=login] [--instructions=text]\n",
+			"Usage: npm run smoke -- owner/name <issue-or-pr-number> [--work|--review] [--actor=login] [--instructions=text]\n",
 		);
 		process.exit(2);
 	}
@@ -69,8 +73,18 @@ async function main(): Promise<void> {
 	}
 
 	const anchor = await readAnchor(octokit, args.repo, args.anchor);
+	if (args.mode === "review" && !anchor.isPullRequest) {
+		process.stderr.write(`✗ --review needs a pull request number, and #${args.anchor} is an issue\n`);
+		process.exit(2);
+	}
+	const command =
+		args.mode === "status"
+			? "@pig status"
+			: args.mode === "review"
+				? "@pig review"
+				: "@pig fix …";
 	process.stdout.write(
-		`PiG smoke run\n  repo: ${args.repo} (default ${repoInfo.defaultBranch})\n  anchor: #${anchor.number} ${anchor.title ?? ""}\n  actor: ${actor}\n  command: ${args.mode === "status" ? "@pig status" : "@pig fix …"}\n\n`,
+		`PiG smoke run\n  repo: ${args.repo} (default ${repoInfo.defaultBranch})\n  anchor: #${anchor.number} ${anchor.title ?? ""}\n  actor: ${actor}\n  command: ${command}\n\n`,
 	);
 
 	const app = await openPigApp(config, logger);
