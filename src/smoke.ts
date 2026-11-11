@@ -10,6 +10,7 @@ export interface SmokeOptions {
 	instructions: string;
 	baseUrl: string;
 	webhookSecret: string;
+	appSlug: string;
 	getJob(id: string): Promise<JobDetail | null>;
 	fetch?: typeof fetch;
 	now?: () => number;
@@ -71,14 +72,16 @@ export function buildIssueCommentPayload(options: {
 export function smokeCommand(options: {
 	mode: "status" | "work" | "review";
 	instructions: string;
+	appSlug?: string;
 }): string {
+	const mention = `@${options.appSlug ?? "pig"}`;
 	switch (options.mode) {
 		case "status":
-			return "@pig status";
+			return `${mention} status`;
 		case "review":
-			return "@pig review";
+			return `${mention} review`;
 		case "work":
-			return `@pig fix ${options.instructions}`;
+			return `${mention} fix ${options.instructions}`;
 	}
 }
 
@@ -111,7 +114,11 @@ export async function runSmoke(options: SmokeOptions): Promise<SmokeReport> {
 		number: options.anchor.number,
 		title: options.anchor.title,
 		actor: options.actor,
-		body: smokeCommand({ mode: options.mode, instructions: options.instructions }),
+		body: smokeCommand({
+			mode: options.mode,
+			instructions: options.instructions,
+			appSlug: options.appSlug,
+		}),
 		commentId: now(),
 		isPullRequest: options.anchor.isPullRequest === true,
 		now: now(),

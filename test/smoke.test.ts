@@ -93,6 +93,18 @@ test("the smoke delivery carries a signature GitHub would accept", () => {
 	assert.equal(verifyWebhookSignature("other", Buffer.from(body, "utf8"), signature), false);
 });
 
+test("the smoke command follows the configured app slug", () => {
+	assert.equal(
+		smokeCommand({ mode: "status", instructions: "", appSlug: "pig-durable" }),
+		"@pig-durable status",
+	);
+	assert.equal(
+		smokeCommand({ mode: "work", instructions: "Add x", appSlug: "pd" }),
+		"@pd fix Add x",
+	);
+	assert.equal(smokeCommand({ mode: "review", instructions: "", appSlug: "pd" }), "@pd review");
+});
+
 test("the synthetic payload is a plain bot-safe comment", () => {
 	const record = payload();
 	const comment = record.comment as { user: { type: string } };
@@ -199,6 +211,7 @@ test("posts a signed delivery to the real server and reads the job back", async 
 			instructions: "Add smoke.txt",
 			baseUrl: `http://127.0.0.1:${port}`,
 			webhookSecret: "secret",
+			appSlug: "pig",
 			getJob: async () => detail,
 			now: () => NOW,
 		});

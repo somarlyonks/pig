@@ -6,7 +6,7 @@ import { createGitHubClients } from "./github/app.ts";
 import { fetchRepository, splitRepository } from "./github/repo.ts";
 import { createLogger } from "./logger.ts";
 import { startHttpServer } from "./server.ts";
-import { runSmoke } from "./smoke.ts";
+import { runSmoke, smokeCommand } from "./smoke.ts";
 
 interface Args {
 	repo: string | null;
@@ -77,12 +77,11 @@ async function main(): Promise<void> {
 		process.stderr.write(`✗ --review needs a pull request number, and #${args.anchor} is an issue\n`);
 		process.exit(2);
 	}
-	const command =
-		args.mode === "status"
-			? "@pig status"
-			: args.mode === "review"
-				? "@pig review"
-				: "@pig fix …";
+	const command = smokeCommand({
+		mode: args.mode,
+		instructions: args.instructions,
+		appSlug: config.appSlug,
+	});
 	process.stdout.write(
 		`PiG smoke run\n  repo: ${args.repo} (default ${repoInfo.defaultBranch})\n  anchor: #${anchor.number} ${anchor.title ?? ""}\n  actor: ${actor}\n  command: ${command}\n\n`,
 	);
@@ -106,6 +105,7 @@ async function main(): Promise<void> {
 			instructions: args.instructions,
 			baseUrl: `http://127.0.0.1:${port}`,
 			webhookSecret: config.webhookSecret,
+			appSlug: config.appSlug,
 			getJob: (id) => app.getJob(id),
 		});
 		process.stdout.write(`✓ job ${report.jobId}: ${report.status}\n`);
