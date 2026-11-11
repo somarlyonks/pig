@@ -198,3 +198,13 @@ test("runs a durable conversation and returns the assistant answer", async () =>
 		rmSync(workspace, { recursive: true, force: true });
 	}
 });
+
+test("the model runtime registers the built-in providers", async () => {
+	const { createModelRuntime } = await import("../src/durable/models.ts");
+	const models = createModelRuntime();
+	assert.ok(
+		models.getProviders().length > 10,
+		"a real deployment needs the built-in provider catalog, not an empty registry",
+	);
+	assert.ok(models.getModels().length > 0);
+});

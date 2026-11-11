@@ -7,7 +7,6 @@ import {
 	type Storage,
 	type Wake,
 } from "@earendil-works/pi-durable";
-import { createModels } from "@earendil-works/pi-ai/models";
 import type { AppConfig } from "../config.ts";
 import type { GitHubClients } from "../github/app.ts";
 import { RepoConfigLoader } from "../github/repo-config.ts";
@@ -29,6 +28,7 @@ import {
 	listJobsForRepo,
 } from "./inspect.ts";
 import { createJobTask } from "./job-task.ts";
+import { createModelRuntime } from "./models.ts";
 import type { RemoteRunnerClient } from "./remote-runner.ts";
 import { createRemoteReviewTools, createRemoteWorkTools } from "./remote-tools.ts";
 import { RemoteJobWorkspace } from "./remote-workspace.ts";
@@ -69,7 +69,7 @@ export async function createCloudflareCodingRuntime(
 ): Promise<CloudflareCodingRuntime> {
 	const { config, logger } = options;
 	const registry = createRegistry();
-	const models = createModels();
+	const models = createModelRuntime();
 	const remoteUrlForRepo =
 		options.remoteUrlForRepo ?? ((repo: string) => `https://github.com/${repo}.git`);
 	const workTools = createRemoteWorkTools(options.runner);
