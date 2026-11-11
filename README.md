@@ -327,6 +327,8 @@ Two commands answer "will the bot work on this repository?" before you rely on G
 npm run doctor -- owner/name
 ```
 
+`doctor` also compares `PIG_APP_SLUG` with the app's real slug, because a mismatch silently breaks mentions and bot self-detection.
+
 `doctor` checks the App credentials, the declared and *granted* installation permissions (the usual failure is a missing `issues: write` or `pull_requests: write`), whether PiG is installed on that repository, that the repository is readable, whether `.pig.yml` exists, and that a model and webhook secret are configured. It exits non-zero on any failure.
 
 ```bash

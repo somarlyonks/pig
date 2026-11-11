@@ -53,6 +53,19 @@ async function checkApp(options: DoctorOptions, checks: Check[]): Promise<void> 
 			title: "app credentials",
 			detail: `authenticated as ${app.slug ?? "unknown"}`,
 		});
+		if (app.slug && app.slug !== options.config.appSlug) {
+			checks.push({
+				level: "fail",
+				title: "app slug",
+				detail: `PIG_APP_SLUG is "${options.config.appSlug}" but the app's slug is "${app.slug}". Mentions, bot self-detection, and duplicate-review detection all depend on it; set PIG_APP_SLUG=${app.slug}`,
+			});
+		} else if (app.slug) {
+			checks.push({
+				level: "ok",
+				title: "app slug",
+				detail: `mentions use @${app.slug}`,
+			});
+		}
 		const permissions = app.permissions ?? {};
 		const configured = REQUIRED_PERMISSIONS.filter(
 			(requirement) => permissions[requirement.name] !== undefined,
