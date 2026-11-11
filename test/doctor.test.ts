@@ -125,6 +125,17 @@ test("fails when PIG_APP_SLUG does not match the app's real slug", async () => {
 	assert.match(failures[0]?.detail ?? "", /Mentions, bot self-detection/);
 });
 
+test("warns about permissions PiG never uses", async () => {
+	const checks = await runDoctor(
+		options({ granted: { ...GOOD_PERMISSIONS, administration: "admin", secrets: "write" } }),
+	);
+	const excess = checks.find((check) => check.title.startsWith("excess permissions"));
+	assert.equal(excess?.level, "warn");
+	assert.match(excess?.detail ?? "", /administration/);
+	assert.match(excess?.detail ?? "", /reduce them/);
+	assert.deepEqual(failedChecks(checks), []);
+});
+
 test("fails when the installation is missing a required permission", async () => {
 	const checks = await runDoctor(
 		options({

@@ -10,11 +10,14 @@ export interface GitHubClients {
 
 function octokitLogger(logger: Logger | undefined) {
 	if (!logger) return undefined;
+	// Octokit logs every non-2xx response, including the 404 for an absent
+	// .pig.yml. PiG reports the failures that matter with job context, so the
+	// request-level noise belongs at debug.
 	return {
 		debug: (message: string) => logger.debug(message),
 		info: (message: string) => logger.debug(message),
 		warn: (message: string) => logger.debug(message),
-		error: (message: string) => logger.warn(message),
+		error: (message: string) => logger.debug(message),
 	};
 }
 

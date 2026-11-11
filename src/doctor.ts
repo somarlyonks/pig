@@ -21,6 +21,21 @@ const REQUIRED_PERMISSIONS: { name: string; level: string; why: string }[] = [
 
 const WRITE = new Set(["write", "admin"]);
 
+/** Permissions PiG never uses; holding them only widens the blast radius. */
+const EXCESS_PERMISSIONS = [
+	"administration",
+	"secrets",
+	"actions",
+	"workflows",
+	"packages",
+	"pages",
+	"deployments",
+	"codespaces",
+	"environments",
+	"security_events",
+	"organization_administration",
+];
+
 function permissionSatisfied(granted: string | undefined, required: string): boolean {
 	if (!granted) return false;
 	if (required === "read") return granted === "read" || WRITE.has(granted);
@@ -171,6 +186,16 @@ async function checkRepository(
 	const missing = REQUIRED_PERMISSIONS.filter(
 		(requirement) => !permissionSatisfied(granted[requirement.name], requirement.level),
 	);
+	const excess = EXCESS_PERMISSIONS.filter(
+		(name) => granted[name] !== undefined && granted[name] !== "read",
+	);
+	if (excess.length > 0) {
+		checks.push({
+			level: "warn",
+			title: `excess permissions for ${repo}`,
+			detail: `PiG never uses ${excess.join(", ")}; reduce them in the App settings`,
+		});
+	}
 	if (missing.length === 0) {
 		checks.push({
 			level: "ok",
