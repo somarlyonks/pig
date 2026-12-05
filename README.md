@@ -157,6 +157,24 @@ It has two modes:
 - **Orchestration only** — without a coding runner, control and release jobs work. Manual work/review commands become a control notice, automatic reviews are ignored, and no model calls are made.
 - **Full** — with a coding runner configured, work and review also run. The Durable Object owns state, orchestration, model calls, and GitHub output; a separate trusted Node **runner** executes the checkout, files, shell, and Git. This is the state/execution split from Pi Durable.
 
+### Custom domain
+
+The default deployment answers on `https://<worker>.<account-subdomain>.workers.dev`. To serve it from your own zone instead, either add a Custom Domain to `wrangler.jsonc` (it creates the DNS record and certificate for you):
+
+```jsonc
+"routes": [{ "pattern": "pig.example.com", "custom_domain": true }],
+```
+
+or attach it to the deployed Worker without touching the repository:
+
+```bash
+curl -X PUT "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT/workers/domains" \
+  -H "authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "content-type: application/json" \
+  -d '{"environment":"production","hostname":"pig.example.com","service":"pig","zone_id":"<zone>"}'
+```
+
+Then set the App's webhook URL to `https://pig.example.com/api/github/webhooks`. The `workers.dev` hostname keeps working, so you can switch the App over and back without downtime.
+
 ### Private key format
 
 GitHub issues App private keys as **PKCS#1** (`-----BEGIN RSA PRIVATE KEY-----`). The Workers runtime signs with WebCrypto, which only accepts **PKCS#8**. PiG converts the key at startup, so the downloaded `.pem` can be used as-is on every host; no `openssl pkcs8` step is needed. If you would rather convert it yourself:

@@ -13,6 +13,9 @@
 			"new_sqlite_classes": ["RepoDurableObject"]
 		}
 	],
+	// Optional: serve the Worker from your own zone. A Custom Domain also creates
+	// the DNS record and certificate. Deployment-specific, so replace or remove.
+	// "routes": [{ "pattern": "pig.example.com", "custom_domain": true }],
 	"vars": {
 		"PIG_APP_SLUG": "pig",
 		"PIG_TABLE_PREFIX": "pig_"
