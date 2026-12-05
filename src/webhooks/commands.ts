@@ -21,8 +21,17 @@ function escapeRegExp(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/**
+ * GitHub never renders `@<slug>` as a mention: the account is `<slug>[bot]`,
+ * and its markdown tokenizer rejects the brackets. People still write
+ * `@<slug>[bot]` to be explicit, so both forms reach the parser and the
+ * trailing `[bot]` is consumed instead of becoming the command word.
+ */
 export function findMention(body: string, appSlug: string): { index: number; length: number } | null {
-	const pattern = new RegExp(`(?:^|\\s)(?:@|/)${escapeRegExp(appSlug)}\\b`, "i");
+	const pattern = new RegExp(
+		`(?:^|\\s)(?:@|/)${escapeRegExp(appSlug)}(?:\\[bot\\])?(?![\\w-])`,
+		"i",
+	);
 	const match = pattern.exec(body);
 	if (!match) return null;
 	return { index: match.index, length: match[0].length };

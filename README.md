@@ -221,6 +221,8 @@ The Node host below remains the simplest full-featured single-process deployment
 
 ## Commands
 
+`@pig` mentions never render as a blue GitHub mention, and that is normal: the account is `pig[bot]`, and GitHub's markdown accepts neither `@pig` (no such user) nor `@pig[bot]` (brackets break the token). PiG parses the text itself, so `@pig`, `@pig[bot]`, and `/pig` all work the same way. Every other comment-driven bot behaves identically.
+
 | Command | Behavior |
 | --- | --- |
 | `@pig <instructions>` | Work request. On an issue: open a PR. On a PR: push a fix to its branch. |

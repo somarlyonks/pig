@@ -5,6 +5,14 @@ description: Use when changing GitHub webhook planning, permission checks, work/
 
 # PiG GitHub + Git safety
 
+## Mention parsing
+
+`findMention` (`src/webhooks/commands.ts`) matches `@slug`, `@slug[bot]`, and `/slug`.
+
+- GitHub renders none of them as a mention link: the account is `slug[bot]`, and its markdown tokenizer accepts neither the bare slug (no such user) nor the brackets.
+- The trailing `[bot]` is consumed as part of the mention, so `@slug[bot] status` is a status command rather than a work request with instructions `[bot] status`.
+- A negative lookahead prevents a shorter slug from matching a longer one: with slug `pig`, `@pig-durable status` must not match.
+
 ## GitHub App contract
 
 Required repository permissions:

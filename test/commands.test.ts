@@ -79,3 +79,26 @@ test("parses release targets and flags", () => {
 test("returns null when the app is not mentioned", () => {
 	assert.equal(parseMentionCommand("looks good to me", "pig"), null);
 });
+
+test("accepts the bot-style mention @slug[bot]", () => {
+	const status = parseMentionCommand("@pig[bot] status", "pig");
+	assert.deepEqual(status, { kind: "status" });
+	const review = parseMentionCommand("@pig[bot] review focus on tests", "pig");
+	assert.deepEqual(review, { kind: "review", focus: "focus on tests" });
+	const work = parseMentionCommand("@pig[bot] add tests", "pig");
+	assert.deepEqual(work, { kind: "work", instructions: "add tests" });
+});
+
+test("does not treat a longer slug as a mention of a shorter one", () => {
+	// "@pig" must not match inside "@pig-durable": the command word would become
+	// "-durable status" and turn into a work request.
+	assert.equal(parseMentionCommand("@pig-durable status", "pig"), null);
+	assert.equal(parseMentionCommand("@pig-durable[bot] status", "pig"), null);
+	assert.deepEqual(parseMentionCommand("@pig-durable status", "pig-durable"), { kind: "status" });
+});
+
+test("mention length covers the [bot] suffix", () => {
+	const mention = findMention("@pig[bot] status", "pig");
+	assert.ok(mention);
+	assert.equal("@pig[bot] status".slice(mention.index + mention.length).trim(), "status");
+});

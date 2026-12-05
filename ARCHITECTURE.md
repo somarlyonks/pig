@@ -28,7 +28,7 @@ Users interact by commenting on an issue or pull request:
 | `@pig cancel` | Cancel queued/waiting/sleeping jobs and stop the running job |
 | `@pig help` | Show usage |
 
-`/pig` is accepted as an alias for `@pig`. Commands are case-insensitive. A bare `@pig` shows help. Review and release flags: `--draft`, `--prerelease`.
+`/pig` is accepted as an alias for `@pig`, and the bot-style form `@pig[bot]` is accepted too. GitHub does not link any of these: the app's account is `pig[bot]` and its markdown mention token rejects both the bare slug and the brackets. PiG matches the text itself, so the missing link never affects delivery. Commands are case-insensitive. A bare `@pig` shows help. Review and release flags: `--draft`, `--prerelease`.
 
 Automatic behavior:
 
