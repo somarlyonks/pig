@@ -157,6 +157,14 @@ It has two modes:
 - **Orchestration only** — without a coding runner, control and release jobs work. Manual work/review commands become a control notice, automatic reviews are ignored, and no model calls are made.
 - **Full** — with a coding runner configured, work and review also run. The Durable Object owns state, orchestration, model calls, and GitHub output; a separate trusted Node **runner** executes the checkout, files, shell, and Git. This is the state/execution split from Pi Durable.
 
+### Private key format
+
+GitHub issues App private keys as **PKCS#1** (`-----BEGIN RSA PRIVATE KEY-----`). The Workers runtime signs with WebCrypto, which only accepts **PKCS#8**. PiG converts the key at startup, so the downloaded `.pem` can be used as-is on every host; no `openssl pkcs8` step is needed. If you would rather convert it yourself:
+
+```bash
+openssl pkcs8 -topk8 -inform PEM -outform PEM -nocrypt -in github-app.pem -out github-app-pkcs8.pem
+```
+
 ### Full mode setup
 
 Start a runner somewhere with Git, a persistent workspace volume, and outbound access to GitHub and your Worker:
@@ -206,7 +214,12 @@ Admin routes require `PIG_ADMIN_TOKEN` and a repository, because state is partit
 ```text
 GET /api/jobs?repo=owner/name&limit=20
 GET /api/jobs/<id>?repo=owner/name
+GET /api/jobs?repo=owner/name&dispatchKey=<key>
 ```
+
+`repo` is required even for the dispatch-key lookup: the Worker cannot find the Durable Object that holds the record without it.
+
+A Worker without `PIG_RUNNER_URL` and `PIG_RUNNER_TOKEN` runs as an orchestration host: control and release commands work, and a work or review command becomes a notice job that explains it needs a coding execution backend. Such a downgraded command stays resolvable by its dispatch key.
 
 Limitations:
 

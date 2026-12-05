@@ -159,13 +159,19 @@ export async function findJobByCommandKey(
 	taskName: string,
 	idempotencyKey: string,
 ): Promise<JobDetail | null> {
-	const command = await harness.snapshot(
-		CommandDoc,
-		commandDocKey(idempotencyKey),
-		BACKGROUND_CONTEXT,
-	);
-	if (!command || command.taskId === 0) return null;
-	return getJobDetail(harness, taskName, String(command.taskId));
+	// A host that cannot run the command admits a notice under a derived key.
+	// Both must be found, or a dispatch whose outcome was downgraded looks lost.
+	for (const key of [idempotencyKey, `${idempotencyKey}:unsupported`]) {
+		const command = await harness.snapshot(
+			CommandDoc,
+			commandDocKey(key),
+			BACKGROUND_CONTEXT,
+		);
+		if (!command || command.taskId === 0) continue;
+		const detail = await getJobDetail(harness, taskName, String(command.taskId));
+		if (detail) return detail;
+	}
+	return null;
 }
 
 export async function cancelJobsForRepo(

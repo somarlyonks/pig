@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { normalizePrivateKey } from "./github/private-key.ts";
 import { isLogLevel, type LogLevel } from "./logger.ts";
 
 export interface ConsoleSessionConfig {
@@ -49,13 +50,13 @@ function readPositiveInteger(env: NodeJS.ProcessEnv, name: string, fallback: num
 function loadPrivateKey(env: NodeJS.ProcessEnv): string {
 	const inline = env.PIG_GITHUB_PRIVATE_KEY?.trim();
 	if (inline) {
-		return inline.replace(/\\n/g, "\n");
+		return normalizePrivateKey(inline.replace(/\\n/g, "\n"));
 	}
 	const path = env.PIG_GITHUB_PRIVATE_KEY_PATH?.trim();
 	if (!path) {
 		throw new Error("Set PIG_GITHUB_PRIVATE_KEY or PIG_GITHUB_PRIVATE_KEY_PATH");
 	}
-	return readFileSync(resolve(path), "utf8");
+	return normalizePrivateKey(readFileSync(resolve(path), "utf8"));
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {

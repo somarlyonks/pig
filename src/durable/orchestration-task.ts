@@ -20,7 +20,7 @@ import type { JobRequest } from "../jobs/types.ts";
 import type { Logger } from "../logger.ts";
 import type { RepoConfig } from "../repo-config.ts";
 import { assertAuthorized } from "./authorization.ts";
-import { JobDoc, appendEvent } from "./docs.ts";
+import { JobDoc, appendEvent, type JobDocValue } from "./docs.ts";
 import {
 	ackText,
 	backoffForAttempt,
@@ -60,19 +60,52 @@ interface PreparedJob {
 	repoConfig: RepoConfig;
 }
 
+function progressIssueNumber(
+	request: JobRequest,
+	checkpoint: JsonValue | null,
+): number | null {
+	const source = request.source;
+	if (source.type === "issue" || source.type === "pull_request") return source.number;
+	if (source.type === "generated") {
+		const record = checkpoint as { anchorNumber?: unknown } | null;
+		return typeof record?.anchorNumber === "number" ? record.anchorNumber : null;
+	}
+	return null;
+}
+
+async function deliverOutcome(
+	deps: OrchestrationTaskDeps,
+	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
+	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	context: Context,
+	progress: ProgressComment,
+	text: string,
+): Promise<void> {
+	// A repository-scoped command has no GitHub thread to answer in, so the
+	// answer belongs on the job record where the console reads it back.
+	const delivered = await progress.update(text);
+	if (delivered) return;
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+		doc.reply = text.slice(0, 20_000);
+		doc.updatedAt = runtime.now();
+		return undefined;
+	}, context);
+}
+
 function createProgress(
 	deps: OrchestrationTaskDeps,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
-	progressCommentId: number | null,
+	jobDoc: JobDocValue,
 ): ProgressComment {
 	const { owner, name } = splitRepository(task.input.repo);
 	return new ProgressComment({
 		octokit: deps.clients.installation(task.input.installationId),
 		repoInfo: { owner, name },
-		issueNumber: task.input.request.source.number,
-		initialId: progressCommentId,
+		issueNumber: progressIssueNumber(task.input.request, jobDoc.checkpoint),
+		initialId: jobDoc.progressCommentId,
 		logger: deps.logger,
 		onCreated: async (id) => {
 			await runtime.commit(async (tx) => {
@@ -270,7 +303,7 @@ async function runPhase(
 	}, context);
 
 	const jobDoc = await readJobDoc(deps.harness, task.id, context);
-	const progress = createProgress(deps, task, runtime, context, jobDoc.progressCommentId);
+	const progress = createProgress(deps, task, runtime, context, jobDoc);
 	let prepared: PreparedJob | null = null;
 	try {
 		prepared = await prepareJob(deps, task, progress);
@@ -278,7 +311,7 @@ async function runPhase(
 		const outcome = await runHandler(task.input.request, jobContext);
 		if (runtime.signal.aborted) return;
 		if (outcome.comment !== null) {
-			await progress.update(outcome.comment);
+			await deliverOutcome(deps, task, runtime, context, progress, outcome.comment);
 		}
 		const result: JobTaskResult = {
 			summary: outcome.summary,
@@ -316,7 +349,7 @@ async function abortPhase(
 	const input = task.input;
 	const jobDoc = await readJobDoc(deps.harness, task.id, context);
 	try {
-		const progress = createProgress(deps, task, runtime, context, jobDoc.progressCommentId);
+		const progress = createProgress(deps, task, runtime, context, jobDoc);
 		if (shouldReportFailure(input.request)) {
 			await progress.update("PiG cancelled this job.");
 		}

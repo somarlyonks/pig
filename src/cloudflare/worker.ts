@@ -80,7 +80,13 @@ async function handleAdmin(request: Request, env: CloudflareEnv, url: URL): Prom
 	}
 	const repo = url.searchParams.get("repo");
 	if (!repo) {
-		return json({ error: "repo query parameter is required" }, 400);
+		return json(
+			{
+				error:
+					"repo query parameter is required: Cloudflare state is partitioned per repository, so it is also needed with dispatchKey",
+			},
+			400,
+		);
 	}
 	const stub = stubFor(env, repo);
 	const dispatchKey = url.searchParams.get("dispatchKey");

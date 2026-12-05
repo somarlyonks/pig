@@ -252,6 +252,7 @@ PiG has one durable job model and two hosts.
 
 - A Worker verifies webhooks with WebCrypto and routes each repository to its own Durable Object.
 - The Durable Object owns `pi-durable` SQLite storage and the `pig.job` task. It hibernates while idle and uses its alarm to wake for stored task deadlines and in-flight work.
+- It converts a PKCS#1 App key to PKCS#8 at startup, because the Workers runtime signs with WebCrypto, which accepts only PKCS#8.
 - Without a coding runner, it runs as an **orchestration host**: control and release jobs work, manual work/review commands become a notice, automatic reviews are ignored, and no model calls are made.
 - With `PIG_RUNNER_URL` and `PIG_RUNNER_TOKEN`, it runs in **full mode**: work and review jobs run with the same handlers as the Node host. The Durable Object owns state, orchestration, model calls, reviews, releases, progress comments, and GitHub output. Agent file/shell/Git tools execute on the runner through a remote workspace.
 - State and admin listing are partitioned per repository. One repository is one Durable Object and one storage owner.

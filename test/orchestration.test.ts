@@ -40,12 +40,17 @@ interface FakeState {
 
 function fakeOctokit(state: FakeState): Octokit {
 	return {
-		request: async () => ({
-			data: {
-				token: "fake",
-				expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
-			},
-		}),
+		request: async (route: string) => {
+			if (route === "GET /repos/{owner}/{repo}/installation") {
+				return { data: { id: 42 } };
+			}
+			return {
+				data: {
+					token: "fake",
+					expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+				},
+			};
+		},
 		repos: {
 			get: async () => {
 				if (state.repoFailure !== null) throw httpError(state.repoFailure);
@@ -231,6 +236,62 @@ test("projects sleeping tasks onto the next alarm", async () => {
 		}
 		assert.ok(alarm !== undefined);
 		assert.ok(alarm! > now);
+	} finally {
+		await app.runtime.shutdown();
+	}
+});
+
+test("answers a repository-scoped console command on the job record", async () => {
+	{
+		const app = await setup();
+		try {
+			const result = await app.runtime.dispatch({
+				capability: "pig.status",
+				params: { repo: "acme/app" },
+				dispatchKey: "orch-reply-1",
+				actor: "alice",
+				receivedAt: Date.now(),
+				notAfter: null,
+			});
+			assert.equal(result.status, 202);
+			const jobId = String(result.body.jobId);
+			const deadline = Date.now() + 10_000;
+			let detail = null;
+			while (Date.now() < deadline) {
+				detail = await app.runtime.getJob(jobId, "acme/app");
+				if (detail && detail.job.status !== "queued" && detail.job.status !== "running") break;
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			assert.equal(detail?.job.status, "succeeded");
+			assert.match(detail?.reply ?? "", /PiG status/);
+		} finally {
+			await app.runtime.shutdown();
+		}
+	}
+});
+
+test("a downgraded notice is still found by its dispatch key", async () => {
+	const app = await setup();
+	try {
+		const result = await app.runtime.dispatch({
+			capability: "pig.work",
+			params: { repo: "acme/app", instructions: "Add a file" },
+			dispatchKey: "orch-notice-1",
+			actor: "alice",
+			receivedAt: Date.now(),
+			notAfter: null,
+		});
+		assert.equal(result.status, 202);
+		let found = null;
+		const deadline = Date.now() + 10_000;
+		while (Date.now() < deadline) {
+			found = await app.runtime.getJobByCommandKey("dispatch:orch-notice-1");
+			if (found && found.job.status === "succeeded") break;
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		assert.ok(found, "the console must be able to resolve what its dispatch created");
+		assert.equal(found.job.kind, "control");
+		assert.equal(found.job.status, "succeeded");
 	} finally {
 		await app.runtime.shutdown();
 	}
