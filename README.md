@@ -1,12 +1,11 @@
 # PiG
 
-**Pi-durable In GitHub.** A durable GitHub App that makes pull requests, reviews code, and manages releases with [Pi](https://pi.dev), built on [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi/tree/main/packages/durable).
+**Pi-durable In GitHub.** A durable GitHub App that makes pull requests and reviews code with [Pi](https://pi.dev), built on [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi/tree/main/packages/durable).
 
 Comment `@pig` on an issue or pull request. PiG admits a durable task, runs a durable Pi conversation in a throwaway checkout, and reports back on GitHub:
 
 - **Work** — implement an issue and open a PR, or push a fix to the current PR branch.
 - **Review** — post a structured review with inline findings on the changed lines.
-- **Release** — infer or choose a version, tag the default branch, and publish grouped release notes.
 - **Status / Cancel** — inspect or stop the repository's jobs.
 
 Jobs, conversations, tool calls, checkpoints, and admission records live in `pi-durable` storage. If the process stops mid-run, reopening the same SQLite file resumes the workflow and the agent run from its last durable checkpoint. See [ARCHITECTURE.md](ARCHITECTURE.md) for the product contract.
@@ -40,7 +39,7 @@ GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App*
 | Permission | Access | Why |
 | --- | --- | --- |
 | Metadata | Read-only | mandatory |
-| Contents | Read and write | clone, branches, tags, releases |
+| Contents | Read and write | clone, branches, commits, pushes |
 | Issues | Read and write | progress comments, linking issues |
 | Pull requests | Read and write | PRs, reviews, inline comments |
 | Workflows | No access (default) | optional; see the workflow guard |
@@ -58,7 +57,7 @@ After creating the app:
 3. Note the app slug from `https://github.com/apps/<slug>` → `PIG_APP_SLUG` (default `pig`).
 4. Install the app on your repositories.
 
-PiG never pushes to the default branch. It needs Contents write for feature branches, tags, and releases. If you want PiG to change CI workflows, grant the Workflows permission **and** set `work.allow_workflow_changes: true`; otherwise its workflow edits are reverted before commit.
+PiG never pushes to the default branch. It needs Contents write for feature branches and commits. If you want PiG to change CI workflows, grant the Workflows permission **and** set `work.allow_workflow_changes: true`; otherwise its workflow edits are reverted before commit.
 
 ## Configure
 
@@ -154,7 +153,7 @@ PiG also ships a Cloudflare Worker + Durable Object host. It follows the model f
 
 It has two modes:
 
-- **Orchestration only** — without a coding runner, control and release jobs work. Manual work/review commands become a control notice, automatic reviews are ignored, and no model calls are made.
+- **Orchestration only** — without a coding runner, control jobs work. Manual work/review commands become a control notice, automatic reviews are ignored, and no model calls are made.
 - **Full** — with a coding runner configured, work and review also run. The Durable Object owns state, orchestration, model calls, and GitHub output; a separate trusted Node **runner** executes the checkout, files, shell, and Git. This is the state/execution split from Pi Durable.
 
 ### Custom domain
@@ -237,7 +236,7 @@ GET /api/jobs?repo=owner/name&dispatchKey=<key>
 
 `repo` is required even for the dispatch-key lookup: the Worker cannot find the Durable Object that holds the record without it.
 
-A Worker without `PIG_RUNNER_URL` and `PIG_RUNNER_TOKEN` runs as an orchestration host: control and release commands work, and a work or review command becomes a notice job that explains it needs a coding execution backend. Such a downgraded command stays resolvable by its dispatch key.
+A Worker without `PIG_RUNNER_URL` and `PIG_RUNNER_TOKEN` runs as an orchestration host: control commands work, and a work or review command becomes a notice job that explains it needs a coding execution backend. Such a downgraded command stays resolvable by its dispatch key.
 
 Limitations:
 
@@ -259,9 +258,6 @@ The Node host below remains the simplest full-featured single-process deployment
 | `@pig <instructions>` | Work request. On an issue: open a PR. On a PR: push a fix to its branch. |
 | `@pig fix <instructions>` | Same, explicit. |
 | `@pig review [focus]` | Review the current PR. |
-| `@pig release` | Infer the bump from merged PRs since the last tag. |
-| `@pig release major\|minor\|patch` | Bump the latest semantic version. |
-| `@pig release 1.2.3` | Exact version. `--draft` and `--prerelease` are accepted. |
 | `@pig status` | Recent jobs, attempts, age, and error/result summary. |
 | `@pig cancel` | Cancel queued/waiting/sleeping jobs and stop the running job. |
 | `@pig help` | Usage reminder. |
@@ -293,10 +289,6 @@ work:
   branch_prefix: pig/
   allow_workflow_changes: false
 
-release:
-  tag_prefix: v
-  draft: false
-
 permissions:
   allow: []                     # extra GitHub logins besides repo writers
 ```
@@ -308,10 +300,10 @@ Behavior details, defaults, and edge cases are specified in [ARCHITECTURE.md](AR
 PiG has one durable model, supplied by `pi-durable`:
 
 - **Admission** — a webhook delivery and its command are committed in one SQLite transaction. A replayed delivery is a duplicate; a repeated command key reuses the same task.
-- **Task per command** — work, review, release, and control commands are durable `pig.job` tasks. Each task owns a phase state, retry budget, and app state.
+- **Task per command** — work, review, and control commands are durable `pig.job` tasks. Each task owns a phase state, retry budget, and app state.
 - **Conversation per attempt** — a work or review agent runs as its own `pi-durable` conversation owned by the job task. Every turn, model request, and tool call is checkpointed before it is shown. A crash resumes the run instead of restarting the agent.
 - **Per-repository chain** — agent jobs for one repository run in admission order by waiting on the previous job task. Control jobs bypass the chain.
-- **Checkpoints** — pushed commits, posted review URLs, and release plans are recorded in durable state before dependent side effects, so retries resume rather than duplicate.
+- **Checkpoints** — pushed commits and posted review URLs are recorded in durable state before dependent side effects, so retries resume rather than duplicate.
 - **Retries** — transient failures end a phase `sleeping` with backoff; the task resumes at its checkpoint. A crash loop is bounded by `pi-durable`'s restart limit.
 - **Cancellation** — `@pig cancel` aborts live repository tasks. Aborting a task cascades to its owned agent conversation and then runs the job's abort handler.
 - **Progress comments** — one comment per job, edited in place. Automatic reviews stay silent unless they post a review.
@@ -410,7 +402,7 @@ The console asks the worker for `GET /api/capabilities`, so capabilities come fr
 
 - The console stores each worker's API token because it must call that worker. Give every worker its own token and keep the console isolated.
 - A worker behind NAT registers as `outbound`. It declares its own capabilities, receives commands by long-polling the console, and pushes its observations back, so the console never dials it.
-- A dangerous capability (`pig.release`, `pig.cancel`) always needs a confirmation from the board before it is sent.
+- A dangerous capability (`pig.cancel`) always needs a confirmation from the board before it is sent.
 - "Ask" is optional. With `PIG_CONSOLE_MODEL` and provider credentials set on the console Worker, a request is turned into validated proposals; without them the board and the command box keep working and Ask answers `503`. The assistant never dispatches: every proposal still needs a person's confirmation.
 - The board shows observed jobs only. "Never observed" and "observed and idle" are different states; the console cannot enumerate a Cloudflare host's repositories.
 
@@ -502,11 +494,10 @@ src/
   durable/      pi-durable app: Harness, job/orchestration tasks, admission, docs, models, tools, remote workspace/tools
   cloudflare/   Worker + per-repository Durable Object host, alarms, WebCrypto webhook verification
   runner/       trusted remote coding runner for Cloudflare full mode
-  jobs/         GitHub job handlers (work, review, release, control) and contracts
+  jobs/         GitHub job handlers (work, review, control) and contracts
   github/       App auth, repository metadata, .pig.yml loading
   webhooks/     signature verification, command parsing, webhook planning, repository extraction
   diff.ts       unified diff indexing and inline-line validation
-  semver.ts     version handling and release-note grouping
   server.ts     HTTP/webhook/admin server
 test/           node:test coverage, including MemoryStorage + faux-provider integration tests
 ```

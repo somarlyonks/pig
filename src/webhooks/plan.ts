@@ -144,20 +144,6 @@ function buildCommentAdmission(input: CommandJobInput): AdmissionPlan {
 				2,
 			);
 		}
-		case "release":
-			return admit(
-				"release",
-				{
-					kind: "release",
-					bump: command.bump,
-					version: command.version,
-					draft: command.draft,
-					prerelease: command.prerelease,
-					source: input.source,
-					...base,
-				},
-				2,
-			);
 		case "work":
 			return admit(
 				"work",

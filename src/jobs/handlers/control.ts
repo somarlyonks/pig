@@ -7,7 +7,6 @@ Mention me in an issue or PR comment. \`/pig\` works as an alias for \`@pig\`.
 
 - \`@pig fix <instructions>\` — make the change and open a PR, or update the PR this comment is on.
 - \`@pig review [focus]\` — review the pull request. Focus is optional extra context.
-- \`@pig release [auto|major|minor|patch|<version>]\` — tag the default branch and publish a GitHub Release. Add \`--draft\` or \`--prerelease\` as needed.
 - \`@pig status\` — show recent jobs for this repository.
 - \`@pig cancel\` — cancel queued jobs and stop the running job.
 - \`@pig help\` — show this message.

@@ -95,7 +95,6 @@ interface FakeState {
 		comments: { path: string; line: number; side: string; body: string }[];
 		commit_id: string;
 	}[];
-	tags: { name: string; commit: { sha: string } }[];
 	pulls: {
 		number: number;
 		title: string;
@@ -105,9 +104,6 @@ interface FakeState {
 		user: { login: string };
 		labels: { name: string }[];
 	}[];
-	release: { html_url: string; tag_name: string } | null;
-	createdRefs: string[];
-	createdReleases: { tag_name: string; name: string; body: string; draft: boolean; prerelease: boolean }[];
 }
 
 function fakeOctokit(state: FakeState): Octokit {
@@ -143,52 +139,7 @@ function fakeOctokit(state: FakeState): Octokit {
 				if (state.permission === null) throw httpError(404);
 				return { data: { permission: state.permission } };
 			},
-			listTags: async () => ({ data: state.tags }),
-			getCommit: async () => ({
-				data: {
-					commit: {
-						committer: { date: new Date().toISOString() },
-						author: { date: new Date().toISOString() },
-					},
-				},
-			}),
 			getBranch: async () => ({ data: { commit: { sha: "head-sha" } } }),
-			getReleaseByTag: async () => {
-				if (!state.release) throw httpError(404);
-				return { data: state.release };
-			},
-			createRelease: async (parameters: {
-				tag_name: string;
-				name: string;
-				body: string;
-				draft: boolean;
-				prerelease: boolean;
-			}) => {
-				state.createdReleases.push(parameters);
-				const release = {
-					html_url: `https://github.com/acme/app/releases/tag/${parameters.tag_name}`,
-					tag_name: parameters.tag_name,
-				};
-				state.release = release;
-				return { data: release };
-			},
-		},
-		git: {
-			getRef: async (parameters: { ref: string }) => {
-				const tag = parameters.ref.replace(/^tags\//, "");
-				if (state.tags.some((entry) => entry.name === tag)) {
-					return { data: {} };
-				}
-				throw httpError(404);
-			},
-			createRef: async (parameters: { ref: string; sha: string }) => {
-				state.createdRefs.push(parameters.ref);
-				state.tags.push({
-					name: parameters.ref.replace(/^refs\/tags\//, ""),
-					commit: { sha: parameters.sha },
-				});
-				return { data: {} };
-			},
 		},
 		issues: {
 			get: async (parameters: { issue_number: number }) => {
@@ -377,11 +328,7 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 		files: [],
 		reviews: [],
 		reviewRequests: [],
-		tags: [],
 		pulls: [],
-		release: null,
-		createdRefs: [],
-		createdReleases: [],
 		createdIssues: [],
 		commentIssues: new Map(),
 	};
@@ -791,72 +738,6 @@ new file mode 100644
 	} finally {
 		await app.close();
 		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-function releaseRequest(
-	version: string | null = null,
-	bump: "auto" | "major" | "minor" | "patch" = "minor",
-): JobRequest {
-	return {
-		kind: "release",
-		bump,
-		version,
-		draft: null,
-		prerelease: null,
-		origin: "github",
-		actor: "alice",
-		source: { type: "issue", number: 7, title: "An issue" },
-		trigger: {
-			commentId: 1003,
-			commentBody: "@pig release minor",
-			commentAuthor: "alice",
-			reviewComment: null,
-		},
-		receivedAt: Date.now(),
-	};
-}
-
-test("creates a release and reports an existing one", async () => {
-	const app = await setup();
-	const now = new Date().toISOString();
-	app.state.pulls = [
-		{
-			number: 10,
-			title: "feat: add batch endpoint",
-			merged_at: now,
-			updated_at: now,
-			base: { ref: "main" },
-			user: { login: "alice" },
-			labels: [],
-		},
-		{
-			number: 11,
-			title: "fix: avoid duplicate writes",
-			merged_at: now,
-			updated_at: now,
-			base: { ref: "main" },
-			user: { login: "bob" },
-			labels: [],
-		},
-	];
-	try {
-		const id = await app.run(releaseRequest());
-		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
-		assert.equal(record.state.outcome.status, "completed");
-		assert.equal(app.state.createdReleases.length, 1);
-		assert.equal(app.state.createdReleases[0]?.tag_name, "v0.1.0");
-		assert.match(app.state.createdReleases[0]?.body ?? "", /add batch endpoint/);
-		assert.match(app.state.createdReleases[0]?.body ?? "", /avoid duplicate writes/);
-		assert.match([...app.state.comments.values()].join("\n"), /released v0\.1\.0/);
-
-		const second = await app.run(releaseRequest("0.1.0"));
-		const secondRecord = await app.harness.waitForTask(second, BACKGROUND_CONTEXT);
-		assert.equal(secondRecord.state.outcome.status, "completed");
-		assert.equal(app.state.createdReleases.length, 1);
-		assert.match([...app.state.comments.values()].join("\n"), /already exists/);
-	} finally {
-		await app.close();
 	}
 });
 

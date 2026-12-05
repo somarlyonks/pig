@@ -1,4 +1,4 @@
-export type JobKind = "review" | "work" | "release" | "control";
+export type JobKind = "review" | "work" | "control";
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 /** Where a command came from. Only the reply channel and audit trail differ. */
@@ -57,7 +57,6 @@ export type ReviewSource = PullRequestAnchor;
  */
 export type WorkTarget = "new" | "head" | "patch";
 
-export type ReleaseBump = "auto" | "major" | "minor" | "patch";
 export type ControlAction = "help" | "status" | "cancel" | "notice";
 
 interface JobRequestBase {
@@ -82,15 +81,6 @@ export interface WorkJobRequest extends JobRequestBase {
 	instructions: string;
 }
 
-export interface ReleaseJobRequest extends JobRequestBase {
-	kind: "release";
-	source: JobSource;
-	bump: ReleaseBump;
-	version: string | null;
-	draft: boolean | null;
-	prerelease: boolean | null;
-}
-
 export interface ControlJobRequest extends JobRequestBase {
 	kind: "control";
 	source: JobSource;
@@ -98,8 +88,4 @@ export interface ControlJobRequest extends JobRequestBase {
 	message: string | null;
 }
 
-export type JobRequest =
-	| ReviewJobRequest
-	| WorkJobRequest
-	| ReleaseJobRequest
-	| ControlJobRequest;
+export type JobRequest = ReviewJobRequest | WorkJobRequest | ControlJobRequest;

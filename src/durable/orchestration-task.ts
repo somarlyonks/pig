@@ -15,7 +15,6 @@ import type { RepoConfigLoader } from "../github/repo-config.ts";
 import type { OrchestrationContext, JobOutcome, JobSummary } from "../jobs/context.ts";
 import { PermanentJobError, toJobError, truncateError } from "../jobs/errors.ts";
 import { runControlJob } from "../jobs/handlers/control.ts";
-import { runReleaseJob } from "../jobs/handlers/release.ts";
 import type { JobRequest } from "../jobs/types.ts";
 import type { Logger } from "../logger.ts";
 import type { RepoConfig } from "../repo-config.ts";
@@ -205,8 +204,6 @@ function runHandler(request: JobRequest, context: OrchestrationContext): Promise
 	switch (request.kind) {
 		case "control":
 			return runControlJob(context);
-		case "release":
-			return runReleaseJob(context);
 		default:
 			return Promise.reject(new Error("This host does not run coding jobs."));
 	}

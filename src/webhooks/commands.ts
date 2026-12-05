@@ -1,21 +1,11 @@
-import type { ReleaseBump } from "../jobs/types.ts";
-import { parseSemVer } from "../semver.ts";
 
 export type ParsedCommand =
 	| { kind: "help" }
 	| { kind: "status" }
 	| { kind: "cancel" }
 	| { kind: "review"; focus: string | null }
-	| ({ kind: "release" } & ReleaseCommand)
 	| { kind: "work"; instructions: string }
 	| { kind: "invalid"; message: string };
-
-export interface ReleaseCommand {
-	bump: ReleaseBump;
-	version: string | null;
-	draft: boolean | null;
-	prerelease: boolean | null;
-}
 
 function escapeRegExp(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -58,8 +48,6 @@ export function parseMentionCommand(body: string, appSlug: string): ParsedComman
 			const focus = rest.slice(firstWord.length).trim();
 			return { kind: "review", focus: focus || null };
 		}
-		case "release":
-			return parseReleaseCommand(rest.slice(firstWord.length).trim());
 		case "fix":
 		case "implement":
 		case "code": {
@@ -75,51 +63,4 @@ export function parseMentionCommand(body: string, appSlug: string): ParsedComman
 		default:
 			return { kind: "work", instructions: rest };
 	}
-}
-
-export function parseReleaseCommand(rest: string): ParsedCommand {
-	const tokens = rest.split(/\s+/).filter((token) => token.length > 0);
-	let bump: ReleaseBump = "auto";
-	let version: string | null = null;
-	let draft: boolean | null = null;
-	let prerelease: boolean | null = null;
-	let sawTarget = false;
-
-	for (const token of tokens) {
-		if (token === "--draft") {
-			draft = true;
-			continue;
-		}
-		if (token === "--prerelease") {
-			prerelease = true;
-			continue;
-		}
-		if (token.startsWith("--")) {
-			return { kind: "invalid", message: `Unknown release flag ${token}.` };
-		}
-		if (sawTarget) {
-			return {
-				kind: "invalid",
-				message: "Use one release target: auto, major, minor, patch, or an exact version.",
-			};
-		}
-		sawTarget = true;
-		const lower = token.toLowerCase();
-		if (lower === "auto" || lower === "major" || lower === "minor" || lower === "patch") {
-			bump = lower;
-			continue;
-		}
-		const parsed = parseSemVer(token);
-		if (parsed) {
-			version = `${parsed.major}.${parsed.minor}.${parsed.patch}${parsed.prerelease ? `-${parsed.prerelease}` : ""}`;
-			bump = "auto";
-			continue;
-		}
-		return {
-			kind: "invalid",
-			message: `Unrecognized release target \`${token}\`. Use auto, major, minor, patch, or an exact version.`,
-		};
-	}
-
-	return { kind: "release", bump, version, draft, prerelease };
 }

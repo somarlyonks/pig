@@ -28,10 +28,10 @@ Tests use `node --test` with Node's TypeScript type stripping. Import source fil
 - `src/worker-kit/` — the worker side of the console protocol for non-PiG agents: declared capabilities, parameter validation, idempotent dispatch.
 - `src/cloudflare/console/` — the console Worker and its Durable Object (separate deployment, `wrangler.console.jsonc`).
 - `src/runner/` — trusted remote coding runner for Cloudflare full mode.
-- `src/jobs/` — GitHub job handlers (work/review/release/control), contracts, errors.
+- `src/jobs/` — GitHub job handlers (work/review/control), contracts, errors.
 - `src/github/` — App clients, repository metadata, `.pig.yml` loading.
 - `src/git.ts` — host Git operations, askpass lifecycle, workflow guard, config reset.
-- `src/diff.ts`, `src/semver.ts` — pure helpers with unit tests.
+- `src/diff.ts` — pure helpers with unit tests.
 
 ## Project skills
 
@@ -40,7 +40,7 @@ Detailed, task-routed guidance lives in [`.agents/skills/`](.agents/skills). Loa
 - `pig-architecture` — hosts, modes, request flow, state/execution split.
 - `pi-durable` — Pi Durable 1.5 runtime patterns (services, console, subagents, evolution, version boundary) plus this repo's engine map.
 - `pig-cloudflare-runner` — Worker/DO host, alarms, deployment, runner protocol, remote tools.
-- `pig-github-git-safety` — GitHub App contract, handlers, review/release invariants, Git safety.
+- `pig-github-git-safety` — GitHub App contract, handlers, review invariants, Git safety.
 - `pig-testing-debugging` — commands, test harnesses, known failures, verification checklists.
 
 Keep skills in sync when architecture, deployment, or debugging knowledge changes.
@@ -53,13 +53,13 @@ Keep skills in sync when architecture, deployment, or debugging knowledge change
 - Agent jobs must stay serialized per repository through the durable job chain. Control jobs must bypass the chain.
 - Use `pi-durable` tasks, conversations, and documents for all durable state. Do not add a parallel queue or lease layer.
 - One process or Durable Object owns one `pi-durable` storage. Do not open the same database from multiple app processes.
-- Persist checkpoints for irreversible steps: the release plan before creating a tag, the pushed commit before PR finalization, and the review URL after posting a review.
+- Persist checkpoints for irreversible steps: the pushed commit before PR finalization and the review URL after posting a review.
 - Agent conversations are owned by their job task, one per attempt. Reuse the stored conversation and request ID when resuming the same attempt.
 - Do not pass `PIG_*`, `GITHUB_*`, `GH_*`, model provider keys, or unrelated host secrets to agent shell commands. Use `buildShellEnvironment` and `createBashTool({ prepare })`.
 - Review conversations get no shell and may write only `.pig/review.json` through `ReviewTools`.
 - Host Git operations must not run repo hooks or credential helpers; use the existing `runGit` path and reset local config after agent work. Never construct a push URL with a token in it.
 - Never push to the default branch or force-push an existing PR head branch. Only PiG-named deterministic work branches (`new`, `patch`) may be force-pushed.
-- Every work and review job is anchored to a real GitHub issue or PR; release and control jobs are repository-scoped. PiG may create the anchor itself as a checkpointed, marker-idempotent step, and that is the only issue PiG creates on its own.
+- Every work and review job is anchored to a real GitHub issue or PR; control jobs are repository-scoped. PiG may create the anchor itself as a checkpointed, marker-idempotent step, and that is the only issue PiG creates on its own.
 - The work write target (`new`, `head`, `patch`) is explicit in the command. The agent never chooses a branch, base, force, or target PR; a target is never inferred from instructions.
 - A command from outside GitHub carries only a claimed actor. Verify that login's repository permission with the GitHub API; an external console holds no GitHub credential and its token never authorizes a job.
 - Console dispatch is at least once: the worker deduplicates by dispatch key at admission. Never add a second queue, lease, or ack layer, and never resolve an unknown outcome by resending blindly. An unknown outcome is a dispatch-key lookup.
@@ -85,5 +85,5 @@ Keep skills in sync when architecture, deployment, or debugging knowledge change
 - Avoid comments that restate code. Comment only non-obvious reasons.
 - Prefer pure functions and explicit parameters over global mutable state.
 - TypeScript strict mode is on, including `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`.
-- Add tests for command parsing, webhook planning, admission/idempotency, job-task retries/cancellation, orchestration admission/alarms, WebCrypto verification, the runner and remote workspace/tools, diff line mapping, semver/release grouping, model resolution, shell-env sanitization, and result parsing when those change.
+- Add tests for command parsing, webhook planning, admission/idempotency, job-task retries/cancellation, orchestration admission/alarms, WebCrypto verification, the runner and remote workspace/tools, diff line mapping, model resolution, shell-env sanitization, private-key normalization, and result parsing when those change.
 - Durable integration tests should use `MemoryStorage`, faux providers, and local bare Git repositories; they must not need GitHub or model credentials.

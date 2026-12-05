@@ -297,7 +297,7 @@ test("requires confirmation for dangerous capabilities", async () => {
 		await app.register();
 		const unconfirmed = await app.runtime.submit({
 			workerId: "pig-a",
-			capability: "pig.release",
+			capability: "pig.cancel",
 			params: { repo: "acme/app" },
 			actor: "alice",
 			proposalId: "draft-release",
@@ -312,7 +312,7 @@ test("requires confirmation for dangerous capabilities", async () => {
 
 		const confirmed = await app.runtime.submit({
 			workerId: "pig-a",
-			capability: "pig.release",
+			capability: "pig.cancel",
 			params: { repo: "acme/app" },
 			actor: "alice",
 			proposalId: "draft-release",

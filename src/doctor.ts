@@ -14,7 +14,7 @@ export interface Check {
 
 const REQUIRED_PERMISSIONS: { name: string; level: string; why: string }[] = [
 	{ name: "metadata", level: "read", why: "mandatory" },
-	{ name: "contents", level: "write", why: "branches, tags, releases" },
+	{ name: "contents", level: "write", why: "branches and commits" },
 	{ name: "issues", level: "write", why: "progress comments and anchor issues" },
 	{ name: "pull_requests", level: "write", why: "pull requests and reviews" },
 ];

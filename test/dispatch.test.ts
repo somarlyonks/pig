@@ -35,7 +35,7 @@ test("describes capabilities with unique names", () => {
 		assert.ok(capability.parameters.some((parameter) => parameter.name === "repo"));
 	}
 	assert.equal(
-		PIG_CAPABILITIES.find((capability) => capability.name === "pig.release")?.dangerous,
+		PIG_CAPABILITIES.find((capability) => capability.name === "pig.cancel")?.dangerous,
 		true,
 	);
 });
@@ -165,16 +165,6 @@ test("plans reviews, releases, and control commands", () => {
 	assert.equal(review.request.kind, "review");
 	assert.equal(review.request.kind === "review" ? review.request.source.number : null, 5);
 	assert.equal(review.request.kind === "review" ? review.request.auto : null, false);
-
-	const release = admitted(
-		planDispatch(input({ capability: "pig.release", params: { repo: "acme/app" } }), 42),
-	);
-	assert.equal(release.jobKind, "release");
-	assert.equal(
-		release.request.kind === "release" ? release.request.bump : null,
-		"auto",
-	);
-	assert.equal(release.request.source.type, "repository");
 
 	const status = admitted(
 		planDispatch(input({ capability: "pig.status", params: { repo: "acme/app" } }), 42),

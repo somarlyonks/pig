@@ -42,40 +42,6 @@ test("parses review focus and plain work requests", () => {
 	});
 });
 
-test("parses release targets and flags", () => {
-	assert.deepEqual(parseMentionCommand("@pig release", "pig"), {
-		kind: "release",
-		bump: "auto",
-		version: null,
-		draft: null,
-		prerelease: null,
-	});
-	assert.deepEqual(parseMentionCommand("@pig release minor", "pig"), {
-		kind: "release",
-		bump: "minor",
-		version: null,
-		draft: null,
-		prerelease: null,
-	});
-	assert.deepEqual(parseMentionCommand("@pig release v1.4.0 --draft", "pig"), {
-		kind: "release",
-		bump: "auto",
-		version: "1.4.0",
-		draft: true,
-		prerelease: null,
-	});
-	assert.deepEqual(parseMentionCommand("@pig release 2.0.0-rc.1 --prerelease", "pig"), {
-		kind: "release",
-		bump: "auto",
-		version: "2.0.0-rc.1",
-		draft: null,
-		prerelease: true,
-	});
-	assert.equal(parseMentionCommand("@pig release banana", "pig")?.kind, "invalid");
-	assert.equal(parseMentionCommand("@pig release major minor", "pig")?.kind, "invalid");
-	assert.equal(parseMentionCommand("@pig release --force", "pig")?.kind, "invalid");
-});
-
 test("returns null when the app is not mentioned", () => {
 	assert.equal(parseMentionCommand("looks good to me", "pig"), null);
 });

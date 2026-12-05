@@ -2,7 +2,6 @@ import type {
 	JobKind,
 	JobRequest,
 	JobSource,
-	ReleaseBump,
 	ReviewSource,
 	TriggerContext,
 	WorkSource,
@@ -190,30 +189,6 @@ export function planDispatch(
 				},
 				{ maxAttempts: 1, chained: false },
 			);
-		case "pig.release": {
-			const bump = readChoice(input.params, "bump", [
-				"auto",
-				"major",
-				"minor",
-				"patch",
-			] as const);
-			if (bump === "invalid") {
-				return reject(400, "params.bump must be auto, major, minor, or patch");
-			}
-			return admitRequest(
-				"release",
-				{
-					kind: "release",
-					bump: (bump ?? "auto") as ReleaseBump,
-					version: readString(input.params, "version"),
-					draft: readBoolean(input.params, "draft"),
-					prerelease: readBoolean(input.params, "prerelease"),
-					source: repositorySource(),
-					...base,
-				},
-				{ maxAttempts: 2, chained: true },
-			);
-		}
 		case "pig.review": {
 			const number = readNumber(input.params, "pullRequest");
 			if (number === null || number <= 0) {

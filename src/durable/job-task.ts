@@ -33,7 +33,6 @@ import {
 } from "../jobs/errors.ts";
 import { assertAuthorized } from "./authorization.ts";
 import { runControlJob } from "../jobs/handlers/control.ts";
-import { runReleaseJob } from "../jobs/handlers/release.ts";
 import { runReviewJob } from "../jobs/handlers/review.ts";
 import { runWorkJob } from "../jobs/handlers/work.ts";
 import type { Logger } from "../logger.ts";
@@ -373,9 +372,6 @@ async function runHandler(
 	const request = task.input.request;
 	if (request.kind === "control") {
 		return runControlJob(base);
-	}
-	if (request.kind === "release") {
-		return runReleaseJob(base);
 	}
 	if (!workspace) {
 		throw new Error("Coding workspace is not available.");

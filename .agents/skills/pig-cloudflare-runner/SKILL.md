@@ -14,11 +14,11 @@ Cloudflare chooses a runtime at DO initialization:
 - **Orchestration-only** — no `PIG_RUNNER_URL`/`PIG_RUNNER_TOKEN`.
   - runtime: `createOrchestrationRuntime`
   - task: `pig.orchestration`
-  - control/release work; manual work/review become a notice; auto reviews ignored; no model calls.
+  - control works; manual work/review become a notice; auto reviews ignored; no model calls.
 - **Full** — both runner settings present.
   - runtime: `createCloudflareCodingRuntime`
   - task: `pig.job`
-  - work/review/release/control work; model calls in the DO; coding tools via runner.
+  - work/review/control work; model calls in the DO; coding tools via runner.
 
 If only one runner setting is present, initialization throws. Enabling/disabling the runner changes the active task kind; old jobs of the other kind remain in storage but the active admin view does not list them.
 
@@ -123,7 +123,7 @@ Local: `.dev.vars` (ignored); `npm run cf:dev`. Full-mode local test: run runner
 - Admin detail requires `repo`; a job ID alone is ambiguous across DOs.
 - DO alarms: one alarm per object; serialize writes; `onWake` may fire during init.
 - `ctx.abort` on harness failure; next event reopens storage and recovers.
-- Runner down → work/review fail with a progress comment; control/release still work.
+- Runner down → work/review fail with a progress comment; control still works.
 - Runner cleanup may 404 if the checkout never existed; treat as best-effort.
 - Runner path traversal must be rejected; keep tests.
 - Do not add a second writer to DO SQLite.

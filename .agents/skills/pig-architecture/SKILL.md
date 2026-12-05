@@ -5,7 +5,7 @@ description: Use when changing PiG's overall design, deployment model, job lifec
 
 # PiG architecture
 
-PiG is a GitHub App built on `@earendil-works/pi-durable`. GitHub is the UI: comments become durable jobs that open PRs, post reviews, or publish releases.
+PiG is a GitHub App built on `@earendil-works/pi-durable`. GitHub is the UI: comments become durable jobs that open PRs or post reviews.
 
 Read `ARCHITECTURE.md` for the product contract and `README.md` for operator setup. This skill is the mental model for making changes.
 
@@ -17,7 +17,7 @@ Read `ARCHITECTURE.md` for the product contract and `README.md` for operator set
 | Durable storage | SQLite file, one process | SQLite inside a per-repository Durable Object |
 | Scheduling | `pi-durable` timers | DO alarm + `onWake` |
 | Full coding jobs | Yes, local tools | Yes, only with a remote runner |
-| No-runner mode | n/a | `pig.orchestration`: control + release only |
+| No-runner mode | n/a | `pig.orchestration`: control only |
 | Model calls | In-process `pi-ai` | In the DO (`pi-ai`) |
 | Coding tools | `NodeExecutionEnv` in-process | Authenticated remote runner |
 | Deployment | `npm run dev`, Docker | `npm run cf:deploy`, Wrangler |
@@ -42,7 +42,7 @@ webhook
   -> GitHub side effects + checkpoints + progress comment
 ```
 
-Control jobs bypass the per-repository chain. Work/review/release are chained.
+Control jobs bypass the per-repository chain. Work and review are chained.
 
 ## Where to change what
 
@@ -61,7 +61,6 @@ Control jobs bypass the per-repository chain. Work/review/release are chained.
 - GitHub auth/metadata/config: `src/github/`
 - Git safety: `src/git.ts`
 - Diff mapping: `src/diff.ts`
-- Semver/release notes: `src/semver.ts`
 
 ## Invariants
 
@@ -70,13 +69,13 @@ Control jobs bypass the per-repository chain. Work/review/release are chained.
 - One repository serializes agent jobs through the durable chain. Control jobs bypass it.
 - One process or Durable Object owns one `pi-durable` storage. No parallel queue or lease layer.
 - Agent jobs have one conversation per attempt, owned by the job task.
-- Work/review jobs are anchored to a real GitHub issue or pull request; release and control jobs are repository-scoped. PiG may create an anchor itself (`anchor: auto`) as a marker-idempotent, checkpointed step. Anchor rules: `ARCHITECTURE.md` §3 "Anchoring".
+- Work/review jobs are anchored to a real GitHub issue or pull request; control jobs are repository-scoped. PiG may create an anchor itself (`anchor: auto`) as a marker-idempotent, checkpointed step. Anchor rules: `ARCHITECTURE.md` §3 "Anchoring".
 - The work write target (`new` on an issue, `head` or `patch` on a PR) is explicit in the command. The agent only produces a change set; `branch`, `base`, `force`, and the target PR are PiG's deterministic decision. Force is legal only for PiG-named branches (`new`, `patch`).
 - A console-originated command is identified by a dispatch key plus a claimed actor that must be re-verified against GitHub permissions. The console holds no GitHub credential; all GitHub access is PiG's installation token. Reply channel follows the origin: artifacts report on GitHub, informational commands answer in the console.
 - Console dispatch is at least once and deduplicated by dispatch key at admission; pending console records are delivery attempts, not a queue. The consumed cursor lives on the worker. Transport (`inbound`/`outbound`) is declared per worker, never negotiated, and outbound is an HTTPS long poll (25–35s), not WebSocket. Details: `ARCHITECTURE.md` §9.
 - The operator console is a separate app with its own storage: no shared database with a worker, no writes to job state, no conversation transcripts. Registration is an explicit one-time enrollment token, and capabilities are declared by the worker (name, params schema, scope, dangerous).
 - Console assistant output is proposals only. It validates against the worker's declaration and never dispatches; a person confirms, and dangerous capabilities confirm twice.
-- Work/review checkpoints: anchor and target/base before the push, pushed commit before PR bookkeeping; review URL after posting; release plan before tag.
+- Work/review checkpoints: anchor and target/base before the push, pushed commit before PR bookkeeping; review URL after posting.
 - Never push to the default branch. Force-push only PiG-named deterministic work branches.
 - Workflow edits are reverted unless explicitly allowed.
 - One progress comment per job, edited in place. Commands answered in the console post no GitHub comment.
@@ -85,7 +84,7 @@ Control jobs bypass the per-repository chain. Work/review/release are chained.
 ## Mode switching
 
 Cloudflare without `PIG_RUNNER_URL` + `PIG_RUNNER_TOKEN` uses `pig.orchestration`:
-- control and release work
+- control work
 - manual work/review become a notice
 - automatic reviews are ignored
 - no model calls

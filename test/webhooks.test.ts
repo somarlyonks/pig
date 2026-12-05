@@ -6,7 +6,6 @@ import type {
 } from "../src/webhooks/plan.ts";
 import type {
 	ControlJobRequest,
-	ReleaseJobRequest,
 	ReviewJobRequest,
 	WorkJobRequest,
 } from "../src/jobs/types.ts";
@@ -208,26 +207,15 @@ test("queues cancellation without touching jobs in the planner", () => {
 	assert.equal(plan.maxAttempts, 1);
 });
 
-test("rejects invalid commands through a visible notice", () => {
+test("treats an unknown subcommand as work instructions", () => {
+	// There is no release command any more: `@pig release ...` is a work request
+	// whose instructions happen to start with "release".
 	const plan = admission(
 		planWebhook("issue_comment", issueCommentPayload({ body: "@pig release banana" }), "pig"),
 	);
-	assert.equal(plan.request.kind, "control");
-	assert.equal((plan.request as ControlJobRequest).action, "notice");
-	assert.match((plan.request as ControlJobRequest).message ?? "", /Unrecognized release target/);
-});
-
-test("parses release commands into chained release jobs", () => {
-	const plan = admission(
-		planWebhook("issue_comment", issueCommentPayload({ body: "@pig release minor --draft" }), "pig"),
-	);
-	assert.equal(plan.jobKind, "release");
-	assert.equal(plan.chained, true);
-	const release = plan.request as ReleaseJobRequest;
-	assert.equal(release.kind, "release");
-	assert.equal(release.bump, "minor");
-	assert.equal(release.draft, true);
-	assert.equal(release.version, null);
+	assert.equal(plan.jobKind, "work");
+	assert.equal(plan.request.kind, "work");
+	assert.equal(plan.request.kind === "work" ? plan.request.instructions : null, "release banana");
 });
 
 test("handles inline review comments with file and line context", () => {
