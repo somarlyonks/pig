@@ -19,6 +19,13 @@ const REQUIRED_PERMISSIONS: { name: string; level: string; why: string }[] = [
 	{ name: "pull_requests", level: "write", why: "pull requests and reviews" },
 ];
 
+/** Webhook events PiG must receive, with the label GitHub shows. */
+const REQUIRED_EVENTS: { event: string; label: string }[] = [
+	{ event: "issue_comment", label: "Issue comment" },
+	{ event: "pull_request", label: "Pull request" },
+	{ event: "pull_request_review_comment", label: "Pull request review comment" },
+];
+
 const WRITE = new Set(["write", "admin"]);
 
 /** Permissions PiG never uses; holding them only widens the blast radius. */
@@ -62,7 +69,11 @@ export interface DoctorOptions {
 async function checkApp(options: DoctorOptions, checks: Check[]): Promise<void> {
 	try {
 		const { data } = await options.app.request("GET /app");
-		const app = data as { slug?: string; permissions?: Record<string, string> };
+		const app = data as {
+			slug?: string;
+			permissions?: Record<string, string>;
+			events?: string[];
+		};
 		checks.push({
 			level: "ok",
 			title: "app credentials",
@@ -99,6 +110,26 @@ async function checkApp(options: DoctorOptions, checks: Check[]): Promise<void> 
 				level: "ok",
 				title: "app permissions declared",
 				detail: formatPermissions(permissions),
+			});
+		}
+
+		// Subscribed events are the other half of a working bot: permissions let
+		// PiG act, events tell it when to. A missing "Issue comment" is silent.
+		const subscribed = new Set(app.events ?? []);
+		const missingEvents = REQUIRED_EVENTS.filter((entry) => !subscribed.has(entry.event));
+		if (missingEvents.length > 0) {
+			checks.push({
+				level: "fail",
+				title: "webhook events subscribed",
+				detail: `missing ${missingEvents
+					.map((entry) => `${entry.label} (${entry.event})`)
+					.join(", ")} — enable them under "Subscribe to events" in the App settings`,
+			});
+		} else {
+			checks.push({
+				level: "ok",
+				title: "webhook events subscribed",
+				detail: REQUIRED_EVENTS.map((entry) => entry.event).join(", "),
 			});
 		}
 	} catch (error) {

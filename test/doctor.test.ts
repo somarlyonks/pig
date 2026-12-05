@@ -49,6 +49,7 @@ function options(overrides: {
 	hasConfig?: boolean;
 	failApp?: boolean;
 	appSlug?: string;
+	events?: string[];
 	models?: DoctorOptions["models"];
 	repos?: string[];
 } = {}): DoctorOptions {
@@ -61,7 +62,15 @@ function options(overrides: {
 			}
 			if (route === "GET /app") {
 				return {
-					data: { slug: overrides.appSlug ?? "pig", permissions: appPermissions },
+					data: {
+						slug: overrides.appSlug ?? "pig",
+						permissions: appPermissions,
+						events: overrides.events ?? [
+							"issue_comment",
+							"pull_request",
+							"pull_request_review_comment",
+						],
+					},
 				};
 			}
 			if (route === "GET /app/installations") {
@@ -114,6 +123,18 @@ test("reports a healthy installation without failures", async () => {
 	assert.match(rendered, /default branch main/);
 	assert.match(rendered, /absent, defaults apply/);
 	assert.match(rendered, /✓ model: faux\/faux-1/);
+});
+
+test("fails when the app does not subscribe to the events PiG needs", async () => {
+	const checks = await runDoctor(
+		// "issues" is a different event from "issue_comment" and must not satisfy it.
+		options({ events: ["issues", "pull_request", "pull_request_review"] }),
+	);
+	const failures = failedChecks(checks);
+	assert.equal(failures.length, 1);
+	assert.equal(failures[0]?.title, "webhook events subscribed");
+	assert.match(failures[0]?.detail ?? "", /Issue comment \(issue_comment\)/);
+	assert.match(failures[0]?.detail ?? "", /Pull request review comment/);
 });
 
 test("fails when PIG_APP_SLUG does not match the app's real slug", async () => {
