@@ -166,14 +166,6 @@ test("plans reviews, releases, and control commands", () => {
 	assert.equal(review.request.kind === "review" ? review.request.source.number : null, 5);
 	assert.equal(review.request.kind === "review" ? review.request.auto : null, false);
 
-	const status = admitted(
-		planDispatch(input({ capability: "pig.status", params: { repo: "acme/app" } }), 42),
-	);
-	assert.equal(status.jobKind, "control");
-	assert.equal(status.chained, false);
-	assert.equal(status.maxAttempts, 1);
-	assert.equal(status.request.kind === "control" ? status.request.action : null, "status");
-
 	const cancel = admitted(
 		planDispatch(input({ capability: "pig.cancel", params: { repo: "acme/app" } }), 42),
 	);
@@ -184,7 +176,7 @@ test("parses a dispatch envelope", () => {
 	const parsed = parseDispatchEnvelope({
 		now: 5_000,
 		value: {
-			capability: "pig.status",
+			capability: "pig.cancel",
 			params: { repo: "acme/app" },
 			dispatchKey: "console:9",
 			actor: "alice",
@@ -204,15 +196,15 @@ test("rejects malformed dispatch envelopes", () => {
 		[],
 		{},
 		{ capability: "", dispatchKey: "k", actor: "alice" },
-		{ capability: "pig.status", dispatchKey: "bad key", actor: "alice" },
-		{ capability: "pig.status", dispatchKey: "k" },
+		{ capability: "pig.cancel", dispatchKey: "bad key", actor: "alice" },
+		{ capability: "pig.cancel", dispatchKey: "k" },
 	];
 	for (const value of cases) {
 		assert.equal(parseDispatchEnvelope({ now: 1, value }).ok, false);
 	}
 	const defaults = parseDispatchEnvelope({
 		now: 1,
-		value: { capability: "pig.status", dispatchKey: "k", actor: "alice" },
+		value: { capability: "pig.cancel", dispatchKey: "k", actor: "alice" },
 	});
 	assert.equal(defaults.ok, true);
 	if (!defaults.ok) return;

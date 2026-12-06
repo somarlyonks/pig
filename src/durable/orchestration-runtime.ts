@@ -123,6 +123,7 @@ export async function createOrchestrationRuntime(
 		logger,
 		task,
 		filterAdmission: constrainAdmission,
+		allowedActors: config.allowedActors,
 	};
 	const runtime: OrchestrationRuntime = {
 		config,

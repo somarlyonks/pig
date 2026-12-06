@@ -165,18 +165,6 @@ export function planDispatch(
 	});
 
 	switch (input.capability) {
-		case "pig.status":
-			return admitRequest(
-				"control",
-				{
-					kind: "control",
-					action: "status",
-					message: null,
-					source: repositorySource(),
-					...base,
-				},
-				{ maxAttempts: 1, chained: false },
-			);
 		case "pig.cancel":
 			return admitRequest(
 				"control",

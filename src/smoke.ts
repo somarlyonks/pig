@@ -6,7 +6,7 @@ export interface SmokeOptions {
 	installationId: number;
 	anchor: { number: number; title: string | null; isPullRequest?: boolean };
 	actor: string;
-	mode: "status" | "work" | "review";
+	mode: "help" | "work" | "review";
 	instructions: string;
 	baseUrl: string;
 	webhookSecret: string;
@@ -70,14 +70,14 @@ export function buildIssueCommentPayload(options: {
 }
 
 export function smokeCommand(options: {
-	mode: "status" | "work" | "review";
+	mode: "help" | "work" | "review";
 	instructions: string;
 	appSlug?: string;
 }): string {
 	const mention = `@${options.appSlug ?? "pig"}`;
 	switch (options.mode) {
-		case "status":
-			return `${mention} status`;
+		case "help":
+			return `${mention} help`;
 		case "review":
 			return `${mention} review`;
 		case "work":

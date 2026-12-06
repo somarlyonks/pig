@@ -31,6 +31,10 @@ export async function dispatchCommand<S extends { phase: string }, R>(options: {
 	app: Octokit;
 	input: DispatchPlanInput;
 }): Promise<WebhookResult> {
+	const allowed = options.deps.allowedActors ?? [];
+	if (allowed.length > 0 && !allowed.includes(options.input.actor.toLowerCase())) {
+		return { status: 403, body: { error: "actor not allowed" } };
+	}
 	const repo = dispatchRepository(options.input.params);
 	if (!repo) {
 		return { status: 400, body: { error: "params.repo must be owner/name" } };

@@ -87,6 +87,7 @@ Common:
 | `PIG_JOB_TIMEOUT_MINUTES` | `30` | hard cap for one agent run |
 | `PIG_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `PIG_ADMIN_TOKEN` | unset | enables authenticated job inspection and dispatch endpoints |
+| `PIG_ALLOWED_ACTORS` | unset | comma-separated GitHub logins PiG will act for; everyone else is ignored before admission |
 | `PIG_CONSOLE_URL` | unset | operator console base URL for an outbound session |
 | `PIG_CONSOLE_WORKER_ID` | unset | this instance's worker id in the console |
 | `PIG_CONSOLE_SESSION_TOKEN` | unset | console-issued token for polling commands |
@@ -125,7 +126,7 @@ Install the App on a test repository and try:
 ```text
 @pig add tests for the parser edge cases
 @pig review
-@pig status
+@pig help
 ```
 
 ## Deploy
@@ -258,7 +259,6 @@ The Node host below remains the simplest full-featured single-process deployment
 | `@pig <instructions>` | Work request. On an issue: open a PR. On a PR: push a fix to its branch. |
 | `@pig fix <instructions>` | Same, explicit. |
 | `@pig review [focus]` | Review the current PR. |
-| `@pig status` | Recent jobs, attempts, age, and error/result summary. |
 | `@pig cancel` | Cancel queued/waiting/sleeping jobs and stop the running job. |
 | `@pig help` | Usage reminder. |
 
@@ -357,7 +357,7 @@ npm run doctor -- owner/name
 `doctor` checks the App credentials, the declared and *granted* installation permissions (the usual failure is a missing `issues: write` or `pull_requests: write`), whether PiG is installed on that repository, that the repository is readable, whether `.pig.yml` exists, and that a model and webhook secret are configured. It exits non-zero on any failure.
 
 ```bash
-npm run smoke -- owner/name 7            # posts a signed @pig status delivery
+npm run smoke -- owner/name 7            # posts a signed @pig help delivery
 npm run smoke -- owner/name 7 --work     # posts @pig fix and opens a pull request
 npm run smoke -- owner/name 7 --review   # posts @pig review on pull request 7
 ```

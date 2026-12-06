@@ -15,14 +15,14 @@ function payload(options: { body?: string; isPullRequest?: boolean } = {}): Reco
 		number: 7,
 		title: "Smoke",
 		actor: "alice",
-		body: options.body ?? smokeCommand({ mode: "status", instructions: "" }),
+		body: options.body ?? smokeCommand({ mode: "help", instructions: "" }),
 		commentId: 9001,
 		...(options.isPullRequest === undefined ? {} : { isPullRequest: options.isPullRequest }),
 		now: NOW,
 	});
 }
 
-test("a synthetic status delivery plans a control job", () => {
+test("a synthetic help delivery plans a control job", () => {
 	const plan = planWebhook("issue_comment", payload(), "pig", NOW);
 	assert.equal(plan.kind, "admit");
 	if (plan.kind !== "admit") return;
@@ -32,7 +32,7 @@ test("a synthetic status delivery plans a control job", () => {
 	assert.equal(plan.admission.chained, false);
 	const request = plan.admission.request as ControlJobRequest;
 	assert.equal(request.kind, "control");
-	assert.equal(request.action, "status");
+	assert.equal(request.action, "help");
 	assert.equal(request.origin, "github");
 	assert.equal(request.actor, "alice");
 });
@@ -95,8 +95,8 @@ test("the smoke delivery carries a signature GitHub would accept", () => {
 
 test("the smoke command follows the configured app slug", () => {
 	assert.equal(
-		smokeCommand({ mode: "status", instructions: "", appSlug: "pig-durable" }),
-		"@pig-durable status",
+		smokeCommand({ mode: "help", instructions: "", appSlug: "pig-durable" }),
+		"@pig-durable help",
 	);
 	assert.equal(
 		smokeCommand({ mode: "work", instructions: "Add x", appSlug: "pd" }),
@@ -135,7 +135,7 @@ test("posts a signed delivery to the real server and reads the job back", async 
 		repo: "acme/app",
 		request: {
 			kind: "control" as const,
-			action: "status" as const,
+			action: "help" as const,
 			message: null,
 			origin: "github" as const,
 			actor: "alice",

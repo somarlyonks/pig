@@ -11,10 +11,9 @@ test("finds an app mention at the start or after whitespace", () => {
 	assert.deepEqual(findMention("@PIG review", "pig"), { index: 0, length: 4 });
 });
 
-test("parses help, status, and cancel commands", () => {
+test("parses help and cancel commands", () => {
 	assert.deepEqual(parseMentionCommand("@pig", "pig"), { kind: "help" });
 	assert.deepEqual(parseMentionCommand("@pig help", "pig"), { kind: "help" });
-	assert.deepEqual(parseMentionCommand("@pig status", "pig"), { kind: "status" });
 	assert.deepEqual(parseMentionCommand("@pig cancel", "pig"), { kind: "cancel" });
 	assert.deepEqual(parseMentionCommand("@pig stop", "pig"), { kind: "cancel" });
 });
@@ -47,8 +46,8 @@ test("returns null when the app is not mentioned", () => {
 });
 
 test("accepts the bot-style mention @slug[bot]", () => {
-	const status = parseMentionCommand("@pig[bot] status", "pig");
-	assert.deepEqual(status, { kind: "status" });
+	const help = parseMentionCommand("@pig[bot] help", "pig");
+	assert.deepEqual(help, { kind: "help" });
 	const review = parseMentionCommand("@pig[bot] review focus on tests", "pig");
 	assert.deepEqual(review, { kind: "review", focus: "focus on tests" });
 	const work = parseMentionCommand("@pig[bot] add tests", "pig");
@@ -57,14 +56,14 @@ test("accepts the bot-style mention @slug[bot]", () => {
 
 test("does not treat a longer slug as a mention of a shorter one", () => {
 	// "@pig" must not match inside "@pig-durable": the command word would become
-	// "-durable status" and turn into a work request.
-	assert.equal(parseMentionCommand("@pig-durable status", "pig"), null);
-	assert.equal(parseMentionCommand("@pig-durable[bot] status", "pig"), null);
-	assert.deepEqual(parseMentionCommand("@pig-durable status", "pig-durable"), { kind: "status" });
+	// "-durable help" and turn into a work request.
+	assert.equal(parseMentionCommand("@pig-durable help", "pig"), null);
+	assert.equal(parseMentionCommand("@pig-durable[bot] help", "pig"), null);
+	assert.deepEqual(parseMentionCommand("@pig-durable help", "pig-durable"), { kind: "help" });
 });
 
 test("mention length covers the [bot] suffix", () => {
-	const mention = findMention("@pig[bot] status", "pig");
+	const mention = findMention("@pig[bot] help", "pig");
 	assert.ok(mention);
-	assert.equal("@pig[bot] status".slice(mention.index + mention.length).trim(), "status");
+	assert.equal("@pig[bot] help".slice(mention.index + mention.length).trim(), "help");
 });

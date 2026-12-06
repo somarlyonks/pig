@@ -93,6 +93,7 @@ function config(): AppConfig {
 		jobTimeoutMs: 60_000,
 		logLevel: "error",
 		adminToken: undefined,
+		allowedActors: [],
 		console: null,
 	};
 }
@@ -246,7 +247,7 @@ test("answers a repository-scoped console command on the job record", async () =
 		const app = await setup();
 		try {
 			const result = await app.runtime.dispatch({
-				capability: "pig.status",
+				capability: "pig.cancel",
 				params: { repo: "acme/app" },
 				dispatchKey: "orch-reply-1",
 				actor: "alice",
@@ -263,7 +264,7 @@ test("answers a repository-scoped console command on the job record", async () =
 				await new Promise((resolve) => setTimeout(resolve, 20));
 			}
 			assert.equal(detail?.job.status, "succeeded");
-			assert.match(detail?.reply ?? "", /PiG status/);
+			assert.match(detail?.reply ?? "", /Cancellation requested/);
 		} finally {
 			await app.runtime.shutdown();
 		}

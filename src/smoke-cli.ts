@@ -12,14 +12,14 @@ interface Args {
 	repo: string | null;
 	anchor: number | null;
 	actor: string | null;
-	mode: "status" | "work" | "review";
+	mode: "help" | "work" | "review";
 	instructions: string;
 }
 
 function parseArgs(argv: string[]): Args {
 	const positional: string[] = [];
 	let actor: string | null = null;
-	let mode: "status" | "work" | "review" = "status";
+	let mode: "help" | "work" | "review" = "help";
 	let instructions = "Add a file proving PiG can open a pull request.";
 	for (const argument of argv) {
 		if (argument === "--work") {

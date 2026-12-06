@@ -26,6 +26,12 @@ interface RepositoryWebhook {
 	repo: string;
 }
 
+/** An empty allowlist means "anyone the repository authorizes". */
+function actorAllowed(allowedActors: readonly string[], login: string): boolean {
+	if (allowedActors.length === 0) return true;
+	return allowedActors.includes(login.toLowerCase());
+}
+
 interface CommandJobInput {
 	repo: RepositoryWebhook;
 	actor: string;
@@ -72,7 +78,7 @@ function isBot(login: string, type: string | null, appSlug: string): boolean {
 
 function controlAdmission(
 	input: CommandJobInput,
-	action: "help" | "status" | "cancel" | "notice",
+	action: "help" | "cancel" | "notice",
 	message: string | null,
 ): AdmissionPlan {
 	const request: JobRequest = {
@@ -119,8 +125,6 @@ function buildCommentAdmission(input: CommandJobInput): AdmissionPlan {
 	switch (command.kind) {
 		case "help":
 			return controlAdmission(input, "help", null);
-		case "status":
-			return controlAdmission(input, "status", null);
 		case "cancel":
 			return { ...controlAdmission(input, "cancel", null), idempotencyKey: key };
 		case "review": {
@@ -165,6 +169,7 @@ function handleIssueComment(
 	payload: Record<string, unknown>,
 	appSlug: string,
 	now: number,
+	allowedActors: readonly string[],
 ): WebhookPlan {
 	if (asString(payload.action) !== "created") {
 		return { kind: "ignore", reason: "action" };
@@ -185,6 +190,9 @@ function handleIssueComment(
 	}
 	if (isBot(login, userType, appSlug)) {
 		return { kind: "ignore", reason: "bot author" };
+	}
+	if (!actorAllowed(allowedActors, login)) {
+		return { kind: "ignore", reason: "actor not allowed" };
 	}
 	const command = parseMentionCommand(body, appSlug);
 	if (!command) return { kind: "ignore", reason: "no mention" };
@@ -216,6 +224,7 @@ function handleReviewComment(
 	payload: Record<string, unknown>,
 	appSlug: string,
 	now: number,
+	allowedActors: readonly string[],
 ): WebhookPlan {
 	if (asString(payload.action) !== "created") {
 		return { kind: "ignore", reason: "action" };
@@ -241,6 +250,9 @@ function handleReviewComment(
 	}
 	if (isBot(login, userType, appSlug)) {
 		return { kind: "ignore", reason: "bot author" };
+	}
+	if (!actorAllowed(allowedActors, login)) {
+		return { kind: "ignore", reason: "actor not allowed" };
 	}
 	const command = parseMentionCommand(body, appSlug);
 	if (!command) return { kind: "ignore", reason: "no mention" };
@@ -281,6 +293,7 @@ function handlePullRequest(
 	payload: Record<string, unknown>,
 	appSlug: string,
 	now: number,
+	allowedActors: readonly string[],
 ): WebhookPlan {
 	const action = asString(payload.action);
 	if (!action || !AUTO_REVIEW_ACTIONS.has(action)) {
@@ -300,6 +313,9 @@ function handlePullRequest(
 	}
 	if (isBot(login, userType, appSlug)) {
 		return { kind: "ignore", reason: "own pull request" };
+	}
+	if (!actorAllowed(allowedActors, login)) {
+		return { kind: "ignore", reason: "actor not allowed" };
 	}
 
 	const request: JobRequest = {
@@ -336,7 +352,13 @@ function handlePullRequest(
 	};
 }
 
-export function planWebhook(event: string, payload: unknown, appSlug: string, now = Date.now()): WebhookPlan {
+export function planWebhook(
+	event: string,
+	payload: unknown,
+	appSlug: string,
+	now = Date.now(),
+	allowedActors: readonly string[] = [],
+): WebhookPlan {
 	const record = asRecord(payload);
 	if (!record) {
 		return { kind: "ignore", reason: "non-object payload" };
@@ -345,11 +367,11 @@ export function planWebhook(event: string, payload: unknown, appSlug: string, no
 		case "ping":
 			return { kind: "ignore", reason: "ping" };
 		case "issue_comment":
-			return handleIssueComment(record, appSlug, now);
+			return handleIssueComment(record, appSlug, now, allowedActors);
 		case "pull_request_review_comment":
-			return handleReviewComment(record, appSlug, now);
+			return handleReviewComment(record, appSlug, now, allowedActors);
 		case "pull_request":
-			return handlePullRequest(record, appSlug, now);
+			return handlePullRequest(record, appSlug, now, allowedActors);
 		default:
 			return { kind: "ignore", reason: "event" };
 	}

@@ -158,6 +158,7 @@ function pigConfig(workspaceRoot: string): AppConfig {
 		jobTimeoutMs: 60_000,
 		logLevel: "error",
 		adminToken: ADMIN_TOKEN,
+		allowedActors: [],
 		console: null,
 	};
 }
@@ -448,26 +449,27 @@ test("console to PiG to a patch pull request, over HTTP", async () => {
 		const resolvedBody = (await resolved.json()) as { dispatch: { jobId: string } };
 		assert.equal(resolvedBody.dispatch.jobId, finished.id);
 
-		const statusCommand = await handleConsoleRequest(
+		const cancelCommand = await handleConsoleRequest(
 			new Request("https://console.test/api/commands", {
 				method: "POST",
 				headers: admin,
 				body: JSON.stringify({
 					workerId: "pig-local",
-					capability: "pig.status",
+					capability: "pig.cancel",
 					actor: "alice",
-					proposalId: "e2e-status",
+					proposalId: "e2e-cancel",
+					confirm: true,
 					params: { repo: FULL_NAME },
 				}),
 			}),
 			{ service, adminToken: "console-token", now: () => Date.now() },
 		);
-		assert.equal(statusCommand.status, 202);
-		const statusBody = (await statusCommand.json()) as { dispatch: { jobId: string } };
-		const statusJob = await waitForJobReply(pig.app, statusBody.dispatch.jobId);
-		assert.match(statusJob.reply ?? "", /PiG status/);
-		assert.equal(statusJob.request.kind, "control");
-		assert.equal(statusJob.request.origin, "console");
+		assert.equal(cancelCommand.status, 202);
+		const cancelBody = (await cancelCommand.json()) as { dispatch: { jobId: string } };
+		const cancelJob = await waitForJobReply(pig.app, cancelBody.dispatch.jobId);
+		assert.match(cancelJob.reply ?? "", /Cancellation requested/);
+		assert.equal(cancelJob.request.kind, "control");
+		assert.equal(cancelJob.request.origin, "console");
 	} finally {
 		await consoleRuntime?.shutdown();
 		if (pig) {

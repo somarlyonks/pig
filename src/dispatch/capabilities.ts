@@ -89,13 +89,6 @@ export const PIG_CAPABILITIES: CapabilityDescriptor[] = [
 		],
 	},
 	{
-		name: "pig.status",
-		description: "Report recent jobs for a repository.",
-		scope: "repository",
-		dangerous: false,
-		parameters: [REPOSITORY_PARAMETER],
-	},
-	{
 		name: "pig.cancel",
 		description: "Cancel queued jobs and stop the running job for a repository.",
 		scope: "repository",

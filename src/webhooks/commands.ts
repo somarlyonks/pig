@@ -1,7 +1,6 @@
 
 export type ParsedCommand =
 	| { kind: "help" }
-	| { kind: "status" }
 	| { kind: "cancel" }
 	| { kind: "review"; focus: string | null }
 	| { kind: "work"; instructions: string }
@@ -39,8 +38,6 @@ export function parseMentionCommand(body: string, appSlug: string): ParsedComman
 	switch (firstWord) {
 		case "help":
 			return { kind: "help" };
-		case "status":
-			return { kind: "status" };
 		case "cancel":
 		case "stop":
 			return { kind: "cancel" };

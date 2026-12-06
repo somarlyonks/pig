@@ -247,3 +247,63 @@ test("falls back to the review comment's pull request URL", () => {
 	assert.equal(plan.request.kind, "work");
 	assert.equal(plan.request.source.number, 5);
 });
+
+test("ignores commands from logins outside the allowlist", () => {
+	const mention = "@pig cancel";
+	const allowed = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: mention, login: "alice" }),
+		"pig",
+		Date.now(),
+		["alice"],
+	);
+	assert.equal(allowed.kind, "admit");
+
+	const blocked = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: mention, login: "mallory" }),
+		"pig",
+		Date.now(),
+		["alice"],
+	);
+	assert.deepEqual(blocked, { kind: "ignore", reason: "actor not allowed" });
+
+	const caseInsensitive = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: mention, login: "ALICE" }),
+		"pig",
+		Date.now(),
+		["alice"],
+	);
+	assert.equal(caseInsensitive.kind, "admit");
+
+	const unrestricted = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: mention, login: "mallory" }),
+		"pig",
+		Date.now(),
+		[],
+	);
+	assert.equal(unrestricted.kind, "admit");
+});
+
+test("ignores automatic reviews for authors outside the allowlist", () => {
+	const payload = {
+		action: "opened",
+		...REPOSITORY,
+		pull_request: {
+			number: 5,
+			title: "Add app",
+			head: { sha: "abc123" },
+			user: { login: "mallory", type: "User" },
+		},
+	};
+	assert.deepEqual(
+		planWebhook("pull_request", payload, "pig", Date.now(), ["alice"]),
+		{ kind: "ignore", reason: "actor not allowed" },
+	);
+	assert.equal(
+		planWebhook("pull_request", payload, "pig", Date.now(), ["alice", "mallory"]).kind,
+		"admit",
+	);
+});

@@ -23,9 +23,10 @@ Users interact by commenting on an issue or pull request:
 | `@pig <anything>` | Work request: change code and open/update a pull request |
 | `@pig fix <instructions>` | Same as above, explicit work request |
 | `@pig review [focus]` | Review the current pull request, optionally focusing on a topic |
-| `@pig status` | Show recent durable jobs for the repository |
 | `@pig cancel` | Cancel queued/waiting/sleeping jobs and stop the running job |
 | `@pig help` | Show usage |
+
+When an operator configures an allowlist, PiG acts only for those GitHub logins and ignores every other actor before admission, including automatic reviews of pull requests they opened. With no allowlist, any author the repository authorizes may use PiG.
 
 `/pig` is accepted as an alias for `@pig`, and the bot-style form `@pig[bot]` is accepted too. GitHub does not link any of these: the app's account is `pig[bot]` and its markdown mention token rejects both the bare slug and the brackets. PiG matches the text itself, so the missing link never affects delivery. Commands are case-insensitive. A bare `@pig` shows help.
 
@@ -51,7 +52,7 @@ A console command carries a **dispatch key**, stable across console retries, and
 The reply channel follows the origin, not the job kind:
 
 - Console commands whose artifacts live on GitHub (`work`, `review`) report progress on GitHub exactly like GitHub-originated commands.
-- Console commands whose entire result is informational (`status`, `help`, `cancel`) are answered in the console. PiG posts no GitHub comment for them and records the answer on the job record, so the reply survives a console restart.
+- Console commands whose entire result is informational (`help`, `cancel`) are answered in the console. PiG posts no GitHub comment for them and records the answer on the job record, so the reply survives a console restart.
 
 PiG verifies the claimed actor's repository permission with the GitHub API before running, and applies `.pig.yml` `permissions.allow` on top. The console holds **no GitHub credential**: the console's token authorizes "may submit commands to this PiG", and every GitHub read, write, and permission decision is PiG's own, made with its installation token.
 
@@ -91,7 +92,7 @@ Ignored events (no mention, bot author, unsupported action) also record their de
 ### Ordering and concurrency
 
 - Agent jobs for one repository run in admission order. Each new job task waits on the previous agent job task for that repository before doing work. A terminal, failed, or cancelled predecessor does not block the successor.
-- Control jobs (`status`, `help`, `cancel`) bypass the repository chain so cancellation and inspection remain responsive. They still require authorization.
+- Control jobs (`help`, `cancel`, and notices) bypass the repository chain so cancellation stays responsive. They still require authorization.
 - Different repositories may run concurrently. There is no global concurrency cap in v1; the operator limits concurrency by limiting repositories and host resources.
 
 ### Retries and recovery
@@ -315,7 +316,7 @@ An operator console is an optional client that submits commands to workers and o
 - The Cloudflare full mode still needs a runner execution host; state is serverless, execution is not part of the Durable Object.
 - The Cloudflare host runs work/review only in full mode, which requires the separate coding runner. Without it, coding commands are notices.
 - The app depends on an **experimental** `pi-durable` API. Upgrades may require data migrations; PiG pins an exact version.
-- PiG ships no UI of its own. GitHub comments, reviews, the status command, an authenticated read API, and an authenticated dispatch API are the interface. An operator console may exist outside PiG, but PiG never depends on one, and losing it loses no work.
+- PiG ships no UI of its own. GitHub comments, reviews, an authenticated read API, and an authenticated dispatch API are the interface. An operator console may exist outside PiG, but PiG never depends on one, and losing it loses no work.
 - PiG does not interpret a request to decide where a change lands. A work target is always explicit in the command.
 - The Cloudflare host has no global admin listing across repository Durable Objects.
 - No package publishing, deployment automation, merge queues, or issue triage.

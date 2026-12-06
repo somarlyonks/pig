@@ -512,10 +512,11 @@ test("serves the console API behind the admin token", async () => {
 				},
 				body: JSON.stringify({
 					workerId: "pig-a",
-					capability: "pig.status",
+					capability: "pig.cancel",
 					actor: "alice",
 					params: { repo: "acme/app" },
 					proposalId: "draft-status",
+					confirm: true,
 				}),
 			}),
 			options,
@@ -770,10 +771,11 @@ test("delivers every pending command, not only the recent ones", async () => {
 		for (let index = 0; index < 60; index += 1) {
 			const result = await app.runtime.submit({
 				workerId: "pig-mac",
-				capability: "pig.status",
+				capability: "pig.cancel",
 				params: { repo: "acme/app" },
 				actor: "alice",
 				proposalId: `bulk-${index}`,
+				confirm: true,
 			});
 			assert.equal(result.status, 202);
 		}

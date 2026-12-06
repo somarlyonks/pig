@@ -35,6 +35,8 @@ export interface AdmissionDeps<S extends { phase: string }, R> {
 	logger: Logger;
 	task: Task<JobTaskInput, S, R, object>;
 	filterAdmission?: (admission: AdmissionPlan) => AdmissionDecision;
+	/** When non-empty, PiG acts only for these GitHub logins. */
+	allowedActors?: readonly string[];
 }
 
 interface AdmissionOutcome {
@@ -167,7 +169,13 @@ export async function admitWebhook<S extends { phase: string }, R>(
 	input: WebhookInput,
 ): Promise<WebhookResult> {
 	const now = Date.now();
-	const plan = planWebhook(input.event, input.payload, deps.appSlug, now);
+	const plan = planWebhook(
+		input.event,
+		input.payload,
+		deps.appSlug,
+		now,
+		deps.allowedActors ?? [],
+	);
 	const key = deliveryKey(input.deliveryId);
 
 	if (plan.kind === "ignore") {

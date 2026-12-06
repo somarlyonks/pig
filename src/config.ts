@@ -24,6 +24,8 @@ export interface AppConfig {
 	jobTimeoutMs: number;
 	logLevel: LogLevel;
 	adminToken: string | undefined;
+	/** When non-empty, PiG acts only for these GitHub logins. */
+	allowedActors: string[];
 	console: ConsoleSessionConfig | null;
 }
 
@@ -103,8 +105,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 		jobTimeoutMs: jobTimeoutMinutes * 60 * 1000,
 		logLevel: logLevelRaw,
 		adminToken: env.PIG_ADMIN_TOKEN?.trim() || undefined,
+		allowedActors: parseAllowedActors(env.PIG_ALLOWED_ACTORS),
 		console: loadConsoleSession(env),
 	};
+}
+
+export function parseAllowedActors(raw: string | undefined): string[] {
+	return (raw ?? "")
+		.split(",")
+		.map((login) => login.trim().toLowerCase())
+		.filter((login) => login !== "");
 }
 
 function loadConsoleSession(env: NodeJS.ProcessEnv): ConsoleSessionConfig | null {

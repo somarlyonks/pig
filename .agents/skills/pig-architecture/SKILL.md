@@ -42,7 +42,7 @@ webhook
   -> GitHub side effects + checkpoints + progress comment
 ```
 
-Control jobs bypass the per-repository chain. Work and review are chained.
+Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work and review are chained. `PIG_ALLOWED_ACTORS` filters actors at planning time, before admission.
 
 ## Where to change what
 

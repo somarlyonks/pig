@@ -57,7 +57,7 @@ export type ReviewSource = PullRequestAnchor;
  */
 export type WorkTarget = "new" | "head" | "patch";
 
-export type ControlAction = "help" | "status" | "cancel" | "notice";
+export type ControlAction = "help" | "cancel" | "notice";
 
 interface JobRequestBase {
 	origin: JobOrigin;

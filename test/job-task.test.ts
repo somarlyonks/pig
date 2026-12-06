@@ -260,6 +260,7 @@ function baseConfig(workspaceRoot: string): AppConfig {
 		jobTimeoutMs: 60_000,
 		logLevel: "error",
 		adminToken: undefined,
+		allowedActors: [],
 		console: null,
 	};
 }
@@ -912,12 +913,12 @@ test("creates an anchor issue for a console work command without one", async () 
 	}
 });
 
-test("answers a console status command on the job instead of GitHub", async () => {
+test("answers a console control command on the job instead of GitHub", async () => {
 	const app = await setup();
 	try {
 		const id = await app.run({
 			kind: "control",
-			action: "status",
+			action: "help",
 			message: null,
 			origin: "console",
 			actor: "alice",
@@ -933,7 +934,7 @@ test("answers a console status command on the job instead of GitHub", async () =
 		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
 		assert.equal(record.state.outcome?.status, "completed");
 		const doc = await app.harness.snapshot(JobDoc, String(id), BACKGROUND_CONTEXT);
-		assert.match(doc?.reply ?? "", /PiG status/);
+		assert.match(doc?.reply ?? "", /PiG — Pi-durable In GitHub/);
 		assert.equal(app.state.comments.size, 0);
 	} finally {
 		await app.close();
