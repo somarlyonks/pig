@@ -24,6 +24,8 @@ export interface AgentRunOptions {
 	prompt: string;
 	tools: AgentToolSet;
 	timeoutMs: number;
+	/** Overrides the default turn budget for this tool set. */
+	maxTurns?: number;
 	signal: AbortSignal;
 	onLog?: (message: string) => void;
 }
@@ -35,6 +37,8 @@ export interface AgentRunResult {
 	finalText: string;
 	error: string | null;
 	retryable: boolean;
+	/** Why the run ended when it did not finish, e.g. `turn_limit`. */
+	reason?: string;
 }
 
 export interface AgentSettings {

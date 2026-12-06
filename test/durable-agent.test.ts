@@ -208,3 +208,21 @@ test("the model runtime registers the built-in providers", async () => {
 	);
 	assert.ok(models.getModels().length > 0);
 });
+
+test("scales the review turn budget with the size of the change", async () => {
+	const { reviewTurnBudget } = await import("../src/jobs/handlers/review.ts");
+	// A small change keeps the old default, so nothing regresses.
+	assert.equal(reviewTurnBudget(0), 40);
+	assert.equal(reviewTurnBudget(3), 43);
+	// A large one gets room for one turn per file, up to a cap.
+	assert.equal(reviewTurnBudget(70), 110);
+	assert.equal(reviewTurnBudget(500), 160);
+});
+
+test("a turn-limited review explains the size and the remedy", async () => {
+	const { reviewTurnLimitMessage } = await import("../src/jobs/handlers/review.ts");
+	const message = reviewTurnLimitMessage(70, 110);
+	assert.match(message, /70 files/);
+	assert.match(message, /110-turn review budget/);
+	assert.match(message, /@pig review focus on/);
+});

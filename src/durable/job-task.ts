@@ -366,7 +366,7 @@ function buildCodingContext(
 					attempt: state.attempt,
 					model: prepared.settings.model,
 					thinking: prepared.settings.thinking,
-					maxTurns: options.tools === "review" ? 40 : 120,
+					maxTurns: options.maxTurns ?? (options.tools === "review" ? 40 : 120),
 					instructions: jobInstructions(options.tools),
 					toolExtensions: deps.toolExtensions,
 					initConversation: (tx, conversationId) =>

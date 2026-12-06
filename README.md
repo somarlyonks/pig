@@ -305,6 +305,8 @@ The Node host below remains the simplest full-featured single-process deployment
 | `@pig cancel` | Cancel queued/waiting/sleeping jobs and stop the running job. |
 | `@pig help` | Usage reminder. |
 
+A review's turn budget grows with the change (40 turns plus one per changed file, capped at 160), because a reviewer with no shell spends a turn on every file it reads. A review that still runs out names the file count and asks for a narrower `focus`.
+
 `/pig` works as an alias. Explicit words (`fix`, `review`, `cancel`, `help`) skip the classification entirely.
 
 Classification happens inside the job, after admission: the comment is admitted once, then a model turns the text into work, review, cancel, help, or a plain reply, and the answer is stored on the job. So "what's the status?" gets an answer, "looks good to me" gets a thank-you, and neither opens a pull request. Classification needs a model, not an execution host: a model call is one HTTPS request. A Worker with `PIG_MODEL` and a provider key classifies and answers mentions even without a runner; only the resulting code change or review needs one.
