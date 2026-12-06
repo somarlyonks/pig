@@ -243,6 +243,7 @@ PiG has one durable job model and two hosts.
 - Authenticates callers with `PIG_RUNNER_TOKEN`.
 - Creates one checkout per job attempt under a persistent workspace root and reuses it for the same attempt.
 - Implements file read/write/edit/list, shell execution, changed paths, workflow reverts, commit, push, reset, and cleanup.
+- Uses one of two declared transports. `inbound` listens on a port and PiG calls it. `outbound` opens no port: the runner polls the Worker, which routes the poll to the repository's Durable Object, executes the operation, and posts the result back. An outbound runner needs no tunnel and exposes no endpoint, at the cost of one round trip per call.
 - Receives short-lived GitHub installation tokens for clone/push; it never receives model provider keys or the App private key.
 - Treat it as an execution host with the same trust level as the Node host's agent tools. Isolate it from unrelated secrets and data.
 

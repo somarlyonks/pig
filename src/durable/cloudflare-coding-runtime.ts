@@ -29,7 +29,7 @@ import {
 } from "./inspect.ts";
 import { createJobTask } from "./job-task.ts";
 import { createModelRuntime } from "./models.ts";
-import type { RemoteRunnerClient } from "./remote-runner.ts";
+import type { RunnerTransport } from "./remote-runner.ts";
 import { createRemoteReviewTools, createRemoteWorkTools } from "./remote-tools.ts";
 import { RemoteJobWorkspace } from "./remote-workspace.ts";
 import { JOB_TASK_NAME } from "./task-types.ts";
@@ -39,7 +39,7 @@ export interface CloudflareCodingRuntimeOptions {
 	config: AppConfig;
 	clients: GitHubClients;
 	logger: Logger;
-	runner: RemoteRunnerClient;
+	runner: RunnerTransport;
 	remoteUrlForRepo?: (repo: string) => string;
 	configLoader?: RepoConfigLoader;
 	now?: () => number;

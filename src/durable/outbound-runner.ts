@@ -1,0 +1,175 @@
+import type {
+	CreateWorkspaceInput,
+	RunnerBashResult,
+	RunnerEntry,
+	RunnerTransport,
+	RunnerWorkspace,
+} from "./remote-runner.ts";
+import type { CommitOptions, PushOptions } from "./workspace.ts";
+
+export interface RunnerCall {
+	id: string;
+	operation: string;
+	workspaceId: string | null;
+	args: Record<string, unknown>;
+}
+
+export interface RunnerBridgeOptions {
+	/** Ask PiG's storage to remember the call so a poll can pick it up. */
+	persist(call: RunnerCall): Promise<void>;
+	/** Clear the slot once the call settled. */
+	clear(callId: string): Promise<void>;
+	/** Read the pending call for a poll, marking it delivered. */
+	claim(): Promise<RunnerCall | null>;
+	now: () => number;
+	timeoutMs?: number;
+	/** Resolves when a new call may be available, so a poll need not spin. */
+	onCallAvailable?(wake: () => void): void;
+}
+
+const DEFAULT_TIMEOUT_MS = 180_000;
+
+/**
+ * Bridges tool calls to a runner that polls us instead of listening. Each call
+ * gets an id, is persisted, handed to the runner through a poll, and settled by
+ * the runner's completion request.
+ */
+export class RunnerBridge {
+	private readonly options: RunnerBridgeOptions;
+	private readonly waiters = new Map<
+		string,
+		{ resolve: (value: unknown) => void; reject: (error: Error) => void }
+	>();
+	private counter = 0;
+
+	constructor(options: RunnerBridgeOptions) {
+		this.options = options;
+	}
+
+	async call(operation: string, args: Record<string, unknown>, workspaceId?: string): Promise<unknown> {
+		this.counter += 1;
+		const id = `${this.options.now().toString(36)}-${this.counter}`;
+		const call: RunnerCall = {
+			id,
+			operation,
+			workspaceId: workspaceId ?? null,
+			args,
+		};
+		const settled = new Promise<unknown>((resolve, reject) => {
+			this.waiters.set(id, { resolve, reject });
+		});
+		await this.options.persist(call);
+		const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				reject(
+					new Error(
+						`The runner did not answer ${operation} within ${Math.round(timeoutMs / 1000)}s.`,
+					),
+				);
+			}, timeoutMs);
+		});
+		try {
+			return await Promise.race([settled, timeout]);
+		} finally {
+			if (timer) clearTimeout(timer);
+			this.waiters.delete(id);
+			await this.options.clear(id).catch(() => undefined);
+		}
+	}
+
+	async poll(): Promise<RunnerCall | null> {
+		return this.options.claim();
+	}
+
+	async complete(callId: string, result: unknown, error: string | null): Promise<boolean> {
+		const waiter = this.waiters.get(callId);
+		if (!waiter) return false;
+		this.waiters.delete(callId);
+		if (error !== null) waiter.reject(new Error(error));
+		else waiter.resolve(result);
+		return true;
+	}
+
+	get pending(): number {
+		return this.waiters.size;
+	}
+}
+
+/** The same runner surface, carried by polls instead of inbound requests. */
+export class OutboundRunnerClient implements RunnerTransport {
+	private readonly bridge: RunnerBridge;
+
+	constructor(bridge: RunnerBridge) {
+		this.bridge = bridge;
+	}
+
+	private async call<T>(operation: string, args: Record<string, unknown>, workspaceId?: string): Promise<T> {
+		return (await this.bridge.call(operation, args, workspaceId)) as T;
+	}
+
+	createWorkspace(input: CreateWorkspaceInput): Promise<RunnerWorkspace> {
+		return this.call<RunnerWorkspace>("create-workspace", input as unknown as Record<string, unknown>);
+	}
+
+	read(workspaceId: string, path: string): Promise<{ content: string | null }> {
+		return this.call("read", { path }, workspaceId);
+	}
+
+	write(workspaceId: string, path: string, content: string): Promise<unknown> {
+		return this.call("write", { path, content }, workspaceId);
+	}
+
+	edit(
+		workspaceId: string,
+		path: string,
+		edits: { oldText: string; newText: string }[],
+	): Promise<unknown> {
+		return this.call("edit", { path, edits }, workspaceId);
+	}
+
+	list(workspaceId: string, path: string): Promise<{ entries: RunnerEntry[] }> {
+		return this.call("list", { path }, workspaceId);
+	}
+
+	bash(workspaceId: string, command: string, timeout?: number): Promise<RunnerBashResult> {
+		return this.call("bash", { command, ...(timeout === undefined ? {} : { timeout }) }, workspaceId);
+	}
+
+	head(workspaceId: string): Promise<{ sha: string }> {
+		return this.call("head", {}, workspaceId);
+	}
+
+	resetSoftTo(workspaceId: string, sha: string): Promise<unknown> {
+		return this.call("reset-soft", { sha }, workspaceId);
+	}
+
+	changed(workspaceId: string): Promise<{ paths: string[] }> {
+		return this.call("changed", {}, workspaceId);
+	}
+
+	revertWorkflows(workspaceId: string, paths: string[]): Promise<{ reverted: string[] }> {
+		return this.call("revert-workflows", { paths }, workspaceId);
+	}
+
+	commit(workspaceId: string, options: CommitOptions): Promise<{ sha: string | null }> {
+		return this.call("commit", options as unknown as Record<string, unknown>, workspaceId);
+	}
+
+	push(workspaceId: string, options: PushOptions, token: string): Promise<unknown> {
+		return this.call("push", { ...options, token }, workspaceId);
+	}
+
+	resetConfig(workspaceId: string, repo: string): Promise<unknown> {
+		return this.call("reset-config", { repo }, workspaceId);
+	}
+
+	remove(workspaceId: string, path: string): Promise<unknown> {
+		return this.call("remove", { path }, workspaceId);
+	}
+
+	cleanup(workspaceId: string): Promise<unknown> {
+		return this.call("cleanup", {}, workspaceId);
+	}
+}

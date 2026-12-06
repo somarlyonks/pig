@@ -7,6 +7,14 @@ description: Use when changing the Cloudflare Worker/Durable Object host, alarm/
 
 Read `references/protocol.md` before changing the runner API or remote tools.
 
+## Runner transports
+
+`src/runner/operations.ts` holds the single implementation; `server.ts` (inbound) and `session.ts` (outbound) are thin transports over it.
+
+- inbound: `POST /workspaces`, `POST /workspaces/:id/:op`; needs a reachable HTTPS endpoint.
+- outbound: the runner polls `POST /api/runner/poll` and answers `POST /api/runner/complete`. The Worker routes by `repo` to the repository's Durable Object, because a DO has no address of its own. No listening port, so no tunnel.
+- `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` keep one call in flight; a call nobody answers fails the attempt, which retries with a fresh checkout.
+
 ## Modes
 
 Cloudflare chooses a runtime at DO initialization:

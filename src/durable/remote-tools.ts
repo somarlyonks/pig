@@ -6,7 +6,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { Context, JsonValue } from "@earendil-works/chord";
 import { AgentWorkspaceDoc } from "./agent-workspace-doc.ts";
-import type { RemoteRunnerClient } from "./remote-runner.ts";
+import type { RunnerTransport } from "./remote-runner.ts";
 
 type Json = { [key: string]: JsonValue };
 
@@ -100,7 +100,7 @@ function isReviewResultPath(path: string): boolean {
 	return normalized === ".pig/review.json";
 }
 
-function createReadTool(client: RemoteRunnerClient) {
+function createReadTool(client: RunnerTransport) {
 	return defineTool({
 		name: "read",
 		description: "Read a text file from the repository checkout.",
@@ -115,7 +115,7 @@ function createReadTool(client: RemoteRunnerClient) {
 	});
 }
 
-function createListTool(client: RemoteRunnerClient) {
+function createListTool(client: RunnerTransport) {
 	return defineTool({
 		name: "list",
 		description: "List a directory in the repository checkout.",
@@ -136,7 +136,7 @@ function createListTool(client: RemoteRunnerClient) {
 	});
 }
 
-function createWriteTool(client: RemoteRunnerClient, reviewOnly: boolean) {
+function createWriteTool(client: RunnerTransport, reviewOnly: boolean) {
 	return defineTool({
 		name: "write",
 		description: reviewOnly
@@ -154,7 +154,7 @@ function createWriteTool(client: RemoteRunnerClient, reviewOnly: boolean) {
 	});
 }
 
-function createEditTool(client: RemoteRunnerClient) {
+function createEditTool(client: RunnerTransport) {
 	return defineTool({
 		name: "edit",
 		description: "Replace exact text in a file in the repository checkout.",
@@ -170,7 +170,7 @@ function createEditTool(client: RemoteRunnerClient) {
 	});
 }
 
-function createBashTool(client: RemoteRunnerClient) {
+function createBashTool(client: RunnerTransport) {
 	return defineTool({
 		name: "bash",
 		description: "Run a shell command in the repository checkout.",
@@ -197,7 +197,7 @@ function createBashTool(client: RemoteRunnerClient) {
 	});
 }
 
-export function createRemoteWorkTools(client: RemoteRunnerClient): Extension {
+export function createRemoteWorkTools(client: RunnerTransport): Extension {
 	return defineExtension({
 		name: "pig.remote-work-tools",
 		tools: [
@@ -210,7 +210,7 @@ export function createRemoteWorkTools(client: RemoteRunnerClient): Extension {
 	});
 }
 
-export function createRemoteReviewTools(client: RemoteRunnerClient): Extension {
+export function createRemoteReviewTools(client: RunnerTransport): Extension {
 	return defineExtension({
 		name: "pig.remote-review-tools",
 		tools: [

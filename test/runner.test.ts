@@ -119,3 +119,51 @@ test("rejects paths outside the workspace", async () => {
 		rmSync(app.root, { recursive: true, force: true });
 	}
 });
+
+test("an outbound runner answers tool calls without any inbound port", async () => {
+	const { RunnerBridge, OutboundRunnerClient } = await import(
+		"../src/durable/outbound-runner.ts"
+	);
+	let slot: import("../src/durable/outbound-runner.ts").RunnerCall | null = null;
+	let delivered = false;
+	const bridge = new RunnerBridge({
+		now: () => 1_000,
+		persist: async (call) => {
+			slot = call;
+			delivered = false;
+		},
+		clear: async () => {
+			slot = null;
+		},
+		claim: async () => {
+			if (!slot || delivered) return null;
+			delivered = true;
+			return slot;
+		},
+		timeoutMs: 5_000,
+	});
+	const runner = new OutboundRunnerClient(bridge);
+
+	const checkout = runner.createWorkspace({
+		jobId: "9",
+		repo: "acme/app",
+		ref: "main",
+		localBranch: "pig/9-demo",
+		attempt: 1,
+		token: "t",
+		remoteUrl: "https://example.invalid/repo.git",
+		depth: 1,
+	});
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	const call = await bridge.poll();
+	assert.ok(call);
+	assert.equal(call.operation, "create-workspace");
+	assert.equal(call.workspaceId, null);
+	assert.equal(call.args.repo, "acme/app");
+	await bridge.complete(call.id, { workspaceId: "9", repoPath: "/tmp/9/repo", baseSha: "abc" }, null);
+	assert.deepEqual(await checkout, {
+		workspaceId: "9",
+		repoPath: "/tmp/9/repo",
+		baseSha: "abc",
+	});
+});

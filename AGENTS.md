@@ -73,6 +73,7 @@ Keep skills in sync when architecture, deployment, or debugging knowledge change
 - One Durable Object owns one repository storage. Do not open the same DO SQLite from another process.
 - Keep `PIG_TABLE_PREFIX` stable; changing it does not migrate existing state.
 - Remote workspace IDs must include the repository and task ID; never key runner checkouts by task ID alone across repositories.
+- The runner transport is declared, never negotiated: `inbound` listens and is called; `outbound` opens no port and polls the Worker, which routes each poll to the repository's Durable Object. Both transports must share one operation implementation (`src/runner/operations.ts`).
 - The runner authenticates with `PIG_RUNNER_TOKEN`, validates every path inside the checkout, uses the sanitized shell environment, and receives only short-lived GitHub installation tokens for clone/push.
 - Do not send model provider keys, the App private key, or admin secrets to the runner or its shell.
 - The runner is a trusted execution host. Keep it behind HTTPS and isolate it from unrelated secrets and data.
