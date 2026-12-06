@@ -88,10 +88,10 @@ export interface ControlJobRequest extends JobRequestBase {
 	message: string | null;
 }
 
-/** A mention whose intent has not been resolved yet. */
+/** A mention whose intent has not been resolved yet. Only a comment creates one. */
 export interface IntentJobRequest extends JobRequestBase {
 	kind: "intent";
-	source: JobSource;
+	source: IssueAnchor | PullRequestAnchor;
 	text: string;
 }
 

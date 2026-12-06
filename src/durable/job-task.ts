@@ -530,7 +530,7 @@ async function runPhase(
 				fallbackThinking: deps.config.thinking ?? null,
 				appSlug: deps.config.appSlug,
 				repo: task.input.repo,
-				request: requested as MentionIntent,
+				request: requested,
 				checkpoint: prepared.jobDoc.resolvedIntent,
 				now: () => runtime.now(),
 			});

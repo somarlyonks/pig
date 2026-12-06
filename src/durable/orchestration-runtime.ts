@@ -31,12 +31,11 @@ import {
 	listJobsForRepo,
 } from "./inspect.ts";
 import { createModelRuntime } from "./models.ts";
-import { createOrchestrationTask } from "./orchestration-task.ts";
+import { CODING_NEEDS_HOST_MESSAGE, createOrchestrationTask } from "./orchestration-task.ts";
 import { ORCHESTRATION_TASK_NAME } from "./task-types.ts";
 import type { DispatchPlanInput } from "../dispatch/plan.ts";
 
-const UNSUPPORTED_CODING_MESSAGE =
-	"This PiG deployment runs control commands only. Natural language, work, and review need a host that runs a model: the Node host, or a configured coding execution backend.";
+
 
 export interface OrchestrationRuntimeOptions {
 	storage: Storage;
@@ -121,7 +120,7 @@ export async function createOrchestrationRuntime(
 		if (admission.request.kind === "review" && admission.request.auto) {
 			return { kind: "ignore", reason: "coding jobs are not supported on this host" };
 		}
-		return admissionNotice(admission, UNSUPPORTED_CODING_MESSAGE);
+		return admissionNotice(admission, CODING_NEEDS_HOST_MESSAGE);
 	};
 	const deps = {
 		harness,

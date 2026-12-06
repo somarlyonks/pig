@@ -236,7 +236,6 @@ export async function executeOperation(
 		throw new RunnerError(404, "Workspace not found");
 	}
 	const marker = readMarker(workspaceDir);
-	const remoteUrl = marker?.remoteUrl ?? repositoryUrl("unknown/unknown");
 	switch (operation) {
 		case "read": {
 			const path = requireString(body, "path");
@@ -336,6 +335,12 @@ export async function executeOperation(
 			return { sha };
 		}
 		case "push": {
+			// A missing marker means the checkout is not the one we recorded, so
+			// pushing would target an unknown remote. Fail here, not in git.
+			if (marker === null) {
+				throw new RunnerError(404, "Workspace marker is missing; re-create the workspace");
+			}
+			const remoteUrl = marker.remoteUrl;
 			const token = requireString(body, "token");
 			const branch = requireString(body, "branch");
 			const force = body.force === true;

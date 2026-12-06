@@ -2,11 +2,11 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { parseIntent, resolveIntent, type ResolvedIntent } from "../agent/intent.ts";
 import type { Logger } from "../logger.ts";
-import type { JobRequest, WorkSource } from "../jobs/types.ts";
+import type { JobRequest } from "../jobs/types.ts";
 import { ModelResolutionError, resolveModel } from "./models.ts";
 
 /** A mention whose intent has not been resolved yet. */
-export type MentionIntent = Extract<JobRequest, { kind: "intent" }> & { source: WorkSource };
+export type MentionIntent = Extract<JobRequest, { kind: "intent" }>;
 
 /** The coding backends PiG cannot run without an execution host. */
 export const NEEDS_CODING_HOST = ["work", "review"] as const;

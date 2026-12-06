@@ -192,7 +192,7 @@ test("turns coding commands into an explicit notice", async () => {
 		assert.equal(jobs[0]?.kind, "control");
 		assert.match(
 			[...app.state.comments.values()].join("\n"),
-			/control commands only/,
+			/no coding execution host/,
 		);
 	} finally {
 		await app.runtime.shutdown();
@@ -351,6 +351,36 @@ test("still refuses a code change on a host with no runner", async () => {
 			[...app.state.comments.values()].join("\n"),
 			/no coding execution host/,
 		);
+	} finally {
+		await app.runtime.shutdown();
+	}
+});
+
+test("records a failure reply for a repository-scoped command", async () => {
+	// No GitHub thread exists for a repository-scoped command, so a failure has
+	// to land on the job record or the console never learns why it failed.
+	const app = await setup({ repoFailure: 502 });
+	try {
+		const result = await app.runtime.dispatch({
+			capability: "pig.cancel",
+			params: { repo: "acme/app" },
+			dispatchKey: "orch-failure-1",
+			actor: "alice",
+			receivedAt: Date.now(),
+			notAfter: null,
+		});
+		assert.equal(result.status, 202);
+		const jobId = String(result.body.jobId);
+		let detail = null;
+		const deadline = Date.now() + 15_000;
+		while (Date.now() < deadline) {
+			detail = await app.runtime.getJob(jobId, "acme/app");
+			if (detail && detail.job.status === "failed") break;
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		assert.equal(detail?.job.status, "failed");
+		assert.match(detail?.reply ?? "", /PiG could not complete this request/);
+		assert.match(detail?.reply ?? "", /502/);
 	} finally {
 		await app.runtime.shutdown();
 	}

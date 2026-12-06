@@ -25,7 +25,6 @@ import { JobDoc, appendEvent, type JobDocValue } from "./docs.ts";
 import {
 	ackText,
 	backoffForAttempt,
-	safeUpdateProgress,
 	shouldAck,
 	shouldReportFailure,
 } from "./failure.ts";
@@ -80,12 +79,12 @@ async function deliverOutcome(
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
-	progress: ProgressComment,
+	progress: ProgressComment | null,
 	text: string,
 ): Promise<void> {
 	// A repository-scoped command has no GitHub thread to answer in, so the
 	// answer belongs on the job record where the console reads it back.
-	const delivered = await progress.update(text);
+	const delivered = progress ? await progress.update(text) : false;
 	if (delivered) return;
 	await runtime.commit(async (tx) => {
 		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
@@ -205,7 +204,7 @@ function buildContext(
 }
 
 export const CODING_NEEDS_HOST_MESSAGE =
-	"This PiG deployment has no coding execution host, so it cannot change code or review a pull request. Set PIG_RUNNER_URL and PIG_RUNNER_TOKEN, or run the Node host.";
+	"PiG has no coding execution host here, so it cannot change code or review a pull request. Set PIG_RUNNER_URL and PIG_RUNNER_TOKEN, or run the Node host.";
 
 function runHandler(request: JobRequest, context: OrchestrationContext): Promise<JobOutcome> {
 	switch (request.kind) {
@@ -250,11 +249,13 @@ async function handleFailure(
 	if (jobError.retryable && state.attempt < input.maxAttempts) {
 		const nextAttempt = state.attempt + 1;
 		const until = runtime.now() + backoffForAttempt(state.attempt);
-		await safeUpdateProgress(
+		await deliverOutcome(
+			deps,
+			task,
+			runtime,
+			context,
 			progress,
-			input.request,
-			() => `PiG hit a temporary problem and will retry (attempt ${nextAttempt}/${input.maxAttempts}).`,
-			deps.logger,
+			`PiG hit a temporary problem and will retry (attempt ${nextAttempt}/${input.maxAttempts}).`,
 		);
 		await runtime.commit(async (tx) => {
 			const doc = await tx.doc(JobDoc, jobKey(task.id), null);
@@ -271,12 +272,10 @@ async function handleFailure(
 		return;
 	}
 
-	await safeUpdateProgress(
-		progress,
-		input.request,
-		() => `PiG could not complete this request: ${message}`,
-		deps.logger,
-	);
+	const failureText = `PiG could not complete this request: ${message}`;
+	if (shouldReportFailure(input.request)) {
+		await deliverOutcome(deps, task, runtime, context, progress, failureText);
+	}
 	await runtime.commit(async (tx) => {
 		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
 		doc.status = "failed";
@@ -333,7 +332,7 @@ async function runPhase(
 				fallbackThinking: deps.config.thinking ?? null,
 				appSlug: deps.config.appSlug,
 				repo: task.input.repo,
-				request: requested as MentionIntent,
+				request: requested,
 				checkpoint: jobDoc.resolvedIntent,
 				now: () => runtime.now(),
 			});

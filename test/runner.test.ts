@@ -167,3 +167,29 @@ test("an outbound runner answers tool calls without any inbound port", async () 
 		baseSha: "abc",
 	});
 });
+
+test("refuses to push a workspace whose marker is gone", async () => {
+	const app = await setup();
+	try {
+		const workspace = await app.client.createWorkspace({
+			jobId: "5",
+			repo: "acme/app",
+			ref: "main",
+			localBranch: "pig/5-demo",
+			attempt: 1,
+			token: "t",
+			remoteUrl: app.bare,
+			depth: 1,
+		});
+		assert.ok(workspace.baseSha);
+		// A missing marker means the checkout is not the one we recorded.
+		rmSync(join(app.root, "workspaces", "5", "checkout.json"), { force: true });
+		await assert.rejects(
+			app.client.push("5", { branch: "pig/5-demo", force: false }, "t"),
+			/marker is missing/,
+		);
+	} finally {
+		await app.runner.close();
+		rmSync(app.root, { recursive: true, force: true });
+	}
+});
