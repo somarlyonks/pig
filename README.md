@@ -240,12 +240,12 @@ mkdir -p "$PIG_RUNNER_WORKSPACE_ROOT"
 cd "$HOME/pig-runner/app" && exec node src/runner/main.ts
 ```
 
+The LaunchAgent runs `run.sh` with `RunAtLoad`, plus `KeepAlive → SuccessfulExit → false`, so a crash restarts it while a deliberate stop does not:
+
 ```sh
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.pig-runner.plist
 launchctl print gui/$(id -u)/com.example.pig-runner | grep state
 ```
-
-The LaunchAgent runs `run.sh` with `RunAtLoad`, and `KeepAlive → SuccessfulExit → false` so a crash restarts it while a deliberate stop does not.
 
 Whichever transport you pick, keep its token secret. The runner executes arbitrary work jobs inside per-job checkouts, so treat it as a trusted execution host and isolate it from unrelated secrets and data.
 
