@@ -47,7 +47,15 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		}
 		const runnerUrl = this.env.PIG_RUNNER_URL?.trim();
 		const runnerToken = this.env.PIG_RUNNER_TOKEN?.trim();
-		if ((runnerUrl && !runnerToken) || (!runnerUrl && runnerToken)) {
+		const wantsOutbound =
+			(this.env.PIG_RUNNER_TRANSPORT ?? "").trim().toLowerCase() === "outbound";
+		// An outbound runner needs the token (it authenticates the polls) but has no
+		// URL to call; an inbound one needs both, because PiG calls it.
+		if (wantsOutbound) {
+			if (!runnerToken) {
+				throw new Error("PIG_RUNNER_TRANSPORT=outbound needs PIG_RUNNER_TOKEN");
+			}
+		} else if ((runnerUrl && !runnerToken) || (!runnerUrl && runnerToken)) {
 			throw new Error("Set both PIG_RUNNER_URL and PIG_RUNNER_TOKEN, or neither");
 		}
 		let slot: RunnerCall | null = null;
@@ -68,9 +76,8 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				return slot;
 			},
 		});
-		const wantsOutbound = (this.env.PIG_RUNNER_TRANSPORT ?? "").trim().toLowerCase() === "outbound";
 		const runner: RunnerTransport | null =
-			runnerUrl && runnerToken
+			!wantsOutbound && runnerUrl && runnerToken
 				? new RemoteRunnerClient({ baseUrl: runnerUrl, token: runnerToken })
 				: wantsOutbound
 					? new OutboundRunnerClient(bridge)
