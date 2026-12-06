@@ -40,7 +40,7 @@ import type { Logger } from "../logger.ts";
 import type { RepoConfig } from "../repo-config.ts";
 import { ModelResolutionError, resolveModel } from "./models.ts";
 import { runDurableAgent } from "./agent.ts";
-import { parseIntent, resolveIntent, type ResolvedIntent } from "../agent/intent.ts";
+import { resolveIntentForJob, type MentionIntent } from "./intent-step.ts";
 import { JobDoc, appendEvent, type JobDocValue } from "./docs.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
 import {
@@ -380,94 +380,6 @@ function buildCodingContext(
 	};
 }
 
-type MentionIntent = Extract<JobRequest, { kind: "intent" }> & {
-	source: WorkSource;
-};
-
-function intentToRequest(base: MentionIntent, intent: ResolvedIntent): JobRequest {
-	switch (intent.kind) {
-		case "work":
-			return {
-				...base,
-				kind: "work",
-				target: base.source.type === "pull_request" ? "head" : "new",
-				instructions: intent.instructions,
-			};
-		case "review": {
-			const source = base.source;
-			if (source.type !== "pull_request") {
-				return {
-					...base,
-					kind: "control",
-					action: "notice",
-					message: "Reviews run on pull requests; comment on a PR to review it.",
-				};
-			}
-			return {
-				...base,
-				kind: "review",
-				auto: false,
-				headSha: null,
-				focus: intent.focus,
-				source,
-			};
-		}
-		case "cancel":
-			return { ...base, kind: "control", action: "cancel", message: null };
-		case "help":
-			return { ...base, kind: "control", action: "help", message: null };
-		case "reply":
-			return { ...base, kind: "control", action: "notice", message: intent.text };
-	}
-}
-
-function intentFromCheckpoint(value: JsonValue | null): ResolvedIntent | null {
-	return value === null || typeof value !== "object"
-		? null
-		: parseIntent(value as Record<string, unknown>, "");
-}
-
-async function resolveJobIntent(
-	deps: JobTaskDeps,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
-	context: Context,
-	prepared: PreparedJob,
-	request: MentionIntent,
-): Promise<JobRequest> {
-	const cached = intentFromCheckpoint(prepared.jobDoc.resolvedIntent);
-	if (cached) {
-		deps.logger.debug("Reusing the resolved intent", { jobId: jobKey(task.id) });
-		return intentToRequest(request, cached);
-	}
-	if (!prepared.intentModel) {
-		return intentToRequest(request, {
-			kind: "reply",
-			text: "I could not classify that because no model is configured for this repository.",
-		});
-	}
-	const intent = await resolveIntent(
-		{ models: deps.models, now: () => runtime.now() },
-		{
-			model: prepared.intentModel,
-			text: request.text,
-			context: {
-				repo: task.input.repo,
-				source: { type: request.source.type, number: request.source.number, title: request.source.title },
-				author: request.actor,
-				appSlug: deps.config.appSlug,
-			},
-		},
-	);
-	await runtime.commit(async (tx) => {
-		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-		doc.resolvedIntent = intent as unknown as JsonValue;
-		doc.updatedAt = runtime.now();
-		return undefined;
-	}, context);
-	return intentToRequest(request, intent);
-}
-
 async function runHandler(
 	deps: JobTaskDeps,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
@@ -608,17 +520,31 @@ async function runPhase(
 	try {
 		prepared = await prepareJob(deps, task, progress, jobDoc);
 		const requested = task.input.request;
-		const request =
-			requested.kind === "intent"
-				? await resolveJobIntent(
-						deps,
-						task,
-						runtime,
-						context,
-						prepared,
-						requested as MentionIntent,
-					)
-				: requested;
+		let request = requested;
+		if (requested.kind === "intent") {
+			const resolution = await resolveIntentForJob({
+				models: deps.models,
+				logger: deps.logger,
+				repoConfig: prepared.repoConfig,
+				fallbackModel: deps.config.model ?? null,
+				fallbackThinking: deps.config.thinking ?? null,
+				appSlug: deps.config.appSlug,
+				repo: task.input.repo,
+				request: requested as MentionIntent,
+				checkpoint: prepared.jobDoc.resolvedIntent,
+				now: () => runtime.now(),
+			});
+			request = resolution.request;
+			if (resolution.resolved) {
+				const intent = resolution.resolved;
+				await runtime.commit(async (tx) => {
+					const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+					doc.resolvedIntent = intent as unknown as JsonValue;
+					doc.updatedAt = runtime.now();
+					return undefined;
+				}, context);
+			}
+		}
 		if (request.kind === "work" || request.kind === "review") {
 			workspace = await deps.workspaceFactory({
 				config: deps.config,

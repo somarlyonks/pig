@@ -237,7 +237,7 @@ GET /api/jobs?repo=owner/name&dispatchKey=<key>
 
 `repo` is required even for the dispatch-key lookup: the Worker cannot find the Durable Object that holds the record without it.
 
-A Worker without `PIG_RUNNER_URL` and `PIG_RUNNER_TOKEN` runs as an orchestration host: control commands work, and a work or review command becomes a notice job that explains it needs a coding execution backend. Such a downgraded command stays resolvable by its dispatch key.
+A Worker without `PIG_RUNNER_URL` and `PIG_RUNNER_TOKEN` runs as an orchestration host: control commands work and a natural-language mention is classified and answered by a model, while a work or review command becomes a notice job that explains it needs a coding execution backend. Such a downgraded command stays resolvable by its dispatch key.
 
 Limitations:
 
@@ -264,7 +264,7 @@ The Node host below remains the simplest full-featured single-process deployment
 
 `/pig` works as an alias. Explicit words (`fix`, `review`, `cancel`, `help`) skip the classification entirely.
 
-Classification happens inside the job, after admission: the comment is admitted once, then a model turns the text into work, review, cancel, help, or a plain reply, and the answer is stored on the job. So "what's the status?" gets an answer, "looks good to me" gets a thank-you, and neither opens a pull request. On a host without a model (Cloudflare without a runner) any natural-language mention gets a notice instead, while `help` and `cancel` still work because they need no model.
+Classification happens inside the job, after admission: the comment is admitted once, then a model turns the text into work, review, cancel, help, or a plain reply, and the answer is stored on the job. So "what's the status?" gets an answer, "looks good to me" gets a thank-you, and neither opens a pull request. Classification needs a model, not an execution host: a model call is one HTTPS request. A Worker with `PIG_MODEL` and a provider key classifies and answers mentions even without a runner; only the resulting code change or review needs one.
 
 Automatic review runs on PR open, reopen, synchronize, and ready-for-review. It is deduplicated per head SHA, skips drafts, and never reviews PiG's own PRs.
 

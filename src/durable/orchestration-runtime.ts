@@ -8,6 +8,7 @@ import {
 	type Wake,
 } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../config.ts";
+import type { Models } from "@earendil-works/pi-ai/models";
 import type { AdmissionPlan } from "../webhooks/plan.ts";
 import type { GitHubClients } from "../github/app.ts";
 import { RepoConfigLoader } from "../github/repo-config.ts";
@@ -29,7 +30,7 @@ import {
 	getJobDetail,
 	listJobsForRepo,
 } from "./inspect.ts";
-import { createNoModels } from "./no-models.ts";
+import { createModelRuntime } from "./models.ts";
 import { createOrchestrationTask } from "./orchestration-task.ts";
 import { ORCHESTRATION_TASK_NAME } from "./task-types.ts";
 import type { DispatchPlanInput } from "../dispatch/plan.ts";
@@ -43,6 +44,7 @@ export interface OrchestrationRuntimeOptions {
 	clients: GitHubClients;
 	logger: Logger;
 	configLoader?: RepoConfigLoader;
+	models?: Models;
 	now?: () => number;
 	onWake?: (wake: Wake) => void;
 	onReport?: (report: Report) => void;
@@ -72,7 +74,7 @@ export async function createOrchestrationRuntime(
 ): Promise<OrchestrationRuntime> {
 	const { config, logger } = options;
 	const registry = createRegistry();
-	const models = createNoModels();
+	const models = options.models ?? createModelRuntime();
 	const onReport =
 		options.onReport ??
 		((report: Report) => {
@@ -100,6 +102,7 @@ export async function createOrchestrationRuntime(
 		logger,
 		clients: options.clients,
 		configLoader,
+		models,
 		harness,
 		listJobs: (repo, limit) =>
 			listJobsForRepo(harness, ORCHESTRATION_TASK_NAME, repo, limit),
@@ -110,9 +113,11 @@ export async function createOrchestrationRuntime(
 	harness.resume();
 
 	const constrainAdmission = (admission: AdmissionPlan): AdmissionDecision => {
-		// Only control jobs need no model and no workspace. Everything else,
-		// including an unresolved natural-language mention, needs both.
+		// Control and an unresolved mention need no coding host: a model call is
+		// just HTTPS, which this host can do. Only work and review need one, and
+		// an intent that resolves to those answers with a notice instead.
 		if (admission.request.kind === "control") return admission;
+		if (admission.request.kind === "intent") return admission;
 		if (admission.request.kind === "review" && admission.request.auto) {
 			return { kind: "ignore", reason: "coding jobs are not supported on this host" };
 		}

@@ -17,7 +17,7 @@ Read `ARCHITECTURE.md` for the product contract and `README.md` for operator set
 | Durable storage | SQLite file, one process | SQLite inside a per-repository Durable Object |
 | Scheduling | `pi-durable` timers | DO alarm + `onWake` |
 | Full coding jobs | Yes, local tools | Yes, only with a remote runner |
-| No-runner mode | n/a | `pig.orchestration`: control only (no model, so no intent resolution) |
+| No-runner mode | n/a | `pig.orchestration`: control + intent classification; work/review become a notice |
 | Model calls | In-process `pi-ai` | In the DO (`pi-ai`) |
 | Coding tools | `NodeExecutionEnv` in-process | Authenticated remote runner |
 | Deployment | `npm run dev`, Docker | `npm run cf:deploy`, Wrangler |
@@ -84,7 +84,7 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 ## Mode switching
 
 Cloudflare without `PIG_RUNNER_URL` + `PIG_RUNNER_TOKEN` uses `pig.orchestration`:
-- control work
+- control work, and natural-language mentions are classified and answered (model calls need no execution host)
 - manual work/review become a notice
 - automatic reviews are ignored
 - no model calls

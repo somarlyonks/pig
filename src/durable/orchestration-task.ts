@@ -9,10 +9,12 @@ import {
 	type TaskRuntime,
 } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../config.ts";
+import type { Models } from "@earendil-works/pi-ai/models";
 import type { GitHubClients } from "../github/app.ts";
 import { fetchRepository, splitRepository, type RepositoryInfo } from "../github/repo.ts";
 import type { RepoConfigLoader } from "../github/repo-config.ts";
 import type { OrchestrationContext, JobOutcome, JobSummary } from "../jobs/context.ts";
+import { NEEDS_CODING_HOST, resolveIntentForJob, type MentionIntent } from "./intent-step.ts";
 import { PermanentJobError, toJobError, truncateError } from "../jobs/errors.ts";
 import { runControlJob } from "../jobs/handlers/control.ts";
 import type { JobRequest } from "../jobs/types.ts";
@@ -41,6 +43,7 @@ export interface OrchestrationTaskDeps {
 	logger: Logger;
 	clients: GitHubClients;
 	configLoader: RepoConfigLoader;
+	models: Models;
 	harness: Harness;
 	listJobs(repo: string, limit: number): Promise<JobSummary[]>;
 	cancelRepoJobs(repo: string, exceptTaskId: TaskId): Promise<{ cancelled: number; running: number }>;
@@ -146,6 +149,7 @@ function buildContext(
 	prepared: PreparedJob,
 	progress: ProgressComment,
 	jobDoc: Awaited<ReturnType<typeof readJobDoc>>,
+	request: JobRequest,
 ): OrchestrationContext {
 	const input = task.input;
 	const state = task.state.checkpoint;
@@ -154,12 +158,12 @@ function buildContext(
 			id: jobKey(task.id),
 			installationId: input.installationId,
 			repo: input.repo,
-			kind: input.request.kind,
+			kind: request.kind,
 			attempts: state.attempt,
 			maxAttempts: input.maxAttempts,
 			createdAt: input.createdAt,
 		},
-		request: input.request,
+		request,
 		repoInfo: prepared.repoInfo,
 		config: prepared.repoConfig,
 		octokit: prepared.octokit,
@@ -200,12 +204,26 @@ function buildContext(
 	return jobContext;
 }
 
+export const CODING_NEEDS_HOST_MESSAGE =
+	"This PiG deployment has no coding execution host, so it cannot change code or review a pull request. Set PIG_RUNNER_URL and PIG_RUNNER_TOKEN, or run the Node host.";
+
 function runHandler(request: JobRequest, context: OrchestrationContext): Promise<JobOutcome> {
 	switch (request.kind) {
 		case "control":
 			return runControlJob(context);
-		default:
-			return Promise.reject(new Error("This host does not run coding jobs."));
+		case "work":
+		case "review":
+			return Promise.resolve({
+				comment: CODING_NEEDS_HOST_MESSAGE,
+				summary: "Coding command needs an execution host",
+				result: { needsCodingHost: true, intent: request.kind },
+			});
+		case "intent":
+			return Promise.resolve({
+				comment: CODING_NEEDS_HOST_MESSAGE,
+				summary: "Unresolved intent",
+				result: { needsCodingHost: true },
+			});
 	}
 }
 
@@ -304,8 +322,43 @@ async function runPhase(
 	let prepared: PreparedJob | null = null;
 	try {
 		prepared = await prepareJob(deps, task, progress);
-		const jobContext = buildContext(deps, task, runtime, context, prepared, progress, jobDoc);
-		const outcome = await runHandler(task.input.request, jobContext);
+		const requested = task.input.request;
+		let request = requested;
+		if (requested.kind === "intent") {
+			const resolution = await resolveIntentForJob({
+				models: deps.models,
+				logger: deps.logger,
+				repoConfig: prepared.repoConfig,
+				fallbackModel: deps.config.model ?? null,
+				fallbackThinking: deps.config.thinking ?? null,
+				appSlug: deps.config.appSlug,
+				repo: task.input.repo,
+				request: requested as MentionIntent,
+				checkpoint: jobDoc.resolvedIntent,
+				now: () => runtime.now(),
+			});
+			request = resolution.request;
+			if (resolution.resolved) {
+				const intent = resolution.resolved;
+				await runtime.commit(async (tx) => {
+					const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+					doc.resolvedIntent = intent as unknown as JsonValue;
+					doc.updatedAt = runtime.now();
+					return undefined;
+				}, context);
+			}
+		}
+		const jobContext = buildContext(
+			deps,
+			task,
+			runtime,
+			context,
+			prepared,
+			progress,
+			jobDoc,
+			request,
+		);
+		const outcome = await runHandler(request, jobContext);
 		if (runtime.signal.aborted) return;
 		if (outcome.comment !== null) {
 			await deliverOutcome(deps, task, runtime, context, progress, outcome.comment);
