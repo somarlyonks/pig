@@ -940,3 +940,69 @@ test("answers a console control command on the job instead of GitHub", async () 
 		await app.close();
 	}
 });
+
+function intentRequest(text: string): JobRequest {
+	return {
+		kind: "intent",
+		origin: "github",
+		actor: "alice",
+		text,
+		source: { type: "pull_request", number: 5, title: "Add app" },
+		trigger: {
+			commentId: 1004,
+			commentBody: `@pig ${text}`,
+			commentAuthor: "alice",
+			reviewComment: null,
+		},
+		receivedAt: Date.now(),
+	};
+}
+
+test("resolves a natural-language mention into a reply instead of a code change", async () => {
+	const app = await setup({
+		responses: [
+			fauxAssistantMessage('{"intent":"reply","text":"Nothing is running right now."}'),
+		],
+	});
+	try {
+		const id = await app.run(intentRequest("what's going on?"));
+		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
+		assert.equal(record.state.outcome?.status, "completed");
+		const doc = await app.harness.snapshot(JobDoc, String(id), BACKGROUND_CONTEXT);
+		assert.deepEqual(doc?.resolvedIntent, { kind: "reply", text: "Nothing is running right now." });
+		assert.equal(doc?.summary, "Control command: notice");
+		assert.equal(app.state.pullRequests.length, 0, "no pull request for a question");
+		assert.match([...app.state.comments.values()].join("\n"), /Nothing is running right now/);
+	} finally {
+		await app.close();
+	}
+});
+
+test("never turns an unparseable classification into a code change", async () => {
+	const app = await setup({ responses: [fauxAssistantMessage("I think so?")] });
+	try {
+		const id = await app.run(intentRequest("looks good to me"));
+		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
+		assert.equal(record.state.outcome?.status, "completed");
+		assert.equal(app.state.pullRequests.length, 0);
+		const doc = await app.harness.snapshot(JobDoc, String(id), BACKGROUND_CONTEXT);
+		assert.equal((doc?.resolvedIntent as { kind?: string } | null)?.kind, "reply");
+		assert.match([...app.state.comments.values()].join("\n"), /could not tell what to do/);
+	} finally {
+		await app.close();
+	}
+});
+
+test("resolves a natural-language stop into cancellation", async () => {
+	const app = await setup({
+		responses: [fauxAssistantMessage('{"intent":"cancel"}')],
+	});
+	try {
+		const id = await app.run(intentRequest("please stop everything"));
+		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
+		assert.equal(record.state.outcome?.status, "completed");
+		assert.match([...app.state.comments.values()].join("\n"), /Cancellation requested/);
+	} finally {
+		await app.close();
+	}
+});

@@ -20,6 +20,8 @@ export function ackText(request: JobRequest): string {
 			return "PiG is reviewing this pull request.";
 		case "control":
 			return "";
+		case "intent":
+			return "PiG is working out what you asked for.";
 	}
 }
 

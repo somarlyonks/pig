@@ -180,7 +180,7 @@ test("turns coding commands into an explicit notice", async () => {
 		assert.equal(jobs[0]?.kind, "control");
 		assert.match(
 			[...app.state.comments.values()].join("\n"),
-			/control jobs only/,
+			/control commands only/,
 		);
 	} finally {
 		await app.runtime.shutdown();

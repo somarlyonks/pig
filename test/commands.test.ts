@@ -18,7 +18,7 @@ test("parses help and cancel commands", () => {
 	assert.deepEqual(parseMentionCommand("@pig stop", "pig"), { kind: "cancel" });
 });
 
-test("parses review focus and plain work requests", () => {
+test("keeps explicit commands and defers the rest to intent resolution", () => {
 	assert.deepEqual(parseMentionCommand("@pig review", "pig"), {
 		kind: "review",
 		focus: null,
@@ -31,9 +31,10 @@ test("parses review focus and plain work requests", () => {
 		kind: "work",
 		instructions: "the failing tests",
 	});
+	// Natural language is not guessed here: the job resolves it with a model.
 	assert.deepEqual(parseMentionCommand("@pig add unit tests for the parser", "pig"), {
-		kind: "work",
-		instructions: "add unit tests for the parser",
+		kind: "intent",
+		text: "add unit tests for the parser",
 	});
 	assert.deepEqual(parseMentionCommand("@pig implement retries", "pig"), {
 		kind: "work",
@@ -51,7 +52,7 @@ test("accepts the bot-style mention @slug[bot]", () => {
 	const review = parseMentionCommand("@pig[bot] review focus on tests", "pig");
 	assert.deepEqual(review, { kind: "review", focus: "focus on tests" });
 	const work = parseMentionCommand("@pig[bot] add tests", "pig");
-	assert.deepEqual(work, { kind: "work", instructions: "add tests" });
+	assert.deepEqual(work, { kind: "intent", text: "add tests" });
 });
 
 test("does not treat a longer slug as a mention of a shorter one", () => {

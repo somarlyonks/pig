@@ -256,13 +256,15 @@ The Node host below remains the simplest full-featured single-process deployment
 
 | Command | Behavior |
 | --- | --- |
-| `@pig <instructions>` | Work request. On an issue: open a PR. On a PR: push a fix to its branch. |
+| `@pig <anything>` | Natural language. The job decides whether you asked for a change, a review, a cancellation, help, or just an answer. |
 | `@pig fix <instructions>` | Same, explicit. |
 | `@pig review [focus]` | Review the current PR. |
 | `@pig cancel` | Cancel queued/waiting/sleeping jobs and stop the running job. |
 | `@pig help` | Usage reminder. |
 
-`/pig` works as an alias.
+`/pig` works as an alias. Explicit words (`fix`, `review`, `cancel`, `help`) skip the classification entirely.
+
+Classification happens inside the job, after admission: the comment is admitted once, then a model turns the text into work, review, cancel, help, or a plain reply, and the answer is stored on the job. So "what's the status?" gets an answer, "looks good to me" gets a thank-you, and neither opens a pull request. On a host without a model (Cloudflare without a runner) any natural-language mention gets a notice instead, while `help` and `cancel` still work because they need no model.
 
 Automatic review runs on PR open, reopen, synchronize, and ready-for-review. It is deduplicated per head SHA, skips drafts, and never reviews PiG's own PRs.
 

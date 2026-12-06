@@ -35,7 +35,7 @@ import { ORCHESTRATION_TASK_NAME } from "./task-types.ts";
 import type { DispatchPlanInput } from "../dispatch/plan.ts";
 
 const UNSUPPORTED_CODING_MESSAGE =
-	"This PiG deployment runs control jobs only. Work and review commands need the Node host or a configured coding execution backend.";
+	"This PiG deployment runs control commands only. Natural language, work, and review need a host that runs a model: the Node host, or a configured coding execution backend.";
 
 export interface OrchestrationRuntimeOptions {
 	storage: Storage;
@@ -110,6 +110,8 @@ export async function createOrchestrationRuntime(
 	harness.resume();
 
 	const constrainAdmission = (admission: AdmissionPlan): AdmissionDecision => {
+		// Only control jobs need no model and no workspace. Everything else,
+		// including an unresolved natural-language mention, needs both.
 		if (admission.request.kind === "control") return admission;
 		if (admission.request.kind === "review" && admission.request.auto) {
 			return { kind: "ignore", reason: "coding jobs are not supported on this host" };

@@ -148,6 +148,12 @@ function buildCommentAdmission(input: CommandJobInput): AdmissionPlan {
 				2,
 			);
 		}
+		case "intent":
+			return admit(
+				"intent",
+				{ kind: "intent", text: command.text, source: input.source, ...base },
+				2,
+			);
 		case "work":
 			return admit(
 				"work",

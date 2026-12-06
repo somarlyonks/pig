@@ -20,11 +20,13 @@ Users interact by commenting on an issue or pull request:
 
 | Command | Effect |
 | --- | --- |
-| `@pig <anything>` | Work request: change code and open/update a pull request |
+| `@pig <anything>` | Natural language: the job resolves it into work, review, cancel, help, or a plain reply |
 | `@pig fix <instructions>` | Same as above, explicit work request |
 | `@pig review [focus]` | Review the current pull request, optionally focusing on a topic |
 | `@pig cancel` | Cancel queued/waiting/sleeping jobs and stop the running job |
 | `@pig help` | Show usage |
+
+An explicit keyword (`fix`, `review`, `cancel`, `stop`, `help`) is resolved at planning time and costs no model call. Any other text becomes an `intent` job: admission is committed first, then the job resolves the text with a model into work, review, cancel, help, or a reply, and records that resolution in its checkpoint so a retry reuses it. This keeps the command key stable, makes the decision auditable, and means a question or a compliment never turns into a pull request. A host that cannot run a model resolves nothing: it answers with a notice.
 
 When an operator configures an allowlist, PiG acts only for those GitHub logins and ignores every other actor before admission, including automatic reviews of pull requests they opened. With no allowlist, any author the repository authorizes may use PiG.
 
@@ -92,7 +94,7 @@ Ignored events (no mention, bot author, unsupported action) also record their de
 ### Ordering and concurrency
 
 - Agent jobs for one repository run in admission order. Each new job task waits on the previous agent job task for that repository before doing work. A terminal, failed, or cancelled predecessor does not block the successor.
-- Control jobs (`help`, `cancel`, and notices) bypass the repository chain so cancellation stays responsive. They still require authorization.
+- Control jobs (`help`, `cancel`, and notices) bypass the repository chain so cancellation stays responsive. An `intent` job is chained, because it may become work. They still require authorization.
 - Different repositories may run concurrently. There is no global concurrency cap in v1; the operator limits concurrency by limiting repositories and host resources.
 
 ### Retries and recovery

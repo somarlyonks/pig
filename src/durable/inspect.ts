@@ -78,9 +78,27 @@ function taskError(record: TaskRecord<unknown, unknown, unknown>): string | null
 	return null;
 }
 
+function resolvedKind(
+	input: JobTaskInput,
+	doc: { resolvedIntent?: unknown } | undefined,
+): JobKind {
+	const intent = doc?.resolvedIntent as { kind?: unknown } | null | undefined;
+	switch (intent?.kind) {
+		case "work":
+		case "review":
+			return intent.kind;
+		case "cancel":
+		case "help":
+		case "reply":
+			return "control";
+		default:
+			return input.request.kind as JobKind;
+	}
+}
+
 function toSummary(
 	record: TaskRecord<unknown, unknown, unknown>,
-	doc: { summary: string | null; error: string | null; attempt: number } | undefined,
+	doc: { summary: string | null; error: string | null; attempt: number; resolvedIntent?: unknown } | undefined,
 ): JobSummary {
 	const input = taskInput(record);
 	const status =
@@ -89,7 +107,7 @@ function toSummary(
 			: mapLiveStatus(record.state.status);
 	return {
 		id: String(record.id),
-		kind: input.request.kind as JobKind,
+		kind: resolvedKind(input, doc),
 		origin: input.request.origin,
 		status,
 		attempts: taskAttempt(record, doc?.attempt),

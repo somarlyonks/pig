@@ -207,15 +207,14 @@ test("queues cancellation without touching jobs in the planner", () => {
 	assert.equal(plan.maxAttempts, 1);
 });
 
-test("treats an unknown subcommand as work instructions", () => {
-	// There is no release command any more: `@pig release ...` is a work request
-	// whose instructions happen to start with "release".
+test("defers an unrecognised command to intent resolution", () => {
 	const plan = admission(
 		planWebhook("issue_comment", issueCommentPayload({ body: "@pig release banana" }), "pig"),
 	);
-	assert.equal(plan.jobKind, "work");
-	assert.equal(plan.request.kind, "work");
-	assert.equal(plan.request.kind === "work" ? plan.request.instructions : null, "release banana");
+	assert.equal(plan.jobKind, "intent");
+	assert.equal(plan.chained, true);
+	assert.equal(plan.request.kind, "intent");
+	assert.equal(plan.request.kind === "intent" ? plan.request.text : null, "release banana");
 });
 
 test("handles inline review comments with file and line context", () => {

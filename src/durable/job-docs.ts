@@ -17,6 +17,7 @@ export function emptyJobDoc(): JobDocValue {
 		summary: null,
 		error: null,
 		reply: null,
+		resolvedIntent: null,
 		events: [],
 		updatedAt: 0,
 	};

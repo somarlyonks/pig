@@ -4,6 +4,7 @@ export type ParsedCommand =
 	| { kind: "cancel" }
 	| { kind: "review"; focus: string | null }
 	| { kind: "work"; instructions: string }
+	| { kind: "intent"; text: string }
 	| { kind: "invalid"; message: string };
 
 function escapeRegExp(value: string): string {
@@ -58,6 +59,9 @@ export function parseMentionCommand(body: string, appSlug: string): ParsedComman
 			return { kind: "work", instructions };
 		}
 		default:
-			return { kind: "work", instructions: rest };
+			// Natural language: the intent is resolved with a model inside the job,
+			// after admission, so the command key stays stable and the decision is
+			// made once.
+			return { kind: "intent", text: rest };
 	}
 }

@@ -1,4 +1,4 @@
-export type JobKind = "review" | "work" | "control";
+export type JobKind = "review" | "work" | "control" | "intent";
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 /** Where a command came from. Only the reply channel and audit trail differ. */
@@ -88,4 +88,15 @@ export interface ControlJobRequest extends JobRequestBase {
 	message: string | null;
 }
 
-export type JobRequest = ReviewJobRequest | WorkJobRequest | ControlJobRequest;
+/** A mention whose intent has not been resolved yet. */
+export interface IntentJobRequest extends JobRequestBase {
+	kind: "intent";
+	source: JobSource;
+	text: string;
+}
+
+export type JobRequest =
+	| ReviewJobRequest
+	| WorkJobRequest
+	| ControlJobRequest
+	| IntentJobRequest;

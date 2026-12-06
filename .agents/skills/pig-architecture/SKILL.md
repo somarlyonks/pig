@@ -17,7 +17,7 @@ Read `ARCHITECTURE.md` for the product contract and `README.md` for operator set
 | Durable storage | SQLite file, one process | SQLite inside a per-repository Durable Object |
 | Scheduling | `pi-durable` timers | DO alarm + `onWake` |
 | Full coding jobs | Yes, local tools | Yes, only with a remote runner |
-| No-runner mode | n/a | `pig.orchestration`: control only |
+| No-runner mode | n/a | `pig.orchestration`: control only (no model, so no intent resolution) |
 | Model calls | In-process `pi-ai` | In the DO (`pi-ai`) |
 | Coding tools | `NodeExecutionEnv` in-process | Authenticated remote runner |
 | Deployment | `npm run dev`, Docker | `npm run cf:deploy`, Wrangler |
