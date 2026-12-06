@@ -22,10 +22,10 @@ Tests use `node --test` with Node type stripping. Import source with explicit `.
 
 ## Test map
 
-- `test/commands.test.ts` — @pig parsing, mentions, release flags.
+- `test/commands.test.ts` — @pig parsing, mentions, `[bot]` suffix.
 - `test/webhooks.test.ts` — pure webhook planning.
 - `test/admission.test.ts` — atomic admission, dedupe, per-repo chain.
-- `test/job-task.test.ts` — full Node job task: control, auth, failure, retry, cancel, work, review, release.
+- `test/job-task.test.ts` — full Node job task: control, auth, failure, retry, cancel, work, review.
 - `test/orchestration.test.ts` — Cloudflare no-runner runtime: control, notices, ignored auto reviews, alarm.
 - `test/runner.test.ts` — runner client/server: checkout, read/write/bash, commit/push, path traversal.
 - `test/remote-job.test.ts` — full remote work job: runner + remote tools + faux model + fake GitHub.
@@ -38,7 +38,7 @@ Tests use `node --test` with Node type stripping. Import source with explicit `.
 - `test/console-assistant.test.ts` — proposal-only assistant with a faux model.
 - `test/worker-kit.test.ts` — the worker protocol for non-PiG agents.
 - `test/e2e.test.ts` — vertical slice over HTTP: console enroll → dispatch → PiG patch job → branch, draft PR, observation, reply.
-- `test/doctor.test.ts` — deployment preflight: credentials, granted permissions, installation, repo, model.
+- `test/doctor.test.ts` — deployment preflight: credentials, granted permissions, subscribed events, installation, repo, model.
 - `test/smoke.test.ts` — synthetic signed delivery: payload planning, signature, real server round trip.
 
 Live checks that need real credentials (never in CI):
@@ -48,7 +48,7 @@ npm run doctor -- owner/name
 npm run smoke -- owner/name <issue-or-pr> [--work] [--actor=login]
 ```
 - `test/git.test.ts` — Git safety, workflow guard, askpass, commit.
-- `test/contract.test.ts`, `diff.test.ts`, `semver.test.ts`, `repo-config.test.ts`, `verify.test.ts` — pure helpers.
+- `test/contract.test.ts`, `diff.test.ts`, `repo-config.test.ts`, `verify.test.ts`, `private-key.test.ts` — pure helpers.
 
 ## Durable test patterns
 
@@ -112,7 +112,7 @@ npm run smoke -- owner/name <issue-or-pr> [--work] [--actor=login]
 ## Change checklists
 
 - **Engine/admission**: `npm run check`; add MemoryStorage tests; confirm replay/chain/cancel.
-- **Handler/GitHub**: job-task work/review/release tests; check checkpoints/idempotency; no default-branch/force-push regressions.
+- **Handler/GitHub**: job-task work/review tests; check checkpoints/idempotency; no default-branch/force-push regressions.
 - **Runner/remote tools**: runner test + remote job test; path traversal; token handling; cleanup.
 - **Cloudflare**: cf:typecheck + dry-run + bundle grep; mode choice; alarm; admin repo requirement.
 - **Docs**: update `ARCHITECTURE.md` for behavior; README for operator changes; AGENTS for invariants.

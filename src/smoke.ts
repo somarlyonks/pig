@@ -6,10 +6,11 @@ export interface SmokeOptions {
 	installationId: number;
 	anchor: { number: number; title: string | null; isPullRequest?: boolean };
 	actor: string;
-	mode: "status" | "work";
+	mode: "help" | "work" | "review";
 	instructions: string;
 	baseUrl: string;
 	webhookSecret: string;
+	appSlug: string;
 	getJob(id: string): Promise<JobDetail | null>;
 	fetch?: typeof fetch;
 	now?: () => number;
@@ -69,10 +70,19 @@ export function buildIssueCommentPayload(options: {
 }
 
 export function smokeCommand(options: {
-	mode: "status" | "work";
+	mode: "help" | "work" | "review";
 	instructions: string;
+	appSlug?: string;
 }): string {
-	return options.mode === "status" ? "@pig status" : `@pig fix ${options.instructions}`;
+	const mention = `@${options.appSlug ?? "pig"}`;
+	switch (options.mode) {
+		case "help":
+			return `${mention} help`;
+		case "review":
+			return `${mention} review`;
+		case "work":
+			return `${mention} fix ${options.instructions}`;
+	}
 }
 
 async function poll(
@@ -104,7 +114,11 @@ export async function runSmoke(options: SmokeOptions): Promise<SmokeReport> {
 		number: options.anchor.number,
 		title: options.anchor.title,
 		actor: options.actor,
-		body: smokeCommand({ mode: options.mode, instructions: options.instructions }),
+		body: smokeCommand({
+			mode: options.mode,
+			instructions: options.instructions,
+			appSlug: options.appSlug,
+		}),
 		commentId: now(),
 		isPullRequest: options.anchor.isPullRequest === true,
 		now: now(),

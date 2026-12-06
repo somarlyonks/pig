@@ -5,6 +5,8 @@ import { join } from "node:path";
 import type { Octokit } from "@octokit/rest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { MemoryStorage } from "@earendil-works/pi-durable";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import type { AppConfig } from "../src/config.ts";
 import type { GitHubClients } from "../src/github/app.ts";
 import type { Logger } from "../src/logger.ts";
@@ -40,12 +42,17 @@ interface FakeState {
 
 function fakeOctokit(state: FakeState): Octokit {
 	return {
-		request: async () => ({
-			data: {
-				token: "fake",
-				expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
-			},
-		}),
+		request: async (route: string) => {
+			if (route === "GET /repos/{owner}/{repo}/installation") {
+				return { data: { id: 42 } };
+			}
+			return {
+				data: {
+					token: "fake",
+					expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+				},
+			};
+		},
 		repos: {
 			get: async () => {
 				if (state.repoFailure !== null) throw httpError(state.repoFailure);
@@ -88,6 +95,8 @@ function config(): AppConfig {
 		jobTimeoutMs: 60_000,
 		logLevel: "error",
 		adminToken: undefined,
+		allowedActors: [],
+		servedRepos: [],
 		console: null,
 	};
 }
@@ -111,7 +120,9 @@ function commentPayload(body: string, id = 1001): Record<string, unknown> {
 	};
 }
 
-async function setup(options: { repoFailure?: number | null } = {}) {
+async function setup(
+	options: { repoFailure?: number | null; replies?: string[] } = {},
+) {
 	const state: FakeState = {
 		permission: "write",
 		comments: new Map(),
@@ -124,11 +135,18 @@ async function setup(options: { repoFailure?: number | null } = {}) {
 		installation: () => octokit,
 	};
 	const logger = silentLogger();
+	const models = createModels();
+	if (options.replies) {
+		const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+		faux.setResponses(options.replies.map((text) => fauxAssistantMessage(text)));
+		models.setProvider(faux.provider);
+	}
 	const runtime = await createOrchestrationRuntime({
 		storage: new MemoryStorage(),
 		config: config(),
 		clients,
 		logger,
+		...(options.replies ? { models } : {}),
 	});
 	return { runtime, state };
 }
@@ -174,7 +192,7 @@ test("turns coding commands into an explicit notice", async () => {
 		assert.equal(jobs[0]?.kind, "control");
 		assert.match(
 			[...app.state.comments.values()].join("\n"),
-			/control and release jobs only/,
+			/no coding execution host/,
 		);
 	} finally {
 		await app.runtime.shutdown();
@@ -231,6 +249,138 @@ test("projects sleeping tasks onto the next alarm", async () => {
 		}
 		assert.ok(alarm !== undefined);
 		assert.ok(alarm! > now);
+	} finally {
+		await app.runtime.shutdown();
+	}
+});
+
+test("answers a repository-scoped console command on the job record", async () => {
+	{
+		const app = await setup();
+		try {
+			const result = await app.runtime.dispatch({
+				capability: "pig.cancel",
+				params: { repo: "acme/app" },
+				dispatchKey: "orch-reply-1",
+				actor: "alice",
+				receivedAt: Date.now(),
+				notAfter: null,
+			});
+			assert.equal(result.status, 202);
+			const jobId = String(result.body.jobId);
+			const deadline = Date.now() + 10_000;
+			let detail = null;
+			while (Date.now() < deadline) {
+				detail = await app.runtime.getJob(jobId, "acme/app");
+				if (detail && detail.job.status !== "queued" && detail.job.status !== "running") break;
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			assert.equal(detail?.job.status, "succeeded");
+			assert.match(detail?.reply ?? "", /Cancellation requested/);
+		} finally {
+			await app.runtime.shutdown();
+		}
+	}
+});
+
+test("a downgraded notice is still found by its dispatch key", async () => {
+	const app = await setup();
+	try {
+		const result = await app.runtime.dispatch({
+			capability: "pig.work",
+			params: { repo: "acme/app", instructions: "Add a file" },
+			dispatchKey: "orch-notice-1",
+			actor: "alice",
+			receivedAt: Date.now(),
+			notAfter: null,
+		});
+		assert.equal(result.status, 202);
+		let found = null;
+		const deadline = Date.now() + 10_000;
+		while (Date.now() < deadline) {
+			found = await app.runtime.getJobByCommandKey("dispatch:orch-notice-1");
+			if (found && found.job.status === "succeeded") break;
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		assert.ok(found, "the console must be able to resolve what its dispatch created");
+		assert.equal(found.job.kind, "control");
+		assert.equal(found.job.status, "succeeded");
+	} finally {
+		await app.runtime.shutdown();
+	}
+});
+
+test("answers a natural-language mention with a model, without a coding host", async () => {
+	const app = await setup({ replies: ['{"intent":"reply","text":"Nothing is running."}'] });
+	try {
+		const result = await app.runtime.admit({
+			event: "issue_comment",
+			deliveryId: "d-nl",
+			payload: commentPayload("@pig what's going on?"),
+		});
+		assert.equal(result.status, 202);
+		await app.runtime.harness.waitForTask(
+			Number(result.body.jobId) as never,
+			BACKGROUND_CONTEXT,
+		);
+		const jobs = await app.runtime.listJobs("acme/app", 10);
+		assert.equal(jobs[0]?.kind, "control");
+		assert.match(
+			[...app.state.comments.values()].join("\n"),
+			/Nothing is running\./,
+		);
+	} finally {
+		await app.runtime.shutdown();
+	}
+});
+
+test("still refuses a code change on a host with no runner", async () => {
+	const app = await setup({ replies: ['{"intent":"work","instructions":"add tests"}'] });
+	try {
+		const result = await app.runtime.admit({
+			event: "issue_comment",
+			deliveryId: "d-nl-work",
+			payload: commentPayload("@pig can you add tests"),
+		});
+		assert.equal(result.status, 202);
+		await app.runtime.harness.waitForTask(
+			Number(result.body.jobId) as never,
+			BACKGROUND_CONTEXT,
+		);
+		assert.match(
+			[...app.state.comments.values()].join("\n"),
+			/no coding execution host/,
+		);
+	} finally {
+		await app.runtime.shutdown();
+	}
+});
+
+test("records a failure reply for a repository-scoped command", async () => {
+	// No GitHub thread exists for a repository-scoped command, so a failure has
+	// to land on the job record or the console never learns why it failed.
+	const app = await setup({ repoFailure: 502 });
+	try {
+		const result = await app.runtime.dispatch({
+			capability: "pig.cancel",
+			params: { repo: "acme/app" },
+			dispatchKey: "orch-failure-1",
+			actor: "alice",
+			receivedAt: Date.now(),
+			notAfter: null,
+		});
+		assert.equal(result.status, 202);
+		const jobId = String(result.body.jobId);
+		let detail = null;
+		const deadline = Date.now() + 15_000;
+		while (Date.now() < deadline) {
+			detail = await app.runtime.getJob(jobId, "acme/app");
+			if (detail && detail.job.status === "failed") break;
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		assert.equal(detail?.job.status, "failed");
+		assert.match(detail?.reply ?? "", /PiG could not complete this request/);
+		assert.match(detail?.reply ?? "", /502/);
 	} finally {
 		await app.runtime.shutdown();
 	}

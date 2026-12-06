@@ -89,47 +89,6 @@ export const PIG_CAPABILITIES: CapabilityDescriptor[] = [
 		],
 	},
 	{
-		name: "pig.release",
-		description: "Tag the default branch and publish a GitHub Release.",
-		scope: "repository",
-		dangerous: true,
-		parameters: [
-			REPOSITORY_PARAMETER,
-			{
-				name: "bump",
-				type: "string",
-				required: false,
-				description: "Version bump. Defaults to auto.",
-				values: ["auto", "major", "minor", "patch"],
-			},
-			{
-				name: "version",
-				type: "string",
-				required: false,
-				description: "Exact version to release.",
-			},
-			{
-				name: "draft",
-				type: "boolean",
-				required: false,
-				description: "Publish the release as a draft.",
-			},
-			{
-				name: "prerelease",
-				type: "boolean",
-				required: false,
-				description: "Mark the release as a prerelease.",
-			},
-		],
-	},
-	{
-		name: "pig.status",
-		description: "Report recent jobs for a repository.",
-		scope: "repository",
-		dangerous: false,
-		parameters: [REPOSITORY_PARAMETER],
-	},
-	{
 		name: "pig.cancel",
 		description: "Cancel queued jobs and stop the running job for a repository.",
 		scope: "repository",

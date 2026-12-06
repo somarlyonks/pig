@@ -8,7 +8,6 @@ test("returns defaults for an empty config", () => {
 	assert.deepEqual(result.warnings, []);
 	assert.equal(result.config.review.auto, true);
 	assert.equal(result.config.agent.timeoutMinutes, 20);
-	assert.equal(result.config.release.tagPrefix, "v");
 	assert.deepEqual(result.config.permissions.allow, []);
 });
 
@@ -47,8 +46,6 @@ permissions:
 	assert.equal(result.config.review.maxFindings, 12);
 	assert.equal(result.config.work.branchPrefix, "bot/");
 	assert.equal(result.config.work.allowWorkflowChanges, true);
-	assert.equal(result.config.release.tagPrefix, "");
-	assert.equal(result.config.release.draft, true);
 	assert.deepEqual(result.config.permissions.allow, ["alice"]);
 	assert.equal(result.warnings.length, 1);
 });
@@ -61,8 +58,6 @@ test("reports invalid values and keeps defaults", () => {
   max_findings: 0
 work:
   branch_prefix: ../escape/
-release:
-  tag_prefix: bad/prefix
 permissions:
   allow: "alice"
 `,
@@ -71,9 +66,8 @@ permissions:
 	assert.equal(result.config.review.requestChangesOn, "blocker");
 	assert.equal(result.config.review.maxFindings, 30);
 	assert.equal(result.config.work.branchPrefix, "pig/");
-	assert.equal(result.config.release.tagPrefix, "v");
 	assert.deepEqual(result.config.permissions.allow, []);
-	assert.equal(result.warnings.length, 5);
+	assert.equal(result.warnings.length, 4);
 });
 
 test("falls back on malformed YAML", () => {

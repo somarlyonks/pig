@@ -1,6 +1,6 @@
 import type { ConversationId, Tx } from "@earendil-works/pi-durable";
 import { AgentWorkspaceDoc } from "./agent-workspace-doc.ts";
-import type { RemoteRunnerClient } from "./remote-runner.ts";
+import type { RunnerTransport } from "./remote-runner.ts";
 import type {
 	Checkout,
 	CheckoutRequest,
@@ -11,7 +11,7 @@ import type {
 } from "./workspace.ts";
 
 export interface RemoteWorkspaceOptions extends WorkspaceCreateOptions {
-	client: RemoteRunnerClient;
+	client: RunnerTransport;
 	remoteUrl: string;
 }
 
@@ -19,7 +19,7 @@ export class RemoteJobWorkspace implements JobWorkspace {
 	readonly mode = "remote" as const;
 	readonly id: string;
 	repoPath: string | null = null;
-	private readonly client: RemoteRunnerClient;
+	private readonly client: RunnerTransport;
 	private readonly input: WorkspaceCreateOptions["input"];
 	private readonly attempt: number;
 	private readonly remoteUrl: string;

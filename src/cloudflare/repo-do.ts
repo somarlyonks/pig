@@ -11,7 +11,8 @@ import {
 	type DurableRuntime,
 } from "../durable/orchestration-runtime.ts";
 import { dispatchIdempotencyKey, type DispatchPlanInput } from "../dispatch/plan.ts";
-import { RemoteRunnerClient } from "../durable/remote-runner.ts";
+import { RemoteRunnerClient, type RunnerTransport } from "../durable/remote-runner.ts";
+import { OutboundRunnerClient, RunnerBridge, type RunnerCall } from "../durable/outbound-runner.ts";
 import { cloudflareConfig } from "./config.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { createConsoleLogger } from "./logger.ts";
@@ -20,6 +21,7 @@ const RECOVERY_ALARM_MS = 60_000;
 
 export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 	#runtime: DurableRuntime | null = null;
+	#runnerBridge: RunnerBridge | null = null;
 	#alarmQueue: Promise<void> = Promise.resolve();
 
 	constructor(ctx: DurableObjectState, env: CloudflareEnv) {
@@ -45,13 +47,42 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		}
 		const runnerUrl = this.env.PIG_RUNNER_URL?.trim();
 		const runnerToken = this.env.PIG_RUNNER_TOKEN?.trim();
-		if ((runnerUrl && !runnerToken) || (!runnerUrl && runnerToken)) {
+		const wantsOutbound =
+			(this.env.PIG_RUNNER_TRANSPORT ?? "").trim().toLowerCase() === "outbound";
+		// An outbound runner needs the token (it authenticates the polls) but has no
+		// URL to call; an inbound one needs both, because PiG calls it.
+		if (wantsOutbound) {
+			if (!runnerToken) {
+				throw new Error("PIG_RUNNER_TRANSPORT=outbound needs PIG_RUNNER_TOKEN");
+			}
+		} else if ((runnerUrl && !runnerToken) || (!runnerUrl && runnerToken)) {
 			throw new Error("Set both PIG_RUNNER_URL and PIG_RUNNER_TOKEN, or neither");
 		}
-		const runner =
-			runnerUrl && runnerToken
+		let slot: RunnerCall | null = null;
+		let delivered = false;
+		const bridge = new RunnerBridge({
+			now: () => Date.now(),
+			persist: async (call) => {
+				slot = call;
+				delivered = false;
+			},
+			clear: async (callId) => {
+				if (slot?.id === callId) slot = null;
+				delivered = false;
+			},
+			claim: async () => {
+				if (!slot || delivered) return null;
+				delivered = true;
+				return slot;
+			},
+		});
+		const runner: RunnerTransport | null =
+			!wantsOutbound && runnerUrl && runnerToken
 				? new RemoteRunnerClient({ baseUrl: runnerUrl, token: runnerToken })
-				: null;
+				: wantsOutbound
+					? new OutboundRunnerClient(bridge)
+					: null;
+		this.#runnerBridge = wantsOutbound ? bridge : null;
 		const storage = await openDurableObjectSqliteStorage(
 			this.ctx.storage,
 			config.tablePrefix === "" ? {} : { prefix: config.tablePrefix },
@@ -147,6 +178,39 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				};
 				const result = await runtime.admit(input);
 				return Response.json(result.body, { status: result.status });
+			}
+			if (request.method === "POST" && url.pathname === "/runner/poll") {
+				const bridge = this.#runnerBridge;
+				if (!bridge) {
+					return Response.json({ error: "this PiG does not accept an outbound runner" }, { status: 404 });
+				}
+				const body = (await request.json().catch(() => ({}))) as { waitMs?: number };
+				const waitMs = Math.min(Math.max(Number(body.waitMs ?? 20_000), 0), 25_000);
+				const deadline = Date.now() + waitMs;
+				for (;;) {
+					const call = await bridge.poll();
+					if (call) return Response.json({ call });
+					if (Date.now() >= deadline) return Response.json({ call: null });
+					await new Promise((resolve) => setTimeout(resolve, 250));
+				}
+			}
+			if (request.method === "POST" && url.pathname === "/runner/complete") {
+				const bridge = this.#runnerBridge;
+				if (!bridge) {
+					return Response.json({ error: "this PiG does not accept an outbound runner" }, { status: 404 });
+				}
+				const body = (await request.json()) as {
+					callId?: unknown;
+					result?: unknown;
+					error?: unknown;
+				};
+				const callId = typeof body.callId === "string" ? body.callId : "";
+				if (callId === "") {
+					return Response.json({ error: "callId is required" }, { status: 400 });
+				}
+				const error = typeof body.error === "string" ? body.error : null;
+				const settled = await bridge.complete(callId, body.result ?? null, error);
+				return Response.json({ ok: settled });
 			}
 			if (request.method === "POST" && url.pathname === "/dispatch") {
 				const input = (await request.json()) as DispatchPlanInput;

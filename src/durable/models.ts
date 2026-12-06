@@ -1,5 +1,6 @@
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { createModels, type Models, type MutableModels } from "@earendil-works/pi-ai/models";
+import type { Models, MutableModels } from "@earendil-works/pi-ai/models";
+import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ModelRef } from "@earendil-works/pi-durable";
 
 const THINKING_LEVELS: readonly ModelThinkingLevel[] = [
@@ -35,7 +36,7 @@ export function isThinkingLevel(value: string): value is ModelThinkingLevel {
 }
 
 export function createModelRuntime(): MutableModels {
-	return createModels();
+	return builtinModels();
 }
 
 function splitProvider(

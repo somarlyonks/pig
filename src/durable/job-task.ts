@@ -2,6 +2,7 @@ import type { Octokit } from "@octokit/rest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Context, JsonValue } from "@earendil-works/chord";
 import type { Models } from "@earendil-works/pi-ai/models";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	defineTask,
@@ -17,7 +18,7 @@ import type { AppConfig } from "../config.ts";
 import { fetchRepository, splitRepository, type RepositoryInfo } from "../github/repo.ts";
 import type { RepoConfigLoader } from "../github/repo-config.ts";
 import type { GitHubClients } from "../github/app.ts";
-import type { JobRequest } from "../jobs/types.ts";
+import type { JobRequest, WorkSource } from "../jobs/types.ts";
 import type {
 	AgentSettings,
 	CodingJobContext,
@@ -33,13 +34,13 @@ import {
 } from "../jobs/errors.ts";
 import { assertAuthorized } from "./authorization.ts";
 import { runControlJob } from "../jobs/handlers/control.ts";
-import { runReleaseJob } from "../jobs/handlers/release.ts";
 import { runReviewJob } from "../jobs/handlers/review.ts";
 import { runWorkJob } from "../jobs/handlers/work.ts";
 import type { Logger } from "../logger.ts";
 import type { RepoConfig } from "../repo-config.ts";
 import { ModelResolutionError, resolveModel } from "./models.ts";
 import { runDurableAgent } from "./agent.ts";
+import { resolveIntentForJob, type MentionIntent } from "./intent-step.ts";
 import { JobDoc, appendEvent, type JobDocValue } from "./docs.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
 import {
@@ -161,6 +162,7 @@ interface PreparedJob {
 	repoInfo: RepositoryInfo;
 	repoConfig: RepoConfig;
 	settings: AgentSettings;
+	intentModel: Model<Api> | null;
 	jobDoc: JobDocValue;
 }
 
@@ -247,9 +249,26 @@ async function prepareJob(
 	if (shouldAck(input.request)) {
 		await progress.update(ackText(input.request));
 	}
-	const needsModel = input.request.kind === "work" || input.request.kind === "review";
+	const needsModel =
+		input.request.kind === "work" ||
+		input.request.kind === "review" ||
+		input.request.kind === "intent";
 	const settings = await resolveSettings(deps, repoConfig, needsModel);
-	return { octokit, repoInfo, repoConfig, settings, jobDoc };
+	let intentModel: Model<Api> | null = null;
+	if (input.request.kind === "intent") {
+		try {
+			intentModel = (
+				await resolveModel(
+					deps.models,
+					repoConfig.agent.model ?? deps.config.model ?? null,
+					repoConfig.agent.thinking ?? deps.config.thinking ?? null,
+				)
+			).model;
+		} catch (error) {
+			if (!(error instanceof ModelResolutionError)) throw error;
+		}
+	}
+	return { octokit, repoInfo, repoConfig, settings, intentModel, jobDoc };
 }
 
 function buildBaseContext(
@@ -259,6 +278,7 @@ function buildBaseContext(
 	context: Context,
 	prepared: PreparedJob,
 	progress: ProgressComment,
+	request: JobRequest,
 ): OrchestrationContext {
 	const input = task.input;
 	const state = task.state.checkpoint;
@@ -267,14 +287,14 @@ function buildBaseContext(
 		id: jobId,
 		installationId: input.installationId,
 		repo: input.repo,
-		kind: input.request.kind,
+		kind: request.kind,
 		attempts: state.attempt,
 		maxAttempts: input.maxAttempts,
 		createdAt: input.createdAt,
 	};
 	const base: OrchestrationContext = {
 		job: info,
-		request: input.request,
+		request,
 		repoInfo: prepared.repoInfo,
 		config: prepared.repoConfig,
 		octokit: prepared.octokit,
@@ -346,7 +366,7 @@ function buildCodingContext(
 					attempt: state.attempt,
 					model: prepared.settings.model,
 					thinking: prepared.settings.thinking,
-					maxTurns: options.tools === "review" ? 40 : 120,
+					maxTurns: options.maxTurns ?? (options.tools === "review" ? 40 : 120),
 					instructions: jobInstructions(options.tools),
 					toolExtensions: deps.toolExtensions,
 					initConversation: (tx, conversationId) =>
@@ -368,14 +388,11 @@ async function runHandler(
 	prepared: PreparedJob,
 	progress: ProgressComment,
 	workspace: JobWorkspace | null,
+	request: JobRequest,
 ): Promise<JobOutcome> {
-	const base = buildBaseContext(deps, task, runtime, context, prepared, progress);
-	const request = task.input.request;
+	const base = buildBaseContext(deps, task, runtime, context, prepared, progress, request);
 	if (request.kind === "control") {
 		return runControlJob(base);
-	}
-	if (request.kind === "release") {
-		return runReleaseJob(base);
 	}
 	if (!workspace) {
 		throw new Error("Coding workspace is not available.");
@@ -502,7 +519,32 @@ async function runPhase(
 	let workspace: JobWorkspace | null = null;
 	try {
 		prepared = await prepareJob(deps, task, progress, jobDoc);
-		const request = task.input.request;
+		const requested = task.input.request;
+		let request = requested;
+		if (requested.kind === "intent") {
+			const resolution = await resolveIntentForJob({
+				models: deps.models,
+				logger: deps.logger,
+				repoConfig: prepared.repoConfig,
+				fallbackModel: deps.config.model ?? null,
+				fallbackThinking: deps.config.thinking ?? null,
+				appSlug: deps.config.appSlug,
+				repo: task.input.repo,
+				request: requested,
+				checkpoint: prepared.jobDoc.resolvedIntent,
+				now: () => runtime.now(),
+			});
+			request = resolution.request;
+			if (resolution.resolved) {
+				const intent = resolution.resolved;
+				await runtime.commit(async (tx) => {
+					const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+					doc.resolvedIntent = intent as unknown as JsonValue;
+					doc.updatedAt = runtime.now();
+					return undefined;
+				}, context);
+			}
+		}
 		if (request.kind === "work" || request.kind === "review") {
 			workspace = await deps.workspaceFactory({
 				config: deps.config,
@@ -522,6 +564,7 @@ async function runPhase(
 			prepared,
 			progress,
 			workspace,
+			request,
 		);
 		if (runtime.signal.aborted) {
 			return;

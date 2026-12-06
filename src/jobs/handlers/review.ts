@@ -15,6 +15,24 @@ import type { ReviewJobRequest } from "../types.ts";
 const MAX_DIFF_PARSE_BYTES = 5 * 1024 * 1024;
 const MAX_DIFF_PROMPT_BYTES = 512 * 1024;
 const MAX_FILES = 300;
+const BASE_REVIEW_TURNS = 40;
+const MAX_REVIEW_TURNS = 160;
+
+/**
+ * A review has no shell: every file it inspects costs a turn, so a fixed budget
+ * runs out on a large change before it has read enough to be useful.
+ */
+export function reviewTurnBudget(changedFiles: number): number {
+	return Math.min(MAX_REVIEW_TURNS, BASE_REVIEW_TURNS + Math.max(0, changedFiles));
+}
+
+/** "turn_limit" alone tells nobody why it happened or what to do next. */
+export function reviewTurnLimitMessage(changedFiles: number, budget: number): string {
+	return (
+		`This pull request changes ${changedFiles} files, which needs more than the ${budget}-turn review budget. ` +
+		"Ask for a narrower review, for example `@pig review focus on <the files that matter>`, or split the pull request."
+	);
+}
 
 interface ChangedFile {
 	filename: string;
@@ -435,14 +453,20 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 	});
 
 	await context.addEvent("info", "Starting Pi review");
+	const budget = reviewTurnBudget(changedFiles.length);
 	const agentResult = await context.agent({
 		cwd: repoDir,
 		prompt,
 		tools: "review",
 		timeoutMs: context.settings.timeoutMs,
+		maxTurns: budget,
 		signal: context.signal,
 		onLog: (message) => void context.addEvent("debug", message),
 	});
+	if (agentResult.reason === "turn_limit") {
+		// Name the size and the remedy: "turn_limit" alone tells nobody anything.
+		throw new PermanentJobError(reviewTurnLimitMessage(changedFiles.length, budget));
+	}
 	assertAgentSucceeded(agentResult);
 
 	const parsed =

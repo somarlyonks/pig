@@ -32,7 +32,7 @@ export class RemoteRunnerError extends Error {
 	}
 }
 
-interface CreateWorkspaceInput extends CheckoutRequest {
+export interface CreateWorkspaceInput extends CheckoutRequest {
 	jobId: string;
 	repo: string;
 	attempt: number;
@@ -40,7 +40,30 @@ interface CreateWorkspaceInput extends CheckoutRequest {
 	remoteUrl: string;
 }
 
-export class RemoteRunnerClient {
+/** What the workspace and tools need from a runner, whichever transport carries it. */
+export interface RunnerTransport {
+	createWorkspace(input: CreateWorkspaceInput): Promise<RunnerWorkspace>;
+	read(workspaceId: string, path: string): Promise<{ content: string | null }>;
+	write(workspaceId: string, path: string, content: string): Promise<unknown>;
+	edit(
+		workspaceId: string,
+		path: string,
+		edits: { oldText: string; newText: string }[],
+	): Promise<unknown>;
+	list(workspaceId: string, path: string): Promise<{ entries: RunnerEntry[] }>;
+	bash(workspaceId: string, command: string, timeout?: number): Promise<RunnerBashResult>;
+	head(workspaceId: string): Promise<{ sha: string }>;
+	resetSoftTo(workspaceId: string, sha: string): Promise<unknown>;
+	changed(workspaceId: string): Promise<{ paths: string[] }>;
+	revertWorkflows(workspaceId: string, paths: string[]): Promise<{ reverted: string[] }>;
+	commit(workspaceId: string, options: CommitOptions): Promise<{ sha: string | null }>;
+	push(workspaceId: string, options: PushOptions, token: string): Promise<unknown>;
+	resetConfig(workspaceId: string, repo: string): Promise<unknown>;
+	remove(workspaceId: string, path: string): Promise<unknown>;
+	cleanup(workspaceId: string): Promise<unknown>;
+}
+
+export class RemoteRunnerClient implements RunnerTransport {
 	private readonly baseUrl: string;
 	private readonly token: string;
 

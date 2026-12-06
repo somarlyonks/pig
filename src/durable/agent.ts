@@ -76,6 +76,7 @@ function failure(reason: string, detail: JsonValue | undefined, aborted: boolean
 		finalText: "",
 		error: `Pi could not finish this run (${reason})${suffix}`,
 		retryable,
+		reason,
 	};
 }
 

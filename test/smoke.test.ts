@@ -15,14 +15,14 @@ function payload(options: { body?: string; isPullRequest?: boolean } = {}): Reco
 		number: 7,
 		title: "Smoke",
 		actor: "alice",
-		body: options.body ?? smokeCommand({ mode: "status", instructions: "" }),
+		body: options.body ?? smokeCommand({ mode: "help", instructions: "" }),
 		commentId: 9001,
 		...(options.isPullRequest === undefined ? {} : { isPullRequest: options.isPullRequest }),
 		now: NOW,
 	});
 }
 
-test("a synthetic status delivery plans a control job", () => {
+test("a synthetic help delivery plans a control job", () => {
 	const plan = planWebhook("issue_comment", payload(), "pig", NOW);
 	assert.equal(plan.kind, "admit");
 	if (plan.kind !== "admit") return;
@@ -32,7 +32,7 @@ test("a synthetic status delivery plans a control job", () => {
 	assert.equal(plan.admission.chained, false);
 	const request = plan.admission.request as ControlJobRequest;
 	assert.equal(request.kind, "control");
-	assert.equal(request.action, "status");
+	assert.equal(request.action, "help");
 	assert.equal(request.origin, "github");
 	assert.equal(request.actor, "alice");
 });
@@ -70,12 +70,39 @@ test("a synthetic work delivery on a pull request targets its head branch", () =
 	assert.equal(request.source.type, "pull_request");
 });
 
+test("a synthetic review delivery plans a manual review on a pull request", () => {
+	const plan = planWebhook(
+		"issue_comment",
+		payload({ body: smokeCommand({ mode: "review", instructions: "" }), isPullRequest: true }),
+		"pig",
+		NOW,
+	);
+	assert.equal(plan.kind, "admit");
+	if (plan.kind !== "admit") return;
+	assert.equal(plan.admission.jobKind, "review");
+	const request = plan.admission.request;
+	assert.equal(request.kind, "review");
+	assert.equal(request.kind === "review" ? request.auto : null, false);
+});
+
 test("the smoke delivery carries a signature GitHub would accept", () => {
 	const body = JSON.stringify(payload());
 	const signature = signWebhookPayload("secret", body);
 	assert.equal(signature.startsWith("sha256="), true);
 	assert.equal(verifyWebhookSignature("secret", Buffer.from(body, "utf8"), signature), true);
 	assert.equal(verifyWebhookSignature("other", Buffer.from(body, "utf8"), signature), false);
+});
+
+test("the smoke command follows the configured app slug", () => {
+	assert.equal(
+		smokeCommand({ mode: "help", instructions: "", appSlug: "pig-durable" }),
+		"@pig-durable help",
+	);
+	assert.equal(
+		smokeCommand({ mode: "work", instructions: "Add x", appSlug: "pd" }),
+		"@pd fix Add x",
+	);
+	assert.equal(smokeCommand({ mode: "review", instructions: "", appSlug: "pd" }), "@pd review");
 });
 
 test("the synthetic payload is a plain bot-safe comment", () => {
@@ -108,7 +135,7 @@ test("posts a signed delivery to the real server and reads the job back", async 
 		repo: "acme/app",
 		request: {
 			kind: "control" as const,
-			action: "status" as const,
+			action: "help" as const,
 			message: null,
 			origin: "github" as const,
 			actor: "alice",
@@ -184,6 +211,7 @@ test("posts a signed delivery to the real server and reads the job back", async 
 			instructions: "Add smoke.txt",
 			baseUrl: `http://127.0.0.1:${port}`,
 			webhookSecret: "secret",
+			appSlug: "pig",
 			getJob: async () => detail,
 			now: () => NOW,
 		});

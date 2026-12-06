@@ -120,6 +120,8 @@ function config(workspaceRoot: string): AppConfig {
 		jobTimeoutMs: 60_000,
 		logLevel: "error",
 		adminToken: undefined,
+		allowedActors: [],
+		servedRepos: [],
 		console: null,
 	};
 }

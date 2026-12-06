@@ -91,3 +91,23 @@ test("returns null for an empty or missing review artifact", () => {
 		rmSync(repo, { recursive: true, force: true });
 	}
 });
+
+test("parses a resolved intent and refuses to guess work", async () => {
+	const { parseIntent } = await import("../src/agent/intent.ts");
+	assert.deepEqual(parseIntent({ intent: "work", instructions: "add tests" }, "x"), {
+		kind: "work",
+		instructions: "add tests",
+	});
+	assert.deepEqual(parseIntent({ intent: "review", focus: "security" }, "x"), {
+		kind: "review",
+		focus: "security",
+	});
+	assert.deepEqual(parseIntent({ intent: "cancel" }, "x"), { kind: "cancel" });
+	assert.deepEqual(parseIntent({ intent: "help" }, "x"), { kind: "help" });
+	assert.deepEqual(parseIntent({ intent: "reply", text: "hi" }, "x"), { kind: "reply", text: "hi" });
+
+	// A "work" answer with nothing to do, or no answer at all, must never run code.
+	assert.equal(parseIntent({ intent: "work" }, "x").kind, "reply");
+	assert.equal(parseIntent(null, "looks good").kind, "reply");
+	assert.equal(parseIntent({ intent: "deploy" }, "x").kind, "reply");
+});

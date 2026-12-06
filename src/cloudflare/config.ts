@@ -1,4 +1,5 @@
-import type { AppConfig } from "../config.ts";
+import { parseAllowedActors, parseServedRepos, type AppConfig } from "../config.ts";
+import { normalizePrivateKey } from "../github/private-key.ts";
 import type { CloudflareEnv } from "./env.ts";
 
 function required(env: CloudflareEnv, name: keyof CloudflareEnv): string {
@@ -20,7 +21,9 @@ export function cloudflareConfig(env: CloudflareEnv): AppConfig {
 	}
 	return {
 		appId,
-		privateKey: required(env, "PIG_GITHUB_PRIVATE_KEY").replace(/\\n/g, "\n"),
+		privateKey: normalizePrivateKey(
+			required(env, "PIG_GITHUB_PRIVATE_KEY").replace(/\\n/g, "\n"),
+		),
 		webhookSecret: required(env, "PIG_WEBHOOK_SECRET"),
 		appSlug: env.PIG_APP_SLUG?.trim() || "pig",
 		port: 0,
@@ -32,6 +35,8 @@ export function cloudflareConfig(env: CloudflareEnv): AppConfig {
 		jobTimeoutMs: 30 * 60_000,
 		logLevel: "info",
 		adminToken: env.PIG_ADMIN_TOKEN?.trim() || undefined,
+		allowedActors: parseAllowedActors(env.PIG_ALLOWED_ACTORS),
+		servedRepos: parseServedRepos(env.PIG_REPOS),
 		console: null,
 	};
 }

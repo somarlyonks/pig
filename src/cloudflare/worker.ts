@@ -59,6 +59,27 @@ async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Resp
 	});
 }
 
+/**
+ * The outbound runner polls the Worker because a Durable Object has no address
+ * of its own; the repository in the body decides which one receives the call.
+ */
+async function handleRunner(request: Request, env: CloudflareEnv, path: string): Promise<Response> {
+	const expected = env.PIG_RUNNER_TOKEN?.trim();
+	if (!expected) return json({ error: "no runner is configured" }, 404);
+	const authorization = request.headers.get("authorization") ?? "";
+	if (!authorization.startsWith("Bearer ") || !tokenEquals(authorization.slice(7).trim(), expected)) {
+		return json({ error: "unauthorized" }, 401);
+	}
+	const body = (await request.json().catch(() => null)) as { repo?: unknown } | null;
+	const repo = typeof body?.repo === "string" ? body.repo : "";
+	if (!repo.includes("/")) return json({ error: "repo is required" }, 400);
+	return stubFor(env, repo).fetch(`https://pig-do${path}`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body),
+	});
+}
+
 async function handleDispatch(request: Request, env: CloudflareEnv): Promise<Response> {
 	const parsed = parseDispatchEnvelope({
 		value: await request.json(),
@@ -80,7 +101,13 @@ async function handleAdmin(request: Request, env: CloudflareEnv, url: URL): Prom
 	}
 	const repo = url.searchParams.get("repo");
 	if (!repo) {
-		return json({ error: "repo query parameter is required" }, 400);
+		return json(
+			{
+				error:
+					"repo query parameter is required: Cloudflare state is partitioned per repository, so it is also needed with dispatchKey",
+			},
+			400,
+		);
 	}
 	const stub = stubFor(env, repo);
 	const dispatchKey = url.searchParams.get("dispatchKey");
@@ -128,6 +155,12 @@ const worker: ExportedHandler<CloudflareEnv> = {
 					worker: { name: "PiG", version: "cloudflare" },
 					capabilities: PIG_CAPABILITIES,
 				});
+			}
+			if (url.pathname === "/api/runner/poll" || url.pathname === "/api/runner/complete") {
+				if (request.method !== "POST") {
+					return json({ error: "method not allowed" }, 405);
+				}
+				return await handleRunner(request, env, url.pathname.slice("/api".length));
 			}
 			if (url.pathname === "/api/dispatch") {
 				if (request.method !== "POST") {

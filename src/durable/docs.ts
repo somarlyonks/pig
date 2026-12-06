@@ -14,6 +14,8 @@ export interface JobDocValue {
 	summary: string | null;
 	error: string | null;
 	reply: string | null;
+	/** The intent a natural-language mention resolved to, so a retry reuses it. */
+	resolvedIntent: JsonValue | null;
 	events: string[];
 	updatedAt: number;
 }
@@ -53,6 +55,7 @@ export const JobDoc = defineDocFamily<JobDocValue, null>({
 		summary: null,
 		error: null,
 		reply: null,
+		resolvedIntent: null,
 		events: [],
 		updatedAt: 0,
 	}),

@@ -119,3 +119,77 @@ test("rejects paths outside the workspace", async () => {
 		rmSync(app.root, { recursive: true, force: true });
 	}
 });
+
+test("an outbound runner answers tool calls without any inbound port", async () => {
+	const { RunnerBridge, OutboundRunnerClient } = await import(
+		"../src/durable/outbound-runner.ts"
+	);
+	let slot: import("../src/durable/outbound-runner.ts").RunnerCall | null = null;
+	let delivered = false;
+	const bridge = new RunnerBridge({
+		now: () => 1_000,
+		persist: async (call) => {
+			slot = call;
+			delivered = false;
+		},
+		clear: async () => {
+			slot = null;
+		},
+		claim: async () => {
+			if (!slot || delivered) return null;
+			delivered = true;
+			return slot;
+		},
+		timeoutMs: 5_000,
+	});
+	const runner = new OutboundRunnerClient(bridge);
+
+	const checkout = runner.createWorkspace({
+		jobId: "9",
+		repo: "acme/app",
+		ref: "main",
+		localBranch: "pig/9-demo",
+		attempt: 1,
+		token: "t",
+		remoteUrl: "https://example.invalid/repo.git",
+		depth: 1,
+	});
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	const call = await bridge.poll();
+	assert.ok(call);
+	assert.equal(call.operation, "create-workspace");
+	assert.equal(call.workspaceId, null);
+	assert.equal(call.args.repo, "acme/app");
+	await bridge.complete(call.id, { workspaceId: "9", repoPath: "/tmp/9/repo", baseSha: "abc" }, null);
+	assert.deepEqual(await checkout, {
+		workspaceId: "9",
+		repoPath: "/tmp/9/repo",
+		baseSha: "abc",
+	});
+});
+
+test("refuses to push a workspace whose marker is gone", async () => {
+	const app = await setup();
+	try {
+		const workspace = await app.client.createWorkspace({
+			jobId: "5",
+			repo: "acme/app",
+			ref: "main",
+			localBranch: "pig/5-demo",
+			attempt: 1,
+			token: "t",
+			remoteUrl: app.bare,
+			depth: 1,
+		});
+		assert.ok(workspace.baseSha);
+		// A missing marker means the checkout is not the one we recorded.
+		rmSync(join(app.root, "workspaces", "5", "checkout.json"), { force: true });
+		await assert.rejects(
+			app.client.push("5", { branch: "pig/5-demo", force: false }, "t"),
+			/marker is missing/,
+		);
+	} finally {
+		await app.runner.close();
+		rmSync(app.root, { recursive: true, force: true });
+	}
+});
