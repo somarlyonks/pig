@@ -205,7 +205,49 @@ docker run -d --name pig-runner \
   pig-github-app node dist/runner/main.js
 ```
 
-Put the runner behind HTTPS and keep its token secret. It executes arbitrary work jobs inside per-job checkouts, so treat it as a trusted execution host and isolate it from unrelated secrets and data.
+That is the **inbound** transport: the runner listens and PiG calls it, so it needs a reachable HTTPS endpoint.
+
+The alternative is an **outbound** runner, which opens no port at all and needs no tunnel: it polls PiG, executes the operation, and posts the result back. Nothing can connect to the machine, so there is no endpoint to scan or brute-force.
+
+```bash
+PIG_RUNNER_TRANSPORT=outbound \
+PIG_RUNNER_URL=https://pig.example.com \
+PIG_RUNNER_REPOS=owner/name \
+PIG_RUNNER_TOKEN="a-long-random-token" \
+npm run runner
+```
+
+The transport is declared, never negotiated: set `PIG_RUNNER_TRANSPORT` on the Worker too, because a Durable Object has no address of its own, so the Worker is what routes each poll to the repository's Durable Object.
+
+On macOS the runner can live under launchd, so it starts at login and restarts after a crash. Keep the token in a `600` environment file rather than in the plist:
+
+```sh
+# ~/pig-runner/runner.env   (chmod 600)
+export PATH="$HOME/.nvm/versions/node/v24.22.0/bin:/opt/homebrew/bin:/usr/bin:/bin"
+export PIG_RUNNER_TRANSPORT=outbound
+export PIG_RUNNER_URL=https://pig.example.com
+export PIG_RUNNER_REPOS=owner/name
+export PIG_RUNNER_WORKSPACE_ROOT="$HOME/pig-runner/workspaces"
+export PIG_RUNNER_TOKEN=<same value as the Worker secret>
+```
+
+```sh
+# ~/pig-runner/run.sh   (chmod 700)
+#!/bin/sh
+set -eu
+. "$HOME/pig-runner/runner.env"
+mkdir -p "$PIG_RUNNER_WORKSPACE_ROOT"
+cd "$HOME/pig-runner/app" && exec node src/runner/main.ts
+```
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.pig-runner.plist
+launchctl print gui/$(id -u)/com.example.pig-runner | grep state
+```
+
+The LaunchAgent runs `run.sh` with `RunAtLoad`, and `KeepAlive → SuccessfulExit → false` so a crash restarts it while a deliberate stop does not.
+
+Whichever transport you pick, keep its token secret. The runner executes arbitrary work jobs inside per-job checkouts, so treat it as a trusted execution host and isolate it from unrelated secrets and data.
 
 Configure the Worker:
 
