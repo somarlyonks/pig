@@ -121,6 +121,7 @@ function config(workspaceRoot: string): AppConfig {
 		logLevel: "error",
 		adminToken: undefined,
 		allowedActors: [],
+		servedRepos: [],
 		console: null,
 	};
 }

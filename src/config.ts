@@ -26,6 +26,8 @@ export interface AppConfig {
 	adminToken: string | undefined;
 	/** When non-empty, PiG acts only for these GitHub logins. */
 	allowedActors: string[];
+	/** When non-empty, PiG serves only these repositories; others are ignored. */
+	servedRepos: string[];
 	console: ConsoleSessionConfig | null;
 }
 
@@ -106,6 +108,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 		logLevel: logLevelRaw,
 		adminToken: env.PIG_ADMIN_TOKEN?.trim() || undefined,
 		allowedActors: parseAllowedActors(env.PIG_ALLOWED_ACTORS),
+		servedRepos: parseServedRepos(env.PIG_REPOS),
 		console: loadConsoleSession(env),
 	};
 }
@@ -115,6 +118,13 @@ export function parseAllowedActors(raw: string | undefined): string[] {
 		.split(",")
 		.map((login) => login.trim().toLowerCase())
 		.filter((login) => login !== "");
+}
+
+export function parseServedRepos(raw: string | undefined): string[] {
+	return (raw ?? "")
+		.split(",")
+		.map((repo) => repo.trim().toLowerCase())
+		.filter((repo) => repo.includes("/"));
 }
 
 function loadConsoleSession(env: NodeJS.ProcessEnv): ConsoleSessionConfig | null {

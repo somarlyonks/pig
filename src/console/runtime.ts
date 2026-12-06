@@ -621,7 +621,9 @@ export async function createConsoleRuntime(
 			return {
 				ok: true,
 				proposal: {
-					dispatchKey: `console:${proposalId}`,
+					// A key identifies one command for one repository. Two repositories
+					// are two Durable Objects, so an unqualified key would collide.
+					dispatchKey: `console:${repo}:${proposalId}`,
 					proposalId,
 					workerId: input.workerId,
 					repo,

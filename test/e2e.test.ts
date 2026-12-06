@@ -159,6 +159,7 @@ function pigConfig(workspaceRoot: string): AppConfig {
 		logLevel: "error",
 		adminToken: ADMIN_TOKEN,
 		allowedActors: [],
+		servedRepos: [],
 		console: null,
 	};
 }
@@ -404,7 +405,7 @@ test("console to PiG to a patch pull request, over HTTP", async () => {
 			dispatch: { dispatchKey: string; state: string; jobId: string };
 		};
 		assert.equal(submittedBody.dispatch.state, "accepted");
-		assert.equal(submittedBody.dispatch.dispatchKey, "console:e2e-1");
+		assert.equal(submittedBody.dispatch.dispatchKey, "console:acme/app:e2e-1");
 
 		const finished = await waitForTerminalJob(pig.app);
 		if (finished.status !== "succeeded") {
@@ -441,7 +442,7 @@ test("console to PiG to a patch pull request, over HTTP", async () => {
 		assert.equal(board.dispatches[0]?.state, "accepted");
 
 		const resolved = await handleConsoleRequest(
-			new Request("https://console.test/api/dispatches/console%3Ae2e-1", {
+			new Request("https://console.test/api/dispatches/console%3Aacme%2Fapp%3Ae2e-1", {
 				headers: { authorization: "Bearer console-token" },
 			}),
 			{ service, adminToken: "console-token", now: () => Date.now() },

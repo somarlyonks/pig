@@ -28,6 +28,8 @@ Users interact by commenting on an issue or pull request:
 
 An explicit keyword (`fix`, `review`, `cancel`, `stop`, `help`) is resolved at planning time and costs no model call. Any other text becomes an `intent` job: admission is committed first, then the job resolves the text with a model into work, review, cancel, help, or a reply, and records that resolution in its checkpoint so a retry reuses it. This keeps the command key stable, makes the decision auditable, and means a question or a compliment never turns into a pull request. A host that cannot run a model resolves nothing: it answers with a notice.
 
+An instance may also claim the repositories it serves (`PIG_REPOS`). A delivery for any other repository is recorded and ignored, so two PiG instances cannot both work the same repository by accident.
+
 When an operator configures an allowlist, PiG acts only for those GitHub logins and ignores every other actor before admission, including automatic reviews of pull requests they opened. With no allowlist, any author the repository authorizes may use PiG.
 
 `/pig` is accepted as an alias for `@pig`, and the bot-style form `@pig[bot]` is accepted too. GitHub does not link any of these: the app's account is `pig[bot]` and its markdown mention token rejects both the bare slug and the brackets. PiG matches the text itself, so the missing link never affects delivery. Commands are case-insensitive. A bare `@pig` shows help.
@@ -284,6 +286,7 @@ An operator console is an optional client that submits commands to workers and o
 - An unknown outcome is resolved by looking up the dispatch key, never by resending blindly. A worker can always answer which job a key created.
 - The consumed cursor lives on the worker. The console does not track what a worker has already consumed, so a console that loses its state cannot replay a command into a second job.
 - A command carries a delivery deadline. The worker rejects an expired command at admission, because the console cannot recall a record from a worker that is offline.
+- A dispatch key identifies one command for one repository. Two repositories are two storage owners, so the key carries the repository and is deduplicated per repository.
 - A dispatch is in exactly one of three states: submitted (the console recorded it, the worker has not accepted it), accepted (the worker admitted it and returned a job ID), observed (the console read the job). Only the worker's job record is authoritative, and observed states carry when they were observed.
 
 ### 8.3 Console boundaries

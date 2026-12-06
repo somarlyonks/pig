@@ -32,6 +32,12 @@ function actorAllowed(allowedActors: readonly string[], login: string): boolean 
 	return allowedActors.includes(login.toLowerCase());
 }
 
+/** An empty list means "every repository this installation covers". */
+function repoServed(servedRepos: readonly string[], repo: string): boolean {
+	if (servedRepos.length === 0) return true;
+	return servedRepos.includes(repo.toLowerCase());
+}
+
 interface CommandJobInput {
 	repo: RepositoryWebhook;
 	actor: string;
@@ -176,12 +182,16 @@ function handleIssueComment(
 	appSlug: string,
 	now: number,
 	allowedActors: readonly string[],
+	servedRepos: readonly string[],
 ): WebhookPlan {
 	if (asString(payload.action) !== "created") {
 		return { kind: "ignore", reason: "action" };
 	}
 	const repo = resolveRepository(payload);
 	if (!repo) return { kind: "ignore", reason: "missing installation" };
+	if (!repoServed(servedRepos, repo.repo)) {
+		return { kind: "ignore", reason: "repo not served" };
+	}
 
 	const issue = asRecord(payload.issue);
 	const comment = asRecord(payload.comment);
@@ -231,12 +241,16 @@ function handleReviewComment(
 	appSlug: string,
 	now: number,
 	allowedActors: readonly string[],
+	servedRepos: readonly string[],
 ): WebhookPlan {
 	if (asString(payload.action) !== "created") {
 		return { kind: "ignore", reason: "action" };
 	}
 	const repo = resolveRepository(payload);
 	if (!repo) return { kind: "ignore", reason: "missing installation" };
+	if (!repoServed(servedRepos, repo.repo)) {
+		return { kind: "ignore", reason: "repo not served" };
+	}
 
 	const comment = asRecord(payload.comment);
 	const user = asRecord(comment?.user);
@@ -300,6 +314,7 @@ function handlePullRequest(
 	appSlug: string,
 	now: number,
 	allowedActors: readonly string[],
+	servedRepos: readonly string[],
 ): WebhookPlan {
 	const action = asString(payload.action);
 	if (!action || !AUTO_REVIEW_ACTIONS.has(action)) {
@@ -307,6 +322,9 @@ function handlePullRequest(
 	}
 	const repo = resolveRepository(payload);
 	if (!repo) return { kind: "ignore", reason: "missing installation" };
+	if (!repoServed(servedRepos, repo.repo)) {
+		return { kind: "ignore", reason: "repo not served" };
+	}
 	const pullRequest = asRecord(payload.pull_request);
 	const head = asRecord(pullRequest?.head);
 	const user = asRecord(pullRequest?.user);
@@ -364,6 +382,7 @@ export function planWebhook(
 	appSlug: string,
 	now = Date.now(),
 	allowedActors: readonly string[] = [],
+	servedRepos: readonly string[] = [],
 ): WebhookPlan {
 	const record = asRecord(payload);
 	if (!record) {
@@ -373,11 +392,11 @@ export function planWebhook(
 		case "ping":
 			return { kind: "ignore", reason: "ping" };
 		case "issue_comment":
-			return handleIssueComment(record, appSlug, now, allowedActors);
+			return handleIssueComment(record, appSlug, now, allowedActors, servedRepos);
 		case "pull_request_review_comment":
-			return handleReviewComment(record, appSlug, now, allowedActors);
+			return handleReviewComment(record, appSlug, now, allowedActors, servedRepos);
 		case "pull_request":
-			return handlePullRequest(record, appSlug, now, allowedActors);
+			return handlePullRequest(record, appSlug, now, allowedActors, servedRepos);
 		default:
 			return { kind: "ignore", reason: "event" };
 	}

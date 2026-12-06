@@ -132,6 +132,7 @@ export async function createCloudflareCodingRuntime(
 		logger,
 		task: jobTask,
 		allowedActors: config.allowedActors,
+		servedRepos: config.servedRepos,
 	};
 	return {
 		config,

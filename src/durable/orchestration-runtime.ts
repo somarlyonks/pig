@@ -131,6 +131,7 @@ export async function createOrchestrationRuntime(
 		task,
 		filterAdmission: constrainAdmission,
 		allowedActors: config.allowedActors,
+		servedRepos: config.servedRepos,
 	};
 	const runtime: OrchestrationRuntime = {
 		config,

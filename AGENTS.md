@@ -61,7 +61,7 @@ Keep skills in sync when architecture, deployment, or debugging knowledge change
 - Never push to the default branch or force-push an existing PR head branch. Only PiG-named deterministic work branches (`new`, `patch`) may be force-pushed.
 - Every work and review job is anchored to a real GitHub issue or PR; control jobs are repository-scoped. PiG may create the anchor itself as a checkpointed, marker-idempotent step, and that is the only issue PiG creates on its own.
 - The work write target (`new`, `head`, `patch`) is explicit in the command. The agent never chooses a branch, base, force, or target PR; a target is never inferred from instructions.
-- An operator allowlist (`PIG_ALLOWED_ACTORS`) is checked before admission: an actor outside it is ignored, not merely unauthorized, so no task, model call, or cost is incurred.
+- `PIG_REPOS` claims the repositories an instance serves; a delivery for another repository is ignored before admission. `PIG_ALLOWED_ACTORS` is checked the same way: an actor outside it is ignored, not merely unauthorized, so no task, model call, or cost is incurred.
 - A command from outside GitHub carries only a claimed actor. Verify that login's repository permission with the GitHub API; an external console holds no GitHub credential and its token never authorizes a job.
 - Console dispatch is at least once: the worker deduplicates by dispatch key at admission. Never add a second queue, lease, or ack layer, and never resolve an unknown outcome by resending blindly. An unknown outcome is a dispatch-key lookup.
 - A worker's transport is declared (inbound or outbound), never negotiated. Console pending records are delivery attempts, not authoritative state; the consumed cursor lives on the worker.

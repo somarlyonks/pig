@@ -261,14 +261,14 @@ test("dispatches a command with a stable key and records the job", async () => {
 		});
 		assert.equal(result.status, 202);
 		const dispatch = result.body.dispatch as { dispatchKey: string; state: string; jobId: string };
-		assert.equal(dispatch.dispatchKey, "console:draft-1");
+		assert.equal(dispatch.dispatchKey, "console:acme/app:draft-1");
 		assert.equal(dispatch.state, "accepted");
 		assert.equal(dispatch.jobId, "42");
 
 		const sent = calls.find((call) => call.method === "POST" && call.url.endsWith("/api/dispatch"));
 		assert.equal(sent?.authorization, "Bearer worker-secret");
 		const body = sent?.body as { dispatchKey: string; actor: string; params: unknown };
-		assert.equal(body.dispatchKey, "console:draft-1");
+		assert.equal(body.dispatchKey, "console:acme/app:draft-1");
 		assert.equal(body.actor, "alice");
 		assert.deepEqual(body.params, { repo: "acme/app", instructions: "Add a test" });
 
@@ -308,7 +308,7 @@ test("requires confirmation for dangerous capabilities", async () => {
 			calls.filter((call) => call.method === "POST" && call.url.endsWith("/api/dispatch")).length,
 			0,
 		);
-		assert.equal(await app.runtime.lookup("console:draft-release"), null);
+		assert.equal(await app.runtime.lookup("console:acme/app:draft-release"), null);
 
 		const confirmed = await app.runtime.submit({
 			workerId: "pig-a",
@@ -370,11 +370,11 @@ test("an unknown outcome stays submitted and is resolved by dispatch-key lookup"
 			proposalId: "draft-unknown",
 		});
 		assert.equal(result.status, 502);
-		assert.equal(result.body.dispatchKey, "console:draft-unknown");
+		assert.equal(result.body.dispatchKey, "console:acme/app:draft-unknown");
 		const pending = result.body.dispatch as { state: string; error: string };
 		assert.equal(pending.state, "submitted");
 		assert.match(pending.error, /boom/);
-		assert.equal((await unresolved.runtime.lookup("console:draft-unknown"))?.state, "submitted");
+		assert.equal((await unresolved.runtime.lookup("console:acme/app:draft-unknown"))?.state, "submitted");
 	} finally {
 		await unresolved.runtime.shutdown();
 	}
@@ -524,7 +524,7 @@ test("serves the console API behind the admin token", async () => {
 		assert.equal(commands.status, 202);
 
 		const dispatch = await handleConsoleRequest(
-			new Request("https://console.test/api/dispatches/console%3Adraft-status", {
+			new Request("https://console.test/api/dispatches/console%3Aacme%2Fapp%3Adraft-status", {
 				headers: { authorization: "Bearer console-token" },
 			}),
 			options,
@@ -632,7 +632,7 @@ test("queues a command for an outbound worker and delivers it on poll", async ()
 			waitMs: 0,
 		});
 		assert.equal(first.commands.length, 1);
-		assert.equal(first.commands[0]?.dispatchKey, "console:mac-1");
+		assert.equal(first.commands[0]?.dispatchKey, "console:acme/app:mac-1");
 		assert.equal(first.commands[0]?.capability, "pig.work");
 		assert.equal(first.commands[0]?.actor, "alice");
 		assert.ok(first.cursor > 0);
@@ -648,17 +648,17 @@ test("queues a command for an outbound worker and delivers it on poll", async ()
 		const acked = await app.runtime.ackSession({
 			workerId: "pig-mac",
 			token: sessionToken,
-			results: [{ dispatchKey: "console:mac-1", jobId: "77", error: null }],
+			results: [{ dispatchKey: "console:acme/app:mac-1", jobId: "77", error: null }],
 		});
 		assert.equal(acked.updated, 1);
-		const accepted = await app.runtime.lookup("console:mac-1");
+		const accepted = await app.runtime.lookup("console:acme/app:mac-1");
 		assert.equal(accepted?.state, "accepted");
 		assert.equal(accepted?.jobId, "77");
 
 		const ignored = await app.runtime.ackSession({
 			workerId: "pig-mac",
 			token: sessionToken,
-			results: [{ dispatchKey: "console:mac-1", jobId: "77", error: null }],
+			results: [{ dispatchKey: "console:acme/app:mac-1", jobId: "77", error: null }],
 		});
 		assert.equal(ignored.updated, 0);
 
@@ -787,8 +787,8 @@ test("delivers every pending command, not only the recent ones", async () => {
 			waitMs: 0,
 		});
 		assert.equal(first.commands.length, 60);
-		assert.equal(first.commands[0]?.dispatchKey, "console:bulk-0");
-		assert.equal(first.commands.at(-1)?.dispatchKey, "console:bulk-59");
+		assert.equal(first.commands[0]?.dispatchKey, "console:acme/app:bulk-0");
+		assert.equal(first.commands.at(-1)?.dispatchKey, "console:acme/app:bulk-59");
 
 		const accepted = await app.runtime.ackSession({
 			workerId: "pig-mac",
@@ -811,6 +811,28 @@ test("delivers every pending command, not only the recent ones", async () => {
 
 		const state = await app.runtime.state();
 		assert.equal(state.dispatches.length, 50, "the board still lists only recent history");
+	} finally {
+		await app.runtime.shutdown();
+	}
+});
+
+test("a dispatch key names one command for one repository", async () => {
+	const calls: Call[] = [];
+	const app = await setup({ calls });
+	try {
+		await app.register();
+		// Two repositories are two Durable Objects; an unqualified key would collide.
+		const first = await app.runtime.submit({
+			workerId: "pig-a",
+			capability: "pig.cancel",
+			params: { repo: "acme/app" },
+			actor: "alice",
+			proposalId: "shared",
+			confirm: true,
+		});
+		assert.equal(first.status, 202);
+		const key = (first.body.dispatch as { dispatchKey: string }).dispatchKey;
+		assert.equal(key, "console:acme/app:shared");
 	} finally {
 		await app.runtime.shutdown();
 	}

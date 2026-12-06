@@ -39,6 +39,7 @@ function config(overrides: Partial<AppConfig> = {}): AppConfig {
 		logLevel: "error",
 		adminToken: "admin-token",
 		allowedActors: [],
+		servedRepos: [],
 		console: null,
 		...overrides,
 	};

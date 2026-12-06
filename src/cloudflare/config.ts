@@ -1,4 +1,4 @@
-import { parseAllowedActors, type AppConfig } from "../config.ts";
+import { parseAllowedActors, parseServedRepos, type AppConfig } from "../config.ts";
 import { normalizePrivateKey } from "../github/private-key.ts";
 import type { CloudflareEnv } from "./env.ts";
 
@@ -36,6 +36,7 @@ export function cloudflareConfig(env: CloudflareEnv): AppConfig {
 		logLevel: "info",
 		adminToken: env.PIG_ADMIN_TOKEN?.trim() || undefined,
 		allowedActors: parseAllowedActors(env.PIG_ALLOWED_ACTORS),
+		servedRepos: parseServedRepos(env.PIG_REPOS),
 		console: null,
 	};
 }

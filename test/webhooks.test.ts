@@ -306,3 +306,37 @@ test("ignores automatic reviews for authors outside the allowlist", () => {
 		"admit",
 	);
 });
+
+test("ignores a repository this instance does not serve", () => {
+	const served = ["acme/app"];
+	const mine = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: "@pig help" }),
+		"pig",
+		Date.now(),
+		[],
+		served,
+	);
+	assert.equal(mine.kind, "admit");
+
+	const other = planWebhook(
+		"issue_comment",
+		{ ...issueCommentPayload({ body: "@pig help" }), repository: { full_name: "acme/other" } },
+		"pig",
+		Date.now(),
+		[],
+		served,
+	);
+	assert.deepEqual(other, { kind: "ignore", reason: "repo not served" });
+
+	// no claim means every repository the installation covers
+	const unrestricted = planWebhook(
+		"issue_comment",
+		{ ...issueCommentPayload({ body: "@pig help" }), repository: { full_name: "acme/other" } },
+		"pig",
+		Date.now(),
+		[],
+		[],
+	);
+	assert.equal(unrestricted.kind, "admit");
+});

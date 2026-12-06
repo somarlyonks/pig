@@ -96,6 +96,7 @@ function config(): AppConfig {
 		logLevel: "error",
 		adminToken: undefined,
 		allowedActors: [],
+		servedRepos: [],
 		console: null,
 	};
 }

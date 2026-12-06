@@ -7,6 +7,7 @@ export interface CloudflareEnv {
 	PIG_WEBHOOK_SECRET: string;
 	PIG_ADMIN_TOKEN?: string;
 	PIG_ALLOWED_ACTORS?: string;
+	PIG_REPOS?: string;
 	PIG_APP_SLUG?: string;
 	PIG_TABLE_PREFIX?: string;
 	PIG_MODEL?: string;

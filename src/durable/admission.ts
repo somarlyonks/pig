@@ -37,6 +37,8 @@ export interface AdmissionDeps<S extends { phase: string }, R> {
 	filterAdmission?: (admission: AdmissionPlan) => AdmissionDecision;
 	/** When non-empty, PiG acts only for these GitHub logins. */
 	allowedActors?: readonly string[];
+	/** When non-empty, PiG serves only these repositories. */
+	servedRepos?: readonly string[];
 }
 
 interface AdmissionOutcome {
@@ -175,6 +177,7 @@ export async function admitWebhook<S extends { phase: string }, R>(
 		deps.appSlug,
 		now,
 		deps.allowedActors ?? [],
+		deps.servedRepos ?? [],
 	);
 	const key = deliveryKey(input.deliveryId);
 
