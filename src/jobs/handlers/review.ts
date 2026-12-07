@@ -357,11 +357,12 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 		};
 	}
 
-	const existingReview = await findExistingReview(
-		context,
-		pullRequest.number,
-		pullRequest.head.sha,
-	);
+	// An explicit request always reviews: a person asking again at the same commit
+	// wants a fresh look, while an automatic review is a duplicate of the one the
+	// previous event already produced.
+	const existingReview = request.auto
+		? await findExistingReview(context, pullRequest.number, pullRequest.head.sha)
+		: null;
 	if (existingReview) {
 		const summary = `PiG already reviewed commit ${pullRequest.head.sha.slice(0, 10)}.`;
 		await context.setCheckpoint({

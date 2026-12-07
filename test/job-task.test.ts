@@ -1007,3 +1007,47 @@ test("resolves a natural-language stop into cancellation", async () => {
 		await app.close();
 	}
 });
+
+test("an explicit review request reviews again at the same commit", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-rereview-"));
+	const { bare, headSha } = await prepareRemote(root, true);
+	const diff = `diff --git a/src/app.ts b/src/app.ts
+new file mode 100644
+--- /dev/null
++++ b/src/app.ts
+@@ -0,0 +1,1 @@
++export const value = 1;
+`;
+	const app = await setup({
+		remoteUrl: bare,
+		responses: [
+			fauxAssistantMessage('{"summary":"First look","verdict":"comment","findings":[]}'),
+			fauxAssistantMessage('{"summary":"Second look","verdict":"comment","findings":[]}'),
+		],
+	});
+	app.state.diff = diff;
+	app.state.files = [{ filename: "src/app.ts", status: "added", additions: 1, deletions: 0 }];
+	app.state.pullRequest = {
+		number: 5,
+		title: "Add app",
+		body: "Adds an app.",
+		state: "open",
+		merged: false,
+		user: { login: "alice" },
+		head: { sha: headSha, ref: "feature" },
+		base: { ref: "main" },
+	};
+	try {
+		const first = await app.run(reviewRequest());
+		const firstRecord = await app.harness.waitForTask(first, BACKGROUND_CONTEXT);
+		assert.equal(firstRecord.state.outcome?.status, "completed");
+		const second = await app.run(reviewRequest());
+		const record = await app.harness.waitForTask(second, BACKGROUND_CONTEXT);
+		assert.equal(record.state.outcome?.status, "completed");
+		// Asking again must produce a second review, not "already reviewed".
+		assert.equal(app.state.reviews.length, 2);
+	} finally {
+		await app.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});

@@ -188,6 +188,7 @@ A work request names its write target explicitly. The target is part of the comm
 - If GitHub rejects inline comments, PiG retries as a single review body. A review is never partially lost.
 - Default verdict is `COMMENT`. `REQUEST_CHANGES` is only emitted according to `review.request_changes_on` (`blocker`, `any`, or `never`). `APPROVE` is only possible when `review.allow_approve` is true and there are no findings.
 - Reviews are posted against the live head commit. Automatic reviews whose recorded SHA no longer matches are skipped, not posted against stale code.
+- An automatic review that already covers the head commit is not repeated. An explicit request always reviews, because a person asking again at the same commit wants a fresh look rather than a duplicate check.
 
 ## 6. Repository configuration
 
