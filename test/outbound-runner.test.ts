@@ -153,3 +153,34 @@ test("never dispatches a call the runner already received", async () => {
 	assert.equal(takeCallForDispatch(empty), null);
 	assert.equal(staleCall(empty), null);
 });
+
+test("a call that cannot be persisted fails immediately", async () => {
+	const bridge = new RunnerBridge({
+		now: () => 1_000,
+		persist: async () => {
+			throw new Error("storage is unavailable");
+		},
+		clear: async () => undefined,
+		claim: async () => null,
+		timeoutMs: 60_000,
+	});
+	const started = Date.now();
+	await assert.rejects(bridge.call("commit", { message: "m" }, "1"), /storage is unavailable/);
+	// The 60s wait must not be what the caller waits for.
+	assert.ok(Date.now() - started < 1_000);
+	assert.equal(bridge.pending, 0);
+});
+
+test("a waiting poll wakes as soon as a call is persisted", async () => {
+	const store = slot();
+	const bridge = new RunnerBridge({ ...store, now: () => 1_000 });
+	const waiting = bridge.waitForCall(5_000);
+	const started = Date.now();
+	const pending = bridge.call("head", {}, "1");
+	const call = await bridge.poll();
+	assert.ok(call);
+	await bridge.complete(call.id, { sha: "abc" }, null);
+	await pending;
+	await waiting;
+	assert.ok(Date.now() - started < 1_000, "the poll should not wait out its timeout");
+});

@@ -14,6 +14,9 @@ Read `references/protocol.md` before changing the runner API or remote tools.
 - inbound: `POST /workspaces`, `POST /workspaces/:id/:op`; needs a reachable HTTPS endpoint.
 - outbound: the runner polls `POST /api/runner/poll` and answers `POST /api/runner/complete`. The Worker routes by `repo` to the repository's Durable Object, because a DO has no address of its own. No listening port, so no tunnel.
 - `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` keep one call in flight; a call nobody answers fails the attempt, which retries with a fresh checkout.
+- The call is recorded before the hand-off with a delivery time. A call already handed out is never dispatched again; an instance that inherits one drops it and logs the unknown outcome.
+- `/runner/poll` waits on `bridge.waitForCall()` rather than re-checking on a timer, so an idle runner does not keep the Durable Object busy.
+- The runner retries `POST /runner/complete` and never re-runs an operation whose report was lost.
 
 ## Modes
 

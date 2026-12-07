@@ -253,8 +253,11 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				for (;;) {
 					const call = await bridge.poll();
 					if (call) return Response.json({ call });
-					if (Date.now() >= deadline) return Response.json({ call: null });
-					await new Promise((resolve) => setTimeout(resolve, 250));
+					const remaining = deadline - Date.now();
+					if (remaining <= 0) return Response.json({ call: null });
+					// Wait for this instance to persist a call instead of polling a
+					// timer, so an idle runner costs the Durable Object nothing.
+					await bridge.waitForCall(remaining);
 				}
 			}
 			if (request.method === "POST" && url.pathname === "/runner/complete") {
@@ -273,7 +276,9 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				}
 				const error = typeof body.error === "string" ? body.error : null;
 				const settled = await bridge.complete(callId, body.result ?? null, error);
-				return Response.json({ ok: settled });
+				// No waiter means the attempt that asked is gone; the answer is not an
+				// error the runner can act on.
+				return Response.json(settled ? { ok: true } : { ok: true, ignored: true });
 			}
 			if (request.method === "POST" && url.pathname === "/dispatch") {
 				const input = (await request.json()) as DispatchPlanInput;

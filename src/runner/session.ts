@@ -28,6 +28,27 @@ interface RunnerCall {
 }
 
 const MAX_BACKOFF_MS = 30_000;
+const COMPLETE_ATTEMPTS = 5;
+
+/** Reports a finished call. The operation already ran, so retrying it is never an option. */
+export async function reportCompletion(
+	post: () => Promise<unknown>,
+	attempts = COMPLETE_ATTEMPTS,
+): Promise<boolean> {
+	for (let attempt = 1; attempt <= attempts; attempt += 1) {
+		try {
+			await post();
+			return true;
+		} catch (error) {
+			if (attempt === attempts) {
+				return false;
+			}
+			await new Promise((resolve) => setTimeout(resolve, Math.min(2_000, 250 * attempt)));
+			void error;
+		}
+	}
+	return false;
+}
 
 function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -134,12 +155,26 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 					error,
 				});
 			}
-			await fetchImpl(`${baseUrl}/api/runner/complete`, {
-				method: "POST",
-				headers,
-				body: JSON.stringify({ repo, callId: call.id, result, error }),
-				signal: options.signal,
+			const reported = await reportCompletion(async () => {
+				const response = await fetchImpl(`${baseUrl}/api/runner/complete`, {
+					method: "POST",
+					headers,
+					body: JSON.stringify({ repo, callId: call.id, result, error }),
+					signal: options.signal,
+				});
+				if (!response.ok) throw new Error(`complete failed: ${response.status}`);
 			});
+			if (!reported) {
+				// The work is done but PiG never learned the outcome. Re-running it
+				// would repeat a commit or a push, so stop and let the attempt time out.
+				options.logger.error("Could not report a finished runner call", {
+					callId: call.id,
+					operation: call.operation,
+				});
+				await sleep(backoff);
+				backoff = Math.min(MAX_BACKOFF_MS, backoff * 2);
+				continue;
+			}
 			backoff = 1_000;
 		} catch (error) {
 			if (options.signal.aborted) return;

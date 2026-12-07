@@ -102,6 +102,7 @@ export class RunnerBridge {
 		string,
 		{ resolve: (value: unknown) => void; reject: (error: Error) => void }
 	>();
+	private readonly callWaiters = new Set<() => void>();
 	private counter = 0;
 
 	constructor(options: RunnerBridgeOptions) {
@@ -120,7 +121,14 @@ export class RunnerBridge {
 		const settled = new Promise<unknown>((resolve, reject) => {
 			this.waiters.set(id, { resolve, reject });
 		});
-		await this.options.persist(call);
+		try {
+			await this.options.persist(call);
+		} catch (error) {
+			// A call the runner never sees must fail now, not when the wait expires.
+			this.waiters.delete(id);
+			throw error instanceof Error ? error : new Error(String(error));
+		}
+		this.wakeCallWaiters();
 		const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const timeout = new Promise<never>((_, reject) => {
@@ -143,6 +151,28 @@ export class RunnerBridge {
 
 	async poll(): Promise<RunnerCall | null> {
 		return this.options.claim();
+	}
+
+	/**
+	 * Wait for a call without spinning: the poll wakes as soon as this instance
+	 * persists one, and otherwise when the wait elapses.
+	 */
+	async waitForCall(waitMs: number): Promise<void> {
+		if (waitMs <= 0) return;
+		await new Promise<void>((resolve) => {
+			const done = () => {
+				clearTimeout(timer);
+				this.callWaiters.delete(done);
+				resolve();
+			};
+			const timer = setTimeout(done, waitMs);
+			this.callWaiters.add(done);
+		});
+	}
+
+	private wakeCallWaiters(): void {
+		for (const wake of [...this.callWaiters]) wake();
+		this.callWaiters.clear();
 	}
 
 	async complete(callId: string, result: unknown, error: string | null): Promise<boolean> {

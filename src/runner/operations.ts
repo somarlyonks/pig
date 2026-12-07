@@ -232,6 +232,12 @@ export async function executeOperation(
 	body: Record<string, unknown>,
 ): Promise<unknown> {
 	const { workspaceDir, repoDir } = workspacePaths(config, workspaceId);
+	// Cleanup removes whatever exists, including nothing: a job may finish before
+	// it ever checked anything out.
+	if (operation === "cleanup") {
+		rmSync(workspaceDir, { recursive: true, force: true });
+		return { ok: true };
+	}
 	if (!existsSync(join(repoDir, ".git"))) {
 		throw new RunnerError(404, "Workspace not found");
 	}

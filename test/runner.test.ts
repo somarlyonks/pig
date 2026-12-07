@@ -193,3 +193,32 @@ test("refuses to push a workspace whose marker is gone", async () => {
 		rmSync(app.root, { recursive: true, force: true });
 	}
 });
+
+test("cleaning up a workspace that was never created succeeds", async () => {
+	const app = await setup();
+	try {
+		assert.deepEqual(await app.client.cleanup("never-created"), { ok: true });
+	} finally {
+		await app.runner.close();
+		rmSync(app.root, { recursive: true, force: true });
+	}
+});
+
+test("retries reporting a finished call without running it again", async () => {
+	const { reportCompletion } = await import("../src/runner/session.ts");
+	let attempts = 0;
+	const reported = await reportCompletion(async () => {
+		attempts += 1;
+		if (attempts < 3) throw new Error("network");
+	});
+	assert.equal(reported, true);
+	assert.equal(attempts, 3);
+
+	let alwaysFailing = 0;
+	const failed = await reportCompletion(async () => {
+		alwaysFailing += 1;
+		throw new Error("network");
+	}, 2);
+	assert.equal(failed, false);
+	assert.equal(alwaysFailing, 2);
+});
