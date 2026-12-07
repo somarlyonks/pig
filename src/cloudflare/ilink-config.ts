@@ -56,6 +56,10 @@ export function cloudflareIlinkConfig(env: CloudflareEnv): CloudflareIlinkConfig
 	if (rawRelayUrl !== null && !/^https?:\/\/[^\s]+$/.test(rawRelayUrl)) {
 		throw new Error("PIG_ILINK_RELAY_URL must be an http(s) URL");
 	}
+	const rawMediaPublicUrl = env.PIG_ILINK_MEDIA_PUBLIC_URL?.trim() || null;
+	if (rawMediaPublicUrl !== null && !/^https?:\/\/[^\s]+$/.test(rawMediaPublicUrl)) {
+		throw new Error("PIG_ILINK_MEDIA_PUBLIC_URL must be an http(s) URL");
+	}
 	const tablePrefix = env.PIG_ILINK_TABLE_PREFIX?.trim() ?? "ilink_";
 	if (tablePrefix !== "" && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tablePrefix)) {
 		throw new Error("PIG_ILINK_TABLE_PREFIX must be a SQLite identifier prefix");
@@ -80,6 +84,7 @@ export function cloudflareIlinkConfig(env: CloudflareEnv): CloudflareIlinkConfig
 			thinking: env.PIG_ILINK_THINKING?.trim() || env.PIG_THINKING?.trim() || null,
 			instructions,
 			allowedUsers: parseAllowedUsers(env.PIG_ILINK_ALLOW_USERS),
+			mediaPublicUrl: rawMediaPublicUrl,
 			maxTurns: positiveInteger(env.PIG_ILINK_MAX_TURNS, 8, "PIG_ILINK_MAX_TURNS"),
 			turnTimeoutMs: turnTimeoutSeconds * 1_000,
 			maxDeliveryAttempts: positiveInteger(

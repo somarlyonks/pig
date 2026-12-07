@@ -20,6 +20,7 @@ export interface CloudflareEnv {
 	PIG_RUNNER_TRANSPORT?: string;
 	PIG_ILINK_SECRET?: string;
 	PIG_ILINK_RELAY_URL?: string;
+	PIG_ILINK_MEDIA_PUBLIC_URL?: string;
 	PIG_ILINK_TABLE_PREFIX?: string;
 	PIG_ILINK_MODEL?: string;
 	PIG_ILINK_THINKING?: string;

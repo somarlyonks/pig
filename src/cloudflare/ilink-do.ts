@@ -4,7 +4,13 @@ import type { IlinkGitHubBridge } from "../ilink/github-tools.ts";
 import { handleIlinkDoRequest } from "../ilink/http.ts";
 import { createIlinkRuntime, type IlinkRuntime } from "../ilink/runtime.ts";
 import { OutboundRelaySender, OutboxBridge, RelaySender } from "../ilink/sender.ts";
-import { AlarmScheduler, RECOVERY_ALARM_MS, openDoModels, openDoStorage } from "./do-host.ts";
+import {
+	AlarmScheduler,
+	RECOVERY_ALARM_MS,
+	openDoModels,
+	openDoStorage,
+	r2MediaStore,
+} from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { cloudflareIlinkConfig } from "./ilink-config.ts";
 import { createConsoleLogger } from "./logger.ts";
@@ -66,6 +72,7 @@ export class IlinkDurableObject extends DurableObject<CloudflareEnv> {
 				});
 		const githubBridge =
 			config.githubActor && this.env.REPOS ? this.#createGitHubBridge(config.githubActor) : null;
+		const media = this.env.ILINK_MEDIA ? r2MediaStore(this.env.ILINK_MEDIA) : null;
 
 		const runtime = await createIlinkRuntime({
 			storage,
@@ -75,7 +82,8 @@ export class IlinkDurableObject extends DurableObject<CloudflareEnv> {
 			logger,
 			...(outbox ? { outbox } : {}),
 			...(githubBridge ? { githubBridge } : {}),
-			mediaEnabled: Boolean(this.env.ILINK_MEDIA),
+			...(media ? { media } : {}),
+			mediaEnabled: Boolean(media),
 			recoveryMs: RECOVERY_ALARM_MS,
 			onWake: this.#alarms.onWake,
 		});

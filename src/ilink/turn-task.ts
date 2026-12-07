@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Context, JsonValue } from "@earendil-works/chord";
-import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { ImageContent, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import {
 	defineTask,
@@ -14,12 +14,14 @@ import {
 	type Task,
 	type TaskId,
 	type TaskRuntime,
+	type UserInput,
 } from "@earendil-works/pi-durable";
 import { assistantText } from "../durable/agent.ts";
 import { ModelResolutionError, resolveModel } from "../durable/models.ts";
 import type { Logger } from "../logger.ts";
 import { IlinkPeerDoc, IlinkTurnDoc, turnDocKey, type IlinkTurnValue } from "./docs.ts";
-import { formatForWechat, splitForWechat } from "./messages.ts";
+import type { IlinkMediaStore } from "./http.ts";
+import { formatForWechat, splitForWechat, type IlinkMediaRef } from "./messages.ts";
 import { IlinkDeliveryError, type IlinkSender } from "./sender.ts";
 
 export const ILINK_TURN_TASK_NAME = "ilink.turn";
@@ -31,6 +33,7 @@ export interface IlinkTurnInput {
 	text: string;
 	receivedAt: number;
 	previousTaskId: number | null;
+	media?: IlinkMediaRef[];
 }
 
 export type IlinkTurnCheckpoint =
@@ -55,6 +58,7 @@ export interface IlinkTurnDeps {
 	harness: () => Harness;
 	models: Models;
 	sender: IlinkSender;
+	media?: IlinkMediaStore;
 	agent: IlinkAgentSettings;
 	logger: Logger;
 	maxAnswerAttempts: number;
@@ -231,6 +235,52 @@ async function waitForAnswer(
 	}
 }
 
+const MAX_INLINE_IMAGES = 4;
+const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+
+function bytesToBase64(buffer: ArrayBuffer): string {
+	const bytes = new Uint8Array(buffer);
+	let binary = "";
+	const chunkSize = 0x8000;
+	for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+		binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+	}
+	return btoa(binary);
+}
+
+async function buildUserInput(
+	deps: IlinkTurnDeps,
+	input: IlinkTurnInput,
+	supportsImage: boolean,
+): Promise<UserInput> {
+	if (!supportsImage || !deps.media || !input.media || input.media.length === 0) {
+		return input.text;
+	}
+	const images: ImageContent[] = [];
+	for (const ref of input.media) {
+		if (ref.kind !== "image" || images.length >= MAX_INLINE_IMAGES) continue;
+		try {
+			const object = await deps.media.get(ref.key);
+			if (!object || object.body.byteLength === 0 || object.body.byteLength > MAX_INLINE_IMAGE_BYTES) {
+				continue;
+			}
+			images.push({
+				type: "image",
+				data: bytesToBase64(object.body),
+				mimeType: object.contentType || ref.contentType || "image/jpeg",
+			});
+		} catch (error) {
+			deps.logger.warn("Could not read WeChat image from R2 for model input", {
+				key: ref.key,
+				error: errorMessage(error),
+			});
+		}
+	}
+	if (images.length === 0) return input.text;
+	const parts: (TextContent | ImageContent)[] = [{ type: "text", text: input.text }, ...images];
+	return parts;
+}
+
 async function modelAnswer(
 	deps: IlinkTurnDeps,
 	task: Running<"answer">,
@@ -238,10 +288,14 @@ async function modelAnswer(
 	context: Context,
 ): Promise<string | null> {
 	const input = task.input;
-	let model: { ref: ModelRef; thinking: ModelThinkingLevel | null };
+	let model: { ref: ModelRef; thinking: ModelThinkingLevel | null; supportsImage: boolean };
 	try {
 		const resolved = await resolveModel(deps.models, deps.agent.modelSpec, deps.agent.thinking);
-		model = { ref: resolved.ref, thinking: resolved.thinking };
+		model = {
+			ref: resolved.ref,
+			thinking: resolved.thinking,
+			supportsImage: resolved.model.input.includes("image"),
+		};
 	} catch (error) {
 		if (error instanceof ModelResolutionError) {
 			deps.logger.error("No model is available for WeChat replies", { error: error.message });
@@ -250,10 +304,11 @@ async function modelAnswer(
 		throw error;
 	}
 	const conversation = await peerConversation(deps, runtime, input.peerId, model, context);
+	const content = await buildUserInput(deps, input, model.supportsImage);
 	const submission = await conversation.submit(
 		{
 			type: "input",
-			content: input.text,
+			content,
 			requestId: `ilink:${input.messageId}`,
 			whenBusy: "followUp",
 		},

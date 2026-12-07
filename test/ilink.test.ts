@@ -35,8 +35,10 @@ import {
 import { runIlinkLogin } from "../src/ilink/relay/login.ts";
 import {
 	decryptIlinkMedia,
+	detectMediaFormat,
 	encryptIlinkMedia,
 	parseIlinkAesKey,
+	randomMediaKey,
 } from "../src/ilink/relay/media-crypto.ts";
 import { startRelay } from "../src/ilink/relay/relay.ts";
 import { IlinkWorkerClient } from "../src/ilink/relay/worker-client.ts";
@@ -830,6 +832,15 @@ test("AES-128-ECB media crypto and signed R2 edge media routes work end-to-end",
 	const plaintext = Buffer.from("hello encrypted wechat image bytes");
 	const ciphertext = encryptIlinkMedia(plaintext, rawKey);
 	assert.deepEqual(decryptIlinkMedia(ciphertext, rawKey), plaintext);
+	assert.deepEqual(
+		detectMediaFormat(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d]), "image", null),
+		{ contentType: "image/png", ext: "png" },
+	);
+	assert.deepEqual(
+		detectMediaFormat(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]), "image", null),
+		{ contentType: "image/jpeg", ext: "jpg" },
+	);
+	assert.match(randomMediaKey(0, "png"), /^[0-9a-f]{32}-0\.png$/);
 
 	const objects = new Map<string, { body: ArrayBuffer; contentType: string }>();
 	const mediaStore: IlinkMediaStore = {
@@ -948,7 +959,7 @@ test("WeChat chat dispatches GitHub jobs directly through the shared RepoDurable
 test("zero-port outbound relay polls outbox and bridges decrypted inbound media to R2", async () => {
 	const secret = "outbound-e2e-secret";
 	const aesKeyHex = "0123456789abcdef0123456789abcdef";
-	const imagePlaintext = Buffer.from("fake-jpeg-payload");
+	const imagePlaintext = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from("fake-png-payload")]);
 	const imageCiphertext = encryptIlinkMedia(imagePlaintext, Buffer.from(aesKeyHex, "hex"));
 	const r2Objects = new Map<string, { body: ArrayBuffer; contentType: string }>();
 	const sentToWechat: Array<{ to_user_id: string; context_token: string; text: string }> = [];
@@ -1037,8 +1048,15 @@ test("zero-port outbound relay polls outbox and bridges decrypted inbound media 
 	});
 
 	const outbox = new OutboxBridge({ textTimeoutMs: 5_000, typingTimeoutMs: 2_000 });
-	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
-	faux.setResponses([fauxAssistantMessage("收到你的图片附件了！")]);
+	const faux = fauxProvider({ models: [{ id: "faux-vision", input: ["text", "image"] }] });
+	let receivedUserContent: unknown = null;
+	faux.setResponses([
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			receivedUserContent = last?.content ?? null;
+			return fauxAssistantMessage("收到你的图片附件了！");
+		},
+	]);
 	const models = createModels();
 	models.setProvider(faux.provider);
 
@@ -1047,12 +1065,14 @@ test("zero-port outbound relay polls outbox and bridges decrypted inbound media 
 		models,
 		sender: new OutboundRelaySender(outbox),
 		outbox,
+		media: mediaStore,
 		mediaEnabled: true,
 		config: {
-			modelSpec: "faux/faux-1",
+			modelSpec: "faux/faux-vision",
 			thinking: null,
 			instructions: DEFAULT_ILINK_INSTRUCTIONS,
 			allowedUsers: null,
+			mediaPublicUrl: "https://pig.r2.somarl.com",
 			maxTurns: 4,
 			turnTimeoutMs: 10_000,
 			maxDeliveryAttempts: 3,
@@ -1114,10 +1134,24 @@ test("zero-port outbound relay polls outbox and bridges decrypted inbound media 
 		assert.equal(sentToWechat[0]?.context_token, "ctx-outbound");
 		assert.equal(sentToWechat[0]?.text, "收到你的图片附件了！");
 
-		// Decrypted image bytes landed in R2 media store
-		const stored = r2Objects.get("default/888-0.image");
+		// Decrypted PNG bytes landed under an unguessable 128-bit key in R2
+		const keys = [...r2Objects.keys()];
+		assert.equal(keys.length, 1);
+		const storedKey = keys[0]!;
+		assert.match(storedKey, /^default\/[0-9a-f]{32}-0\.png$/);
+		const stored = r2Objects.get(storedKey);
 		assert(stored);
+		assert.equal(stored.contentType, "image/png");
 		assert.deepEqual(Buffer.from(stored.body), imagePlaintext);
+
+		// Vision-capable model received BOTH the public R2 URL in text AND inline ImageContent
+		assert(Array.isArray(receivedUserContent));
+		const parts = receivedUserContent as Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
+		assert.match(parts[0]?.text ?? "", new RegExp(`https://pig\\.r2\\.somarl\\.com/${storedKey}`));
+		assert.equal(parts[1]?.type, "image");
+		assert.equal(parts[1]?.mimeType, "image/png");
+		assert.deepEqual(Buffer.from(parts[1]?.data ?? "", "base64"), imagePlaintext);
+
 		assert.equal(relay.status().transport, "outbound");
 		assert.equal(relay.status().outboxDelivered, 1);
 	} finally {

@@ -9,7 +9,12 @@ import { IlinkApiError, IlinkClient, type IlinkCredentials } from "../protocol.t
 import type { IlinkRelayState } from "../runtime.ts";
 import type { IlinkOutboxItem } from "../sender.ts";
 import { ILINK_SIGNATURE_HEADER, ILINK_TIMESTAMP_HEADER, verifyIlinkRequest } from "../signing.ts";
-import { downloadAndDecryptMedia, extractRawMedia } from "./media-crypto.ts";
+import {
+	detectMediaFormat,
+	downloadAndDecryptMedia,
+	extractRawMedia,
+	randomMediaKey,
+} from "./media-crypto.ts";
 import type { IlinkWorkerClient } from "./worker-client.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -122,11 +127,6 @@ function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-function safeMediaKey(messageId: string, index: number, kind: string): string {
-	const clean = messageId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100);
-	return `${clean}-${index}.${kind}`;
-}
-
 /**
  * The stateless iLink relay: holds the single `getupdates` long poll, turns
  * each batch into a signed push to the durable host, optionally decrypts
@@ -218,16 +218,17 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 					...(options.fetch ? { fetch: options.fetch } : {}),
 					signal: stop.signal,
 				});
+				const format = detectMediaFormat(plaintext, descriptor.kind, descriptor.fileName);
 				const uploaded = await worker.putMedia(
-					safeMediaKey(messageId, index, descriptor.kind),
+					randomMediaKey(index, format.ext),
 					plaintext,
-					descriptor.contentType,
+					format.contentType,
 				);
 				refs.push({
 					key: uploaded.key,
 					kind: descriptor.kind,
 					fileName: descriptor.fileName,
-					contentType: descriptor.contentType,
+					contentType: format.contentType,
 					size: uploaded.size,
 				});
 			} catch (error) {

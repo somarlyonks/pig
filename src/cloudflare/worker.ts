@@ -1,4 +1,4 @@
-import type { ExportedHandler, R2Bucket } from "@cloudflare/workers-types";
+import type { ExportedHandler } from "@cloudflare/workers-types";
 import { PIG_CAPABILITIES } from "../dispatch/capabilities.ts";
 import { parseDispatchEnvelope } from "../dispatch/input.ts";
 import { dispatchIdempotencyKey, dispatchRepository, isValidDispatchKey } from "../dispatch/plan.ts";
@@ -6,10 +6,10 @@ import {
 	ILINK_ROUTE_PREFIX,
 	ilinkDoRequest,
 	routeIlinkRequest,
-	type IlinkMediaStore,
 } from "../ilink/http.ts";
 import { extractRepository } from "../webhooks/extract.ts";
 import { verifyWebhookSignatureWebCrypto } from "../webhooks/verify-webcrypto.ts";
+import { r2MediaStore } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { IlinkDurableObject } from "./ilink-do.ts";
 import { RepoDurableObject } from "./repo-do.ts";
@@ -36,22 +36,6 @@ function isAdmin(request: Request, token: string | undefined): boolean {
 
 function stubFor(env: CloudflareEnv, repo: string) {
 	return env.REPOS.get(env.REPOS.idFromName(repo));
-}
-
-function r2MediaStore(bucket: R2Bucket): IlinkMediaStore {
-	return {
-		async put(key, data, contentType) {
-			await bucket.put(key, data, { httpMetadata: { contentType } });
-		},
-		async get(key) {
-			const object = await bucket.get(key);
-			if (!object) return null;
-			return {
-				body: await object.arrayBuffer(),
-				contentType: object.httpMetadata?.contentType || "application/octet-stream",
-			};
-		},
-	};
 }
 
 async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Response> {

@@ -1,9 +1,27 @@
+import type { R2Bucket } from "@cloudflare/workers-types";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import type { Storage, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { parseModelGateway } from "../durable/model-gateway.ts";
 import { createModelRuntime } from "../durable/models.ts";
+import type { IlinkMediaStore } from "../ilink/http.ts";
 import type { CloudflareEnv } from "./env.ts";
+
+export function r2MediaStore(bucket: R2Bucket): IlinkMediaStore {
+	return {
+		async put(key, data, contentType) {
+			await bucket.put(key, data, { httpMetadata: { contentType } });
+		},
+		async get(key) {
+			const object = await bucket.get(key);
+			if (!object) return null;
+			return {
+				body: await object.arrayBuffer(),
+				contentType: object.httpMetadata?.contentType || "application/octet-stream",
+			};
+		},
+	};
+}
 
 export const RECOVERY_ALARM_MS = 60_000;
 

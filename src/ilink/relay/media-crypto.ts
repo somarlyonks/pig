@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv } from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import {
 	ILINK_DEFAULT_CDN_URL,
 	IlinkItemType,
@@ -103,6 +103,58 @@ export function extractRawMedia(raw: IlinkRawMessage): RawMediaDescriptor[] {
 		if (descriptor) out.push(descriptor);
 	}
 	return out;
+}
+
+export function detectMediaFormat(
+	bytes: Uint8Array,
+	kind: string,
+	fileName: string | null,
+): { contentType: string; ext: string } {
+	if (bytes.length >= 4) {
+		if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+			return { contentType: "image/png", ext: "png" };
+		}
+		if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+			return { contentType: "image/jpeg", ext: "jpg" };
+		}
+		if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+			return { contentType: "image/gif", ext: "gif" };
+		}
+		if (
+			bytes.length >= 12 &&
+			bytes[0] === 0x52 &&
+			bytes[1] === 0x49 &&
+			bytes[2] === 0x46 &&
+			bytes[3] === 0x46 &&
+			bytes[8] === 0x57 &&
+			bytes[9] === 0x45 &&
+			bytes[10] === 0x42 &&
+			bytes[11] === 0x50
+		) {
+			return { contentType: "image/webp", ext: "webp" };
+		}
+		if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
+			return { contentType: "application/pdf", ext: "pdf" };
+		}
+	}
+	if (kind === "image") return { contentType: "image/jpeg", ext: "jpg" };
+	if (kind === "voice") return { contentType: "audio/silk", ext: "silk" };
+	if (kind === "video") return { contentType: "video/mp4", ext: "mp4" };
+	const dot = fileName?.lastIndexOf(".") ?? -1;
+	const ext =
+		fileName && dot > 0 && dot < fileName.length - 1
+			? fileName.slice(dot + 1).replace(/[^A-Za-z0-9]/g, "").slice(0, 12).toLowerCase()
+			: "";
+	return { contentType: "application/octet-stream", ext: ext || "bin" };
+}
+
+/**
+ * Generates an unguessable 128-bit object key so media served from a public R2
+ * custom domain (e.g. `pig.r2.somarl.com`) cannot be enumerated.
+ */
+export function randomMediaKey(index: number, ext: string): string {
+	const safeExt = ext.replace(/[^A-Za-z0-9]/g, "").slice(0, 12) || "bin";
+	return `${randomBytes(16).toString("hex")}-${index}.${safeExt}`;
 }
 
 export async function downloadAndDecryptMedia(
