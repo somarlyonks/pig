@@ -28,26 +28,27 @@ interface RunnerCall {
 }
 
 const MAX_BACKOFF_MS = 30_000;
-const COMPLETE_ATTEMPTS = 5;
+const COMPLETE_RETRY_MS = 120_000;
 
-/** Reports a finished call. The operation already ran, so retrying it is never an option. */
+/**
+ * Reports a finished call. The operation already ran, so retrying the operation
+ * is never an option; only the report is retried, for as long as PiG is still
+ * willing to accept it.
+ */
 export async function reportCompletion(
 	post: () => Promise<unknown>,
-	attempts = COMPLETE_ATTEMPTS,
+	retryForMs = COMPLETE_RETRY_MS,
 ): Promise<boolean> {
-	for (let attempt = 1; attempt <= attempts; attempt += 1) {
+	const deadline = Date.now() + retryForMs;
+	for (let delay = 250; ; delay = Math.min(2_000, delay * 2)) {
 		try {
 			await post();
 			return true;
-		} catch (error) {
-			if (attempt === attempts) {
-				return false;
-			}
-			await new Promise((resolve) => setTimeout(resolve, Math.min(2_000, 250 * attempt)));
-			void error;
+		} catch {
+			if (Date.now() + delay >= deadline) return false;
+			await new Promise((resolve) => setTimeout(resolve, delay));
 		}
 	}
-	return false;
 }
 
 function describe(error: unknown): string {
