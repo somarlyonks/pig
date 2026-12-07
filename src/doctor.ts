@@ -288,7 +288,7 @@ async function checkModel(options: DoctorOptions, checks: Check[]): Promise<void
 		checks.push({
 			level: "fail",
 			title: "model",
-			detail: `${describe(error)} — set a provider key or PIG_MODEL`,
+			detail: `${describe(error)} — set a provider key, PIG_MODEL, or PIG_MODEL_GATEWAY`,
 		});
 	}
 }

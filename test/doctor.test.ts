@@ -24,6 +24,7 @@ function config(): AppConfig {
 		adminToken: undefined,
 		allowedActors: [],
 		servedRepos: [],
+		modelGateway: null,
 		console: null,
 	};
 }

@@ -49,6 +49,7 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 - Command parsing / webhook planning: `src/webhooks/commands.ts`, `src/webhooks/plan.ts`
 - Admission, dedupe, repository chain: `src/durable/admission.ts`
 - Host-neutral job lifecycle: `src/durable/job-task.ts`
+- Model runtime and `PIG_MODEL` resolution: `src/durable/models.ts`; OpenAI-compatible endpoint declaration: `src/durable/model-gateway.ts`
 - Workspace contract: `src/durable/workspace.ts`
 - Node workspace: `src/durable/local-workspace.ts`
 - Remote workspace/tools/protocol: `src/durable/remote-workspace.ts`, `remote-tools.ts`, `remote-runner.ts`

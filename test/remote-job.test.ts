@@ -122,6 +122,7 @@ function config(workspaceRoot: string): AppConfig {
 		adminToken: undefined,
 		allowedActors: [],
 		servedRepos: [],
+		modelGateway: null,
 		console: null,
 	};
 }

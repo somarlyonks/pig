@@ -160,6 +160,7 @@ function pigConfig(workspaceRoot: string): AppConfig {
 		adminToken: ADMIN_TOKEN,
 		allowedActors: [],
 		servedRepos: [],
+		modelGateway: null,
 		console: null,
 	};
 }
@@ -175,6 +176,7 @@ function consoleConfig(): ConsoleConfig {
 		logLevel: "error",
 		model: null,
 		thinking: null,
+		modelGateway: null,
 	};
 }
 

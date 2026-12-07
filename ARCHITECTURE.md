@@ -255,6 +255,19 @@ PiG has one durable job model and two hosts.
 
 Both hosts share command planning, admission records, job documents, per-repository chaining, retries, cancellation, checkpoints, and progress comments. The orchestration-only mode uses a separate `pig.orchestration` task so it does not execute coding or model work; Worker-compatible code may still be bundled for full mode.
 
+## 6.2 Model selection
+
+The operator picks the model, never the agent.
+
+- Resolution order is repository `.pig.yml` `agent.model`, then `PIG_MODEL`, then the first model whose provider has credentials. `PIG_THINKING` and a `:thinking` suffix set the thinking level. An unresolvable model fails the job before any work starts and is reported with the models that were available.
+- Models come from Pi's catalog for every provider with credentials in the process, and from one optional declaration: `PIG_MODEL_GATEWAY` describes an OpenAI-compatible endpoint and the models it serves. The console has its own declaration, `PIG_CONSOLE_MODEL_GATEWAY`, because it holds none of a worker's credentials.
+- The declaration is one JSON object with `baseUrl`, `apiKey`, and a non-empty `models` list. A model entry is a bare id or an object with `id` plus optional `alias`, `name`, `reasoning`, `input`, `contextWindow`, `maxTokens`, and `cost`.
+- A declared model is exposed as `gateway/<id>` and is usable without any provider credential in the environment.
+- `alias` names a `<provider>/<model>` entry in Pi's catalog whose specification the model inherits. Precedence is an entry field, then the alias, then the defaults. Only a catalog entry served over OpenAI chat completions contributes request-level compatibility, so an alias never makes PiG send a protocol the endpoint cannot relay.
+- The declared list is authoritative. PiG does not query the endpoint for models, so an undeclared model is not selectable.
+- A malformed declaration fails startup by naming the offending field rather than falling back to another model.
+- The gateway URL and key stay in the process that calls models. They are not passed to agent shells, the runner, or the console.
+
 ## 7. Safety and isolation
 
 - Webhooks require a valid `X-Hub-Signature-256` HMAC. Unsigned or stale deliveries are rejected before parsing. The Node host uses `node:crypto`; the Cloudflare Worker uses WebCrypto.

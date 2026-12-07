@@ -69,7 +69,7 @@ export async function createCloudflareCodingRuntime(
 ): Promise<CloudflareCodingRuntime> {
 	const { config, logger } = options;
 	const registry = createRegistry();
-	const models = createModelRuntime();
+	const models = createModelRuntime(config.modelGateway);
 	const remoteUrlForRepo =
 		options.remoteUrlForRepo ?? ((repo: string) => `https://github.com/${repo}.git`);
 	const workTools = createRemoteWorkTools(options.runner);

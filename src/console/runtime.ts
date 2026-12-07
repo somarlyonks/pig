@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { CapabilityDescriptor } from "../dispatch/capabilities.ts";
 import type { Logger } from "../logger.ts";
+import type { ModelGatewayConfig } from "../durable/model-gateway.ts";
 import { createNoModels } from "../durable/no-models.ts";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { validateParameters } from "../worker-kit/validate.ts";
@@ -40,6 +41,8 @@ export interface ConsoleConfig {
 	logLevel: string;
 	model: string | null;
 	thinking: string | null;
+	/** OpenAI-compatible endpoint declared by PIG_CONSOLE_MODEL_GATEWAY, if any. */
+	modelGateway: ModelGatewayConfig | null;
 }
 
 const MAX_RECENT_DISPATCHES = 50;

@@ -122,7 +122,7 @@ Runner security:
 - vars `PIG_APP_SLUG`, `PIG_TABLE_PREFIX`
 
 Secrets:
-`PIG_GITHUB_APP_ID`, `PIG_GITHUB_PRIVATE_KEY`, `PIG_WEBHOOK_SECRET`, optional `PIG_ADMIN_TOKEN`, `PIG_RUNNER_URL`, `PIG_RUNNER_TOKEN`, provider keys (`ANTHROPIC_API_KEY`, etc.). `PIG_MODEL`/`PIG_THINKING` can be vars/secrets.
+`PIG_GITHUB_APP_ID`, `PIG_GITHUB_PRIVATE_KEY`, `PIG_WEBHOOK_SECRET`, optional `PIG_ADMIN_TOKEN`, `PIG_RUNNER_URL`, `PIG_RUNNER_TOKEN`, provider keys (`ANTHROPIC_API_KEY`, etc.). `PIG_MODEL`/`PIG_THINKING` can be vars/secrets, and `PIG_MODEL_GATEWAY` declares an OpenAI-compatible endpoint (`parseModelGateway` in `src/durable/model-gateway.ts`, registered as provider `gateway`); it is read from the binding, not copied into `process.env`.
 
 Local: `.dev.vars` (ignored); `npm run cf:dev`. Full-mode local test: run runner on 8790 and set `PIG_RUNNER_URL=http://127.0.0.1:8790`.
 

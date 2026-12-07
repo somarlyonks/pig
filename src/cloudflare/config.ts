@@ -1,4 +1,5 @@
 import { parseAllowedActors, parseServedRepos, type AppConfig } from "../config.ts";
+import { parseModelGateway } from "../durable/model-gateway.ts";
 import { normalizePrivateKey } from "../github/private-key.ts";
 import type { CloudflareEnv } from "./env.ts";
 
@@ -31,6 +32,7 @@ export function cloudflareConfig(env: CloudflareEnv): AppConfig {
 		workspaceRoot: "/tmp/pig",
 		model: env.PIG_MODEL?.trim() || undefined,
 		thinking: env.PIG_THINKING?.trim() || undefined,
+		modelGateway: parseModelGateway(env.PIG_MODEL_GATEWAY),
 		tablePrefix,
 		jobTimeoutMs: 30 * 60_000,
 		logLevel: "info",

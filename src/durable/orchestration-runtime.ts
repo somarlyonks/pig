@@ -73,7 +73,7 @@ export async function createOrchestrationRuntime(
 ): Promise<OrchestrationRuntime> {
 	const { config, logger } = options;
 	const registry = createRegistry();
-	const models = options.models ?? createModelRuntime();
+	const models = options.models ?? createModelRuntime(config.modelGateway);
 	const onReport =
 		options.onReport ??
 		((report: Report) => {

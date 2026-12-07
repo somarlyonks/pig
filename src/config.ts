@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { parseModelGateway, type ModelGatewayConfig } from "./durable/model-gateway.ts";
 import { normalizePrivateKey } from "./github/private-key.ts";
 import { isLogLevel, type LogLevel } from "./logger.ts";
 
@@ -20,6 +21,8 @@ export interface AppConfig {
 	workspaceRoot: string;
 	model: string | undefined;
 	thinking: string | undefined;
+	/** OpenAI-compatible endpoint declared by PIG_MODEL_GATEWAY, if any. */
+	modelGateway: ModelGatewayConfig | null;
 	tablePrefix: string;
 	jobTimeoutMs: number;
 	logLevel: LogLevel;
@@ -103,6 +106,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 		workspaceRoot,
 		model: env.PIG_MODEL?.trim() || undefined,
 		thinking: env.PIG_THINKING?.trim() || undefined,
+		modelGateway: parseModelGateway(env.PIG_MODEL_GATEWAY),
 		tablePrefix,
 		jobTimeoutMs: jobTimeoutMinutes * 60 * 1000,
 		logLevel: logLevelRaw,

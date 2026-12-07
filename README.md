@@ -83,6 +83,7 @@ Common:
 | `PIG_WORKSPACE_ROOT` | `./data/workspaces` | throwaway checkouts |
 | `PIG_TABLE_PREFIX` | `pig_` | SQLite table prefix; keep it stable once data exists |
 | `PIG_MODEL` | first available model | `provider/modelId`, a bare/fuzzy model id or name, or either with `:thinking` |
+| `PIG_MODEL_GATEWAY` | unset | JSON declaring an OpenAI-compatible endpoint and its models (see below) |
 | `PIG_THINKING` | model default / suffix | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `PIG_JOB_TIMEOUT_MINUTES` | `30` | hard cap for one agent run |
 | `PIG_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
@@ -97,6 +98,42 @@ Common:
 Model credentials are read by `pi-ai` from the process environment. Typical keys are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, and provider-specific Amazon Bedrock or Vertex AI variables. See [Pi's provider documentation](https://github.com/earendil-works/pi/blob/main/packages/ai/README.md#environment-variables).
 
 `PIG_MODEL` accepts a provider-qualified reference (`anthropic/claude-sonnet-4-5`), a bare or fuzzy model id/name, and an optional `:thinking` suffix (`sonnet:high`). Without a configured model, PiG uses the first model whose provider has credentials. Repository `.pig.yml` overrides `PIG_MODEL` per repository.
+
+### Model gateway
+
+`PIG_MODEL_GATEWAY` points PiG at an OpenAI-compatible endpoint — a local runtime, a self-hosted inference server, or a routing proxy — without waiting for that service to appear in Pi's catalog:
+
+```bash
+export PIG_MODEL_GATEWAY='{
+  "baseUrl": "http://127.0.0.1:6712/v1",
+  "apiKey": "sk-gateway",
+  "models": [
+    "deepseek/deepseek-flash",
+    { "id": "ark/deepseek-v4.1-flash", "alias": "deepseek/deepseek-flash" },
+    { "id": "local/qwen", "alias": "deepseek/deepseek-flash", "contextWindow": 32768 }
+  ]
+}'
+export PIG_MODEL=gateway/ark/deepseek-v4.1-flash
+```
+
+The gateway registers as provider `gateway`, so each model is selectable as `gateway/<model id>`. A model entry is a bare id string or an object whose `id` is the name the endpoint serves.
+
+`alias` names a `<provider>/<model>` entry in Pi's catalog whose specification this model inherits: name, reasoning support, thinking levels, input modalities, cost, context window, and output limit. Use it for a model the endpoint reports under a different name than Pi knows it by. Explicit entry fields win over the alias, and both win over the fallbacks (128k context, 16k output, no cost, text-only, no reasoning).
+
+Only a catalog entry that speaks OpenAI chat completions contributes request-level details (`compat` and thinking-level mapping); an alias to an Anthropic, Google, or Bedrock catalog entry contributes its metadata but never its wire protocol, because the request leaves as OpenAI chat completions. That is why a reasoning model behind the endpoint needs `reasoning: true` or an alias to a model Pi knows.
+
+The declared list is authoritative: PiG never asks the endpoint for its model list, so a model missing from `models` is not selectable. A malformed declaration fails startup with the offending field. The `apiKey` stays in the process that calls models; it never reaches agent shells or the runner.
+
+On the Cloudflare host the endpoint must be reachable from Cloudflare, so a tailnet-only gateway is not enough — publish it over HTTPS first. `scripts/deploy-model-gateway.sh` does the switch:
+
+```bash
+PIG_MODEL_GATEWAY_BASE_URL=https://gateway.example/v1 \
+PIG_MODEL_GATEWAY_API_KEY=... \
+PIG_MODEL=gateway/deepseek/deepseek-flash \
+scripts/deploy-model-gateway.sh --dry-run    # then drop --dry-run to apply
+```
+
+It probes `GET <base>/models` and the declared ids, validates the declaration with PiG's own parser, uploads `PIG_MODEL_GATEWAY` as a secret, sets the `PIG_MODEL` var in `wrangler.jsonc`, and deploys. `PIG_MODEL_GATEWAY_MODELS` declares several ids as a JSON array; `PIG_MODEL_GATEWAY_API_KEY_FILE` reads the key from a file; `--no-probe` skips the reachability check for a gateway without a model list; `--rollback` restores a direct provider model.
 
 > **One process owns one storage file.** `pi-durable` has no cross-process locking. Run one PiG instance per `PIG_DATABASE_PATH`; put it behind a supervisor or container restart policy. Do not share the SQLite file over a network filesystem.
 
@@ -260,11 +297,12 @@ npx wrangler secret put PIG_ADMIN_TOKEN          # optional
 npx wrangler secret put PIG_RUNNER_TOKEN         # same value as the runner
 npx wrangler secret put PIG_RUNNER_URL           # https://runner.example
 npx wrangler secret put ANTHROPIC_API_KEY        # or another provider key
-# Optional: set PIG_MODEL / PIG_THINKING as Worker variables or secrets.
+# Optional: set PIG_MODEL / PIG_THINKING as Worker variables or secrets,
+# or PIG_MODEL_GATEWAY to route models through an OpenAI-compatible endpoint.
 npm run cf:deploy
 ```
 
-Point the GitHub App webhook at `https://<worker-host>/api/github/webhooks`. `PIG_APP_SLUG` and `PIG_TABLE_PREFIX` live in `wrangler.jsonc`; keep the prefix stable.
+Point the GitHub App webhook at `https://<worker-host>/api/github/webhooks`. Worker vars live in `wrangler.jsonc` (`PIG_APP_SLUG`, `PIG_TABLE_PREFIX`, `PIG_ALLOWED_ACTORS`, `PIG_RUNNER_TRANSPORT`, `PIG_MODEL`); keep the prefix stable. **A deploy deletes every var that is not in that block**, so keep it complete — `scripts/deploy-model-gateway.sh` refuses to deploy when one of them is missing. Secrets are never deleted by a deploy.
 
 For local Worker development, put the same values in `.dev.vars` (ignored by Git), then run `npm run cf:dev`. For a local full-mode test, run the runner on `127.0.0.1:8790` and set `PIG_RUNNER_URL=http://127.0.0.1:8790` in `.dev.vars`.
 
@@ -426,6 +464,7 @@ The console is an optional separate app: one Worker and one Durable Object with 
 npx wrangler secret put PIG_CONSOLE_TOKEN -c wrangler.console.jsonc
 # optional, enables the "Ask" box
 npx wrangler secret put PIG_CONSOLE_MODEL -c wrangler.console.jsonc    # e.g. anthropic/claude-sonnet-4-5
+npx wrangler secret put PIG_CONSOLE_MODEL_GATEWAY -c wrangler.console.jsonc  # optional: console's own gateway
 npx wrangler secret put ANTHROPIC_API_KEY -c wrangler.console.jsonc
 npm run console:deploy          # or: npm run console:dev for a local board
 ```

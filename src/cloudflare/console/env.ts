@@ -1,5 +1,6 @@
 import type { DurableObjectNamespace } from "@cloudflare/workers-types";
 import type { ConsoleConfig } from "../../console/runtime.ts";
+import { parseModelGateway } from "../../durable/model-gateway.ts";
 
 export interface ConsoleEnv {
 	CONSOLE: DurableObjectNamespace;
@@ -10,6 +11,7 @@ export interface ConsoleEnv {
 	PIG_CONSOLE_DISPATCH_DEADLINE_MINUTES?: string;
 	PIG_CONSOLE_MODEL?: string;
 	PIG_CONSOLE_THINKING?: string;
+	PIG_CONSOLE_MODEL_GATEWAY?: string;
 	ANTHROPIC_API_KEY?: string;
 	OPENAI_API_KEY?: string;
 	DEEPSEEK_API_KEY?: string;
@@ -37,5 +39,9 @@ export function consoleConfig(env: ConsoleEnv): ConsoleConfig {
 		logLevel: "info",
 		model: env.PIG_CONSOLE_MODEL?.trim() || null,
 		thinking: env.PIG_CONSOLE_THINKING?.trim() || null,
+		modelGateway: parseModelGateway(
+			env.PIG_CONSOLE_MODEL_GATEWAY,
+			"PIG_CONSOLE_MODEL_GATEWAY",
+		),
 	};
 }

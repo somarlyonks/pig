@@ -34,6 +34,7 @@ function config(): ConsoleConfig {
 		logLevel: "error",
 		model: null,
 		thinking: null,
+		modelGateway: null,
 	};
 }
 

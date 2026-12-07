@@ -29,7 +29,7 @@ import { ReviewTools, WorkTools } from "./tools.ts";
 export async function openPigApp(config: AppConfig, logger: Logger): Promise<PigApp> {
 	const clients = createGitHubClients(config, logger);
 	const configLoader = new RepoConfigLoader(30, logger);
-	const models = createModelRuntime();
+	const models = createModelRuntime(config.modelGateway);
 	const storage = await openNodeSqliteStorage(
 		config.databasePath,
 		config.tablePrefix === "" ? {} : { prefix: config.tablePrefix },

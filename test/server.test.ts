@@ -40,6 +40,7 @@ function config(overrides: Partial<AppConfig> = {}): AppConfig {
 		adminToken: "admin-token",
 		allowedActors: [],
 		servedRepos: [],
+		modelGateway: null,
 		console: null,
 		...overrides,
 	};

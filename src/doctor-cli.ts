@@ -26,7 +26,7 @@ async function main(): Promise<void> {
 	const checks = await runDoctor({
 		config,
 		app: clients.app,
-		models: createModelRuntime(),
+		models: createModelRuntime(config.modelGateway),
 		repos,
 		installation: resolveInstallationId,
 		client: (installationId) => clients.installation(installationId),
