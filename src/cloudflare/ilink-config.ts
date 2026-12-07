@@ -13,6 +13,8 @@ export interface CloudflareIlinkConfig {
 	tablePrefix: string;
 	/** GitHub login used when WeChat chat invokes RepoDurableObject tools, or null to disable. */
 	githubActor: string | null;
+	/** DeepSeek official API key for `web_search` and `web_fetch`, or null to disable. */
+	deepseekApiKey: string | null;
 	runtime: IlinkRuntimeConfig;
 }
 
@@ -70,19 +72,28 @@ export function cloudflareIlinkConfig(env: CloudflareEnv): CloudflareIlinkConfig
 		"PIG_ILINK_TURN_TIMEOUT_SECONDS",
 	);
 	const githubActor = resolveGitHubActor(env);
-	const baseInstructions = env.PIG_ILINK_INSTRUCTIONS?.trim() || DEFAULT_ILINK_INSTRUCTIONS;
-	const instructions = githubActor
-		? `${baseInstructions}\n- You have GitHub tools (github_list_jobs, github_dispatch_work, github_dispatch_review, github_cancel_jobs) acting as "${githubActor}". Use them when the user asks about or wants work on a GitHub repository.`
-		: baseInstructions;
+	const deepseekApiKey = env.DEEPSEEK_API_KEY?.trim() || null;
+	const instructionParts = [env.PIG_ILINK_INSTRUCTIONS?.trim() || DEFAULT_ILINK_INSTRUCTIONS];
+	if (githubActor) {
+		instructionParts.push(
+			`- You have GitHub tools (github_list_jobs, github_dispatch_work, github_dispatch_review, github_cancel_jobs) acting as "${githubActor}". Use them when the user asks about or wants work on a GitHub repository.`,
+		);
+	}
+	if (deepseekApiKey) {
+		instructionParts.push(
+			"- You have web_search and web_fetch tools for live web information and reading URLs. Use them when the user asks for current facts or sends a link.",
+		);
+	}
 	return {
 		secret,
 		relayUrl: rawRelayUrl,
 		tablePrefix,
 		githubActor,
+		deepseekApiKey,
 		runtime: {
 			modelSpec: env.PIG_ILINK_MODEL?.trim() || env.PIG_MODEL?.trim() || null,
 			thinking: env.PIG_ILINK_THINKING?.trim() || env.PIG_THINKING?.trim() || null,
-			instructions,
+			instructions: instructionParts.join("\n"),
 			allowedUsers: parseAllowedUsers(env.PIG_ILINK_ALLOW_USERS),
 			mediaPublicUrl: rawMediaPublicUrl,
 			maxTurns: positiveInteger(env.PIG_ILINK_MAX_TURNS, 8, "PIG_ILINK_MAX_TURNS"),

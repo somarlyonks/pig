@@ -64,6 +64,7 @@ import {
 	verifyIlinkRequest,
 } from "../src/ilink/signing.ts";
 import { ILINK_HELP_TEXT } from "../src/ilink/turn-task.ts";
+import { createIlinkWebTools } from "../src/ilink/web-tools.ts";
 import type { Logger } from "../src/logger.ts";
 
 function silentLogger(): Logger {
@@ -1159,5 +1160,109 @@ test("zero-port outbound relay polls outbox and bridges decrypted inbound media 
 		await runtime.shutdown();
 		await mockWorker.close();
 		await mockIlinkAndCdn.close();
+	}
+});
+
+test("WeChat chat uses DeepSeek web_search and web_fetch tools", async () => {
+	const calls: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+	const mockFetch: typeof fetch = async (input, init) => {
+		const url = typeof input === "string" ? input : input.toString();
+		const headers = new Headers(init?.headers);
+		const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+		calls.push({ url, auth: headers.get("authorization"), body });
+		if (url.endsWith("/v1/tools/search")) {
+			return Response.json({
+				results: [
+					{
+						title: "DeepSeek Docs",
+						url: "https://api-docs.deepseek.com/",
+						summary: "Official API documentation for DeepSeek.",
+					},
+				],
+			});
+		}
+		if (url.endsWith("/v1/tools/fetch")) {
+			return Response.json({
+				title: "DeepSeek API Docs",
+				content: "# Overview\nSearch and fetch tools return Markdown.",
+			});
+		}
+		return new Response("not found", { status: 404 });
+	};
+
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	const seenToolResults: string[] = [];
+	faux.setResponses([
+		fauxAssistantMessage(
+			fauxToolCall("web_search", {
+				query: "DeepSeek tools search",
+				count: 3,
+				ori_question: "DeepSeek 搜索接口文档",
+			}),
+			{ stopReason: "toolUse" },
+		),
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			if (last?.role === "toolResult") {
+				seenToolResults.push(
+					last.content.map((part) => (part.type === "text" ? part.text : "")).join(""),
+				);
+			}
+			return fauxAssistantMessage(
+				fauxToolCall("web_fetch", { url: "https://api-docs.deepseek.com/" }),
+				{ stopReason: "toolUse" },
+			);
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			if (last?.role === "toolResult") {
+				seenToolResults.push(
+					last.content.map((part) => (part.type === "text" ? part.text : "")).join(""),
+				);
+			}
+			return fauxAssistantMessage("查到了：DeepSeek 官方接口返回 Markdown 正文。");
+		},
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const sender = new RecordingSender();
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender,
+		extensions: [createIlinkWebTools({ apiKey: "sk-deepseek-test", fetch: mockFetch })],
+		config: {
+			modelSpec: "faux/faux-1",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 2,
+		},
+		logger: silentLogger(),
+	});
+
+	try {
+		await runtime.admitUpdates({
+			cursor: "",
+			nextCursor: "c1",
+			messages: [makeMessage({ messageId: "web-1", text: "帮我查下 DeepSeek 搜索接口文档" })],
+		});
+		await waitUntil(() => sender.texts.length === 1);
+
+		assert.equal(calls.length, 2);
+		assert.equal(calls[0]?.url, "https://api.deepseek.com/v1/tools/search");
+		assert.equal(calls[0]?.auth, "Bearer sk-deepseek-test");
+		assert.equal(calls[0]?.body.query, "DeepSeek tools search");
+		assert.equal(calls[0]?.body.count, 3);
+		assert.equal(calls[1]?.url, "https://api.deepseek.com/v1/tools/fetch");
+		assert.equal(calls[1]?.body.url, "https://api-docs.deepseek.com/");
+		assert.match(seenToolResults[0] ?? "", /DeepSeek Docs/);
+		assert.match(seenToolResults[1] ?? "", /Search and fetch tools return Markdown/);
+		assert.equal(sender.texts[0]?.text, "查到了：DeepSeek 官方接口返回 Markdown 正文。");
+	} finally {
+		await runtime.shutdown();
 	}
 });

@@ -490,6 +490,7 @@ npm run ilink:relay
 - Only the WeChat account that scanned the QR code can chat by default (`PIG_ILINK_ALLOW_USERS` can override with comma-separated user IDs or `*`).
 - Send `/new` in WeChat to reset conversation context, or `/help` for usage.
 - When `PIG_ALLOWED_ACTORS` has a single GitHub login (or `PIG_ILINK_GITHUB_ACTOR` is set), the WeChat assistant can inspect GitHub jobs and dispatch `pig.work` / `pig.review` / `pig.cancel` straight into `RepoDurableObject`.
+- When `DEEPSEEK_API_KEY` is set as a Worker secret (`npx wrangler secret put DEEPSEEK_API_KEY`), the WeChat assistant automatically gets `web_search` and `web_fetch` tools calling DeepSeek's official `/v1/tools/search` and `/v1/tools/fetch` endpoints.
 - `ILINK_MEDIA` (R2 bucket) + `PIG_ILINK_MEDIA_PUBLIC_URL` bridge decrypted WeChat images/files/voice through Cloudflare R2 with unguessable 128-bit object keys, and attach inline `ImageContent` automatically for vision-capable models.
 - Inspect status and recent turns with `GET /api/ilink/default/turns` using `Authorization: Bearer $PIG_ADMIN_TOKEN`.
 - If the iLink session expires (`errcode: -14`), the relay marks the account `expired` and pauses; re-run `npm run ilink:login` to resume without restarting the relay.

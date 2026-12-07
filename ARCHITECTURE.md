@@ -307,6 +307,7 @@ PiG serves two external entry channels from one Cloudflare Worker + Durable Obje
 - Replies are formatted to plain text, split into WeChat-sized chunks, and checkpointed per chunk (`delivered` count + deterministic `clientId`) so retries never duplicate already-sent chunks.
 - When iLink returns session-expired (`errcode: -14`), the relay reports `status: "expired"` to the DO and pauses polling until fresh credentials are stored via `npm run ilink:login`.
 - **Cross-channel GitHub dispatch**: when `PIG_ILINK_GITHUB_ACTOR` (or a single login in `PIG_ALLOWED_ACTORS`) is configured and `REPOS` is bound, `IlinkDurableObject` equips the WeChat assistant with idempotent tools (`github_list_jobs`, `github_dispatch_work`, `github_dispatch_review`, `github_cancel_jobs`) that call `RepoDurableObject` directly inside Cloudflare using deterministic dispatch keys (`ilink:<taskId>:<callId>`). `RepoDurableObject` remains the sole authority for GitHub credentials, allowlists, and repository permissions.
+- **Live web tools**: when `DEEPSEEK_API_KEY` is set on the Worker, `IlinkDurableObject` equips the WeChat assistant with `web_search` and `web_fetch` tools (`src/ilink/web-tools.ts`) calling DeepSeek's official `/v1/tools/search` and `/v1/tools/fetch` APIs directly over HTTPS.
 - **Authenticated Dispatch & Read API**: `POST /api/dispatch`, `GET /api/capabilities`, `GET /api/jobs`, and `GET /api/ilink/<account>/turns` remain available behind `PIG_ADMIN_TOKEN`. Dispatch is at-least-once and deduplicated by `dispatchKey` at admission.
 
 ## 9. Limits and non-goals (v1)

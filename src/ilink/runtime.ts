@@ -68,6 +68,8 @@ export interface IlinkRuntimeOptions {
 	outbox?: OutboxBridge;
 	/** Enables WeChat -> GitHub tools backed directly by RepoDurableObject. */
 	githubBridge?: IlinkGitHubBridge;
+	/** Additional pi-durable tool extensions to register for WeChat conversations. */
+	extensions?: readonly Extension[];
 	/** Optional R2-backed media store for reading decrypted images into vision models. */
 	media?: IlinkMediaStore;
 	/** Advertised to the relay so it knows whether R2 media upload is available. */
@@ -222,6 +224,10 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		const githubTools = createIlinkGitHubTools(options.githubBridge);
 		registry.install(githubTools);
 		extensions.push(githubTools);
+	}
+	for (const extension of options.extensions ?? []) {
+		registry.install(extension);
+		extensions.push(extension);
 	}
 	let harness: Harness | null = null;
 	const turnTask: IlinkTurnTask = createIlinkTurnTask({

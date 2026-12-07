@@ -4,6 +4,7 @@ import type { IlinkGitHubBridge } from "../ilink/github-tools.ts";
 import { handleIlinkDoRequest } from "../ilink/http.ts";
 import { createIlinkRuntime, type IlinkRuntime } from "../ilink/runtime.ts";
 import { OutboundRelaySender, OutboxBridge, RelaySender } from "../ilink/sender.ts";
+import { createIlinkWebTools } from "../ilink/web-tools.ts";
 import {
 	AlarmScheduler,
 	RECOVERY_ALARM_MS,
@@ -73,6 +74,14 @@ export class IlinkDurableObject extends DurableObject<CloudflareEnv> {
 		const githubBridge =
 			config.githubActor && this.env.REPOS ? this.#createGitHubBridge(config.githubActor) : null;
 		const media = this.env.ILINK_MEDIA ? r2MediaStore(this.env.ILINK_MEDIA) : null;
+		const extensions = config.deepseekApiKey
+			? [
+					createIlinkWebTools({
+						apiKey: config.deepseekApiKey,
+						fetch: (input, init) => fetch(input, init),
+					}),
+				]
+			: [];
 
 		const runtime = await createIlinkRuntime({
 			storage,
@@ -82,6 +91,7 @@ export class IlinkDurableObject extends DurableObject<CloudflareEnv> {
 			logger,
 			...(outbox ? { outbox } : {}),
 			...(githubBridge ? { githubBridge } : {}),
+			...(extensions.length > 0 ? { extensions } : {}),
 			...(media ? { media } : {}),
 			mediaEnabled: Boolean(media),
 			recoveryMs: RECOVERY_ALARM_MS,
