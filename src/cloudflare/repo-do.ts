@@ -12,7 +12,16 @@ import {
 } from "../durable/orchestration-runtime.ts";
 import { dispatchIdempotencyKey, type DispatchPlanInput } from "../dispatch/plan.ts";
 import { RemoteRunnerClient, type RunnerTransport } from "../durable/remote-runner.ts";
-import { OutboundRunnerClient, RunnerBridge, type RunnerCall } from "../durable/outbound-runner.ts";
+import {
+	OutboundRunnerClient,
+	RunnerBridge,
+	RunnerCallDoc,
+	emptyRunnerCall,
+	staleCall,
+	takeCallForDispatch,
+	type RunnerCall,
+	type RunnerCallDocValue,
+} from "../durable/outbound-runner.ts";
 import { cloudflareConfig } from "./config.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { createConsoleLogger } from "./logger.ts";
@@ -58,22 +67,47 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		} else if ((runnerUrl && !runnerToken) || (!runnerUrl && runnerToken)) {
 			throw new Error("Set both PIG_RUNNER_URL and PIG_RUNNER_TOKEN, or neither");
 		}
-		let slot: RunnerCall | null = null;
-		let delivered = false;
+		// The pending call lives in the Harness storage, not in this instance's
+		// memory: a replacement instance has to know a call was already handed out.
+		const readCall = async (): Promise<RunnerCallDocValue | null> =>
+			(await this.#requireRuntime().harness.snapshot(RunnerCallDoc, BACKGROUND_CONTEXT)) ?? null;
+		const writeCall = async (value: RunnerCallDocValue | null): Promise<void> => {
+			const harness = this.#requireRuntime().harness;
+			await harness.commit(async (tx) => {
+				const doc = await tx.doc(RunnerCallDoc);
+				Object.assign(doc, value ?? {
+					callId: "",
+					operation: "",
+					workspaceId: null,
+					args: {},
+					createdAt: 0,
+					deliveredAt: null,
+				} satisfies RunnerCallDocValue);
+				return undefined;
+			}, BACKGROUND_CONTEXT);
+		};
 		const bridge = new RunnerBridge({
 			now: () => Date.now(),
-			persist: async (call) => {
-				slot = call;
-				delivered = false;
+			persist: async (call: RunnerCall) => {
+				await writeCall({
+					callId: call.id,
+					operation: call.operation,
+					workspaceId: call.workspaceId,
+					args: call.args as never,
+					createdAt: Date.now(),
+					deliveredAt: null,
+				});
 			},
-			clear: async (callId) => {
-				if (slot?.id === callId) slot = null;
-				delivered = false;
+			clear: async (callId: string) => {
+				const doc = await readCall();
+				if (doc?.callId === callId) await writeCall(null);
 			},
-			claim: async () => {
-				if (!slot || delivered) return null;
-				delivered = true;
-				return slot;
+			claim: async (): Promise<RunnerCall | null> => {
+				const doc = await readCall();
+				const call = takeCallForDispatch(doc);
+				if (!call || !doc) return null;
+				await writeCall({ ...doc, deliveredAt: Date.now() });
+				return call;
 			},
 		});
 		const runner: RunnerTransport | null =
@@ -111,6 +145,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					onWake,
 				});
 		this.#runtime = runtime;
+		await this.#dropInheritedRunnerCall();
 		void runtime.closed.then((end) => {
 			if (end.kind === "failed") {
 				this.ctx.abort("PiG harness failed");
@@ -118,6 +153,34 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		});
 		await this.#arm(runtime.wake());
 		runtime.resume();
+	}
+
+	/**
+	 * A call the previous instance left behind is never dispatched again. An
+	 * undelivered one would be safe to send, but the re-run phase creates its own
+	 * call, so keeping it could execute the same operation twice.
+	 */
+	async #dropInheritedRunnerCall(): Promise<void> {
+		const harness = this.#requireRuntime().harness;
+		const doc = await harness.snapshot(RunnerCallDoc, BACKGROUND_CONTEXT);
+		if (!doc || emptyRunnerCall(doc)) return;
+		const pending = staleCall(doc);
+		if (pending?.delivered) {
+			console.warn("Dropping a runner call with an unknown outcome", {
+				callId: pending.callId,
+				operation: pending.operation,
+			});
+		}
+		await harness.commit(async (tx) => {
+			const value = await tx.doc(RunnerCallDoc);
+			value.callId = "";
+			value.operation = "";
+			value.workspaceId = null;
+			value.args = {};
+			value.createdAt = 0;
+			value.deliveredAt = null;
+			return undefined;
+		}, BACKGROUND_CONTEXT);
 	}
 
 	#requireRuntime(): DurableRuntime {

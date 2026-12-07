@@ -117,3 +117,39 @@ test("maps every runner operation onto the wire", async () => {
 		"cleanup",
 	]);
 });
+
+test("never dispatches a call the runner already received", async () => {
+	const { takeCallForDispatch, staleCall, emptyRunnerCall } = await import(
+		"../src/durable/outbound-runner.ts"
+	);
+	const fresh = {
+		callId: "c1",
+		operation: "commit",
+		workspaceId: "w",
+		args: { message: "m" },
+		createdAt: 1,
+		deliveredAt: null,
+	};
+	assert.equal(emptyRunnerCall(fresh), false);
+	assert.deepEqual(takeCallForDispatch(fresh), {
+		id: "c1",
+		operation: "commit",
+		workspaceId: "w",
+		args: { message: "m" },
+	});
+
+	// Once handed to the runner, its outcome is unknown until it answers. Commit
+	// and push are not idempotent, so it must never be sent twice.
+	const delivered = { ...fresh, deliveredAt: 2 };
+	assert.equal(takeCallForDispatch(delivered), null);
+	assert.deepEqual(staleCall(delivered), {
+		callId: "c1",
+		operation: "commit",
+		delivered: true,
+	});
+
+	const empty = { ...fresh, callId: "" };
+	assert.equal(emptyRunnerCall(empty), true);
+	assert.equal(takeCallForDispatch(empty), null);
+	assert.equal(staleCall(empty), null);
+});

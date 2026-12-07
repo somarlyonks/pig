@@ -6,12 +6,74 @@ import type {
 	RunnerWorkspace,
 } from "./remote-runner.ts";
 import type { CommitOptions, PushOptions } from "./workspace.ts";
+import type { JsonValue } from "@earendil-works/chord";
+import { defineDoc } from "@earendil-works/pi-durable";
 
 export interface RunnerCall {
 	id: string;
 	operation: string;
 	workspaceId: string | null;
 	args: Record<string, unknown>;
+}
+
+/**
+ * The call a runner was handed, written before the hand-off so a replacement
+ * instance can tell "never dispatched" from "dispatched, answer unknown".
+ */
+export interface RunnerCallDocValue {
+	[key: string]: JsonValue;
+	callId: string;
+	operation: string;
+	workspaceId: string | null;
+	args: JsonValue;
+	createdAt: number;
+	deliveredAt: number | null;
+}
+
+export const RunnerCallDoc = defineDoc<RunnerCallDocValue>({
+	kind: "pig.runner-call",
+	version: 1,
+	scope: "session",
+	initial: () => ({
+		callId: "",
+		operation: "",
+		workspaceId: null,
+		args: {},
+		createdAt: 0,
+		deliveredAt: null,
+	}),
+	checkpointWhen: () => false,
+});
+
+export function emptyRunnerCall(doc: RunnerCallDocValue | null): boolean {
+	return !doc || doc.callId === "";
+}
+
+/**
+ * Only a call that was never handed to a runner may be dispatched. A call the
+ * runner already received is never sent again: write, commit and push are not
+ * idempotent, so an unknown outcome has to fail the attempt, not repeat it.
+ */
+export function takeCallForDispatch(doc: RunnerCallDocValue | null): RunnerCall | null {
+	if (emptyRunnerCall(doc) || doc?.deliveredAt !== null) return null;
+	const value = doc as RunnerCallDocValue;
+	return {
+		id: value.callId,
+		operation: value.operation,
+		workspaceId: value.workspaceId,
+		args: value.args as Record<string, unknown>,
+	};
+}
+
+/** What a fresh instance inherits from the previous one, if anything. */
+export function staleCall(doc: RunnerCallDocValue | null): { callId: string; operation: string; delivered: boolean } | null {
+	if (emptyRunnerCall(doc)) return null;
+	const value = doc as RunnerCallDocValue;
+	return {
+		callId: value.callId,
+		operation: value.operation,
+		delivered: value.deliveredAt !== null,
+	};
 }
 
 export interface RunnerBridgeOptions {
