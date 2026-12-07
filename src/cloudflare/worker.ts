@@ -1,10 +1,17 @@
-import type { ExportedHandler } from "@cloudflare/workers-types";
+import type { ExportedHandler, R2Bucket } from "@cloudflare/workers-types";
 import { PIG_CAPABILITIES } from "../dispatch/capabilities.ts";
 import { parseDispatchEnvelope } from "../dispatch/input.ts";
 import { dispatchIdempotencyKey, dispatchRepository, isValidDispatchKey } from "../dispatch/plan.ts";
+import {
+	ILINK_ROUTE_PREFIX,
+	ilinkDoRequest,
+	routeIlinkRequest,
+	type IlinkMediaStore,
+} from "../ilink/http.ts";
 import { extractRepository } from "../webhooks/extract.ts";
 import { verifyWebhookSignatureWebCrypto } from "../webhooks/verify-webcrypto.ts";
 import type { CloudflareEnv } from "./env.ts";
+import { IlinkDurableObject } from "./ilink-do.ts";
 import { RepoDurableObject } from "./repo-do.ts";
 
 function json(body: unknown, status = 200): Response {
@@ -29,6 +36,22 @@ function isAdmin(request: Request, token: string | undefined): boolean {
 
 function stubFor(env: CloudflareEnv, repo: string) {
 	return env.REPOS.get(env.REPOS.idFromName(repo));
+}
+
+function r2MediaStore(bucket: R2Bucket): IlinkMediaStore {
+	return {
+		async put(key, data, contentType) {
+			await bucket.put(key, data, { httpMetadata: { contentType } });
+		},
+		async get(key) {
+			const object = await bucket.get(key);
+			if (!object) return null;
+			return {
+				body: await object.arrayBuffer(),
+				contentType: object.httpMetadata?.contentType || "application/octet-stream",
+			};
+		},
+	};
 }
 
 async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Response> {
@@ -171,6 +194,22 @@ const worker: ExportedHandler<CloudflareEnv> = {
 				}
 				return await handleDispatch(request, env);
 			}
+			if (url.pathname.startsWith(ILINK_ROUTE_PREFIX)) {
+				const namespace = env.ILINK;
+				if (!namespace) return json({ error: "not found" }, 404);
+				return (await routeIlinkRequest(request as unknown as Request, url, {
+					secret: env.PIG_ILINK_SECRET,
+					adminToken: env.PIG_ADMIN_TOKEN,
+					now: () => Date.now(),
+					...(env.ILINK_MEDIA ? { media: r2MediaStore(env.ILINK_MEDIA) } : {}),
+					forward: (account, operation, forward) => {
+						const stub = namespace.get(namespace.idFromName(account));
+						return stub.fetch(
+							ilinkDoRequest(operation, forward) as unknown as Parameters<typeof stub.fetch>[0],
+						) as unknown as Promise<Response>;
+					},
+				})) as unknown as ReturnType<NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>>;
+			}
 			if (
 				request.method === "GET" &&
 				(url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/"))
@@ -187,5 +226,5 @@ const worker: ExportedHandler<CloudflareEnv> = {
 	},
 };
 
-export { RepoDurableObject };
+export { IlinkDurableObject, RepoDurableObject };
 export default worker;

@@ -456,96 +456,43 @@ docker compose run --rm pig node dist/doctor-cli.js owner/name
 docker compose run --rm pig node dist/smoke-cli.js owner/name 7
 ```
 
-## Operator console
+## WeChat iLink channel
 
-The console is an optional separate app: one Worker and one Durable Object with its own storage, a status board, and a command box. It is a client of the workers it registers and holds no GitHub credential. Deploy it apart from PiG:
+PiG shares one Cloudflare Worker and `pi-durable` runtime between GitHub (`RepoDurableObject`) and personal 1-on-1 WeChat chat (`IlinkDurableObject`) via Tencent's official iLink Bot API (`ilinkai.weixin.qq.com`).
 
-```bash
-npx wrangler secret put PIG_CONSOLE_TOKEN -c wrangler.console.jsonc
-# optional, enables the "Ask" box
-npx wrangler secret put PIG_CONSOLE_MODEL -c wrangler.console.jsonc    # e.g. anthropic/claude-sonnet-4-5
-npx wrangler secret put PIG_CONSOLE_MODEL_GATEWAY -c wrangler.console.jsonc  # optional: console's own gateway
-npx wrangler secret put ANTHROPIC_API_KEY -c wrangler.console.jsonc
-npm run console:deploy          # or: npm run console:dev for a local board
-```
+A thin stateless cloud relay handles the single `getupdates` long poll (and optional AES-128-ECB media decryption to R2), while all credentials, cursors, conversation memory, and chunked delivery checkpoints live in `IlinkDurableObject` SQLite.
 
-Register a PiG worker once. Create an enrollment token in the board, then hand it to the worker's owner. Registration returns a `sessionToken`; keep it secret and give it to the worker.
+1. Set the shared secret on the Worker and deploy (it automatically inherits `PIG_MODEL`, `PIG_MODEL_GATEWAY`, and `PIG_ALLOWED_ACTORS` from `wrangler.jsonc`):
 
 ```bash
-curl -sS -X POST "https://pig-console.<account>.workers.dev/api/workers" \
-  -H "content-type: application/json" \
-  -d '{
-    "enrollmentToken": "enr_...",
-    "workerId": "pig-prod",
-    "kind": "pig",
-    "baseUrl": "https://pig.example",
-    "repos": ["owner/name"],
-    "secret": "<that PiG instance PIG_ADMIN_TOKEN>"
-  }'
+npx wrangler secret put PIG_ILINK_SECRET
+# Optional: only set PIG_ILINK_RELAY_URL if you want the DO to push replies directly over HTTPS.
+# Leave it unset for zero-port outbound mode (the relay polls the Worker, just like the outbound runner).
+npm run cf:deploy
 ```
 
-The console asks the worker for `GET /api/capabilities`, so capabilities come from the worker, not from the registration form. Registration is single-use and expiring, because registering a worker grants the console the right to run its commands.
-
-- The console stores each worker's API token because it must call that worker. Give every worker its own token and keep the console isolated.
-- A worker behind NAT registers as `outbound`. It declares its own capabilities, receives commands by long-polling the console, and pushes its observations back, so the console never dials it.
-- A dangerous capability (`pig.cancel`) always needs a confirmation from the board before it is sent.
-- "Ask" is optional. With `PIG_CONSOLE_MODEL` and provider credentials set on the console Worker, a request is turned into validated proposals; without them the board and the command box keep working and Ask answers `503`. The assistant never dispatches: every proposal still needs a person's confirmation.
-- The board shows observed jobs only. "Never observed" and "observed and idle" are different states; the console cannot enumerate a Cloudflare host's repositories.
-
-A worker behind NAT registers as an outbound session instead:
+2. Bind your personal WeChat once via QR login (stores credentials directly in `IlinkDurableObject`):
 
 ```bash
-curl -sS -X POST "https://pig-console.<account>.workers.dev/api/workers" \
-  -H "content-type: application/json" \
-  -d '{
-    "enrollmentToken": "enr_...",
-    "workerId": "pig-mac",
-    "kind": "pig",
-    "transport": "outbound",
-    "baseUrl": "unused",
-    "repos": ["owner/name"],
-    "secret": "unused",
-    "capabilities": [...]
-  }'
+PIG_ILINK_WORKER_URL=https://pig.example.com \
+PIG_ILINK_SECRET=<shared-secret> \
+npm run ilink:login
 ```
 
-An outbound worker cannot be probed, so it must declare its capabilities in the registration. The console queues commands until the worker polls `GET /api/session/commands`, and the worker acknowledges them with the job it created. The cursor lives on the worker, so a console that loses its state cannot replay a command into a second job. On the PiG side, set `PIG_CONSOLE_URL`, `PIG_CONSOLE_WORKER_ID`, `PIG_CONSOLE_SESSION_TOKEN`, and `PIG_CONSOLE_REPOS`; `npm start` then maintains the session and reconnects with backoff. A rejected session token pauses the session until the worker is registered again.
+3. Run the stateless cloud relay (no inbound port or TLS cert needed in outbound mode):
 
-## Writing another worker
-
-The console only knows a worker through its declaration, so a second agent does not need console changes. `src/worker-kit/` implements the worker side of the protocol for any durable agent:
-
-```ts
-import { createWorkerKit } from "./worker-kit/kit.ts";
-
-const worker = createWorkerKit({
-  name: "mac-agent",
-  version: "0.1.0",
-  secret: process.env.MAC_AGENT_TOKEN,
-  handlers: [
-    {
-      capability: {
-        name: "chat.message",
-        description: "Send a message to the local agent",
-        scope: "repository",
-        dangerous: false,
-        parameters: [
-          { name: "conversation", type: "string", required: true, description: "Conversation id" },
-          { name: "text", type: "string", required: true, description: "Message text" },
-        ],
-      },
-      execute: async (params, context) => ({ jobId: await reply(params, context) }),
-    },
-  ],
-});
-
-// Serve worker.handle(request) over HTTPS, then register it with the console.
+```bash
+PIG_ILINK_WORKER_URL=https://pig.example.com \
+PIG_ILINK_SECRET=<shared-secret> \
+npm run ilink:relay
 ```
 
-- Capabilities are declared, not hardcoded in the console, so a new kind of agent needs no console change.
-- Parameters are checked against the declaration on both sides; the worker is always the authority.
-- A dispatch key is remembered after a successful run, so a console retry returns the same job id instead of running it twice. A failed run is not remembered, so a retry may execute again.
-- For an agent behind NAT, register the worker as `outbound` and poll the console with `runConsoleSession`. The same `handle` can serve commands from a session instead of HTTP.
+- Only the WeChat account that scanned the QR code can chat by default (`PIG_ILINK_ALLOW_USERS` can override with comma-separated user IDs or `*`).
+- Send `/new` in WeChat to reset conversation context, or `/help` for usage.
+- When `PIG_ALLOWED_ACTORS` has a single GitHub login (or `PIG_ILINK_GITHUB_ACTOR` is set), the WeChat assistant can inspect GitHub jobs and dispatch `pig.work` / `pig.review` / `pig.cancel` straight into `RepoDurableObject`.
+- Bind an optional R2 bucket (`ILINK_MEDIA` in `wrangler.jsonc`) to bridge decrypted WeChat images/files/voice through Cloudflare R2.
+- Inspect status and recent turns with `GET /api/ilink/default/turns` using `Authorization: Bearer $PIG_ADMIN_TOKEN`.
+- If the iLink session expires (`errcode: -14`), the relay marks the account `expired` and pauses; re-run `npm run ilink:login` to resume without restarting the relay.
 
 ## Security
 

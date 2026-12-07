@@ -282,55 +282,32 @@ The operator picks the model, never the agent.
 - The in-process agent can still read files the PiG process can read. Run PiG in a container or dedicated host, as a non-root user, with only the data volume mounted.
 - The agent's process group is cleaned up when a bash tool call exits.
 
-## 8. Operator console
+## 8. WeChat iLink channel and Dispatch API
 
-An operator console is an optional client that submits commands to workers and observes their jobs. PiG is one kind of worker; a Pi instance on a personal machine is another. A console is never a dependency: everything in this document works with no console running. This section specifies the worker side of the contract.
+PiG serves two external entry channels from one Cloudflare Worker + Durable Object (`pi-durable`) kernel:
 
-### 8.1 Workers and transport
+1. **GitHub repositories** — native HTTPS webhooks routed to per-repository `RepoDurableObject` instances, optionally backed by an outbound or inbound coding runner.
+2. **WeChat 1-on-1 private chat (iLink Bot)** — Tencent's pull-based `getupdates` long poll bridged by a thin stateless cloud relay to per-account `IlinkDurableObject` instances.
 
-- A worker declares its repositories, capabilities, and transport when it registers. Registration is an operator action, not self-service discovery.
-- Transport is declared, never negotiated. `inbound` means the console calls the worker over HTTPS. `outbound` means the worker keeps an outbound session to the console. A worker uses exactly one path, and an unreachable worker is offline rather than retried on the other path.
-- An outbound session is an HTTPS long poll held open by the console for 25–35 seconds. WebSocket is not required. A sleeping or disconnected worker reconnects with its next poll.
-- A worker announces session start and stop, so the console can tell "not delivered" from "delivered and waiting".
-- The addressable unit is a worker plus its repository, never a worker alone. On the Cloudflare host this is structural: one repository is one Durable Object, and the worker routes internally.
-- A worker that loses or invalidates its credential pauses delivery until it is registered again. Delivery is not retried into a dead session.
+### 8.1 Stateless iLink relay and Durable Object split
 
-### 8.2 Dispatch semantics
+- **Stateless relay (`src/ilink/relay/`)**: holds the single `getupdates` long poll against `ilinkai.weixin.qq.com`, normalizes 1-on-1 messages (skipping bot and group messages), optionally downloads and AES-128-ECB decrypts inbound media to the Worker's R2 bridge, pushes signed batches to `/api/ilink/<account>/updates`, and proxies outbound `sendmessage` / `sendtyping` calls so all iLink traffic leaves from one IP. It stores no state on disk.
+- **Per-account `IlinkDurableObject`**: shares the Worker's model runtime (`builtinModels()` + `PIG_MODEL_GATEWAY`), SQLite prefix opener, and serialized `AlarmScheduler` via `src/cloudflare/do-host.ts`. It stores bot credentials, the `get_updates_buf` cursor, per-sender `context_token`, message deduplication records, continuing ownerless `pi-durable` conversations, and `ilink.turn` tasks.
+- **Dual-mode outbound delivery**:
+  - When `PIG_ILINK_RELAY_URL` is configured, the DO pushes replies directly to the relay over signed HTTPS (`RelaySender`).
+  - When `PIG_ILINK_RELAY_URL` is omitted, the DO holds replies in a zero-spin `OutboxBridge` and the relay polls `/api/ilink/<account>/outbox/poll` + `/outbox/ack`, requiring no inbound port or TLS certificate on the relay host.
+- **Optional R2 media bridge**: when `ILINK_MEDIA` (R2Bucket) is bound, signed `PUT/GET /api/ilink/<account>/media/<key>` routes handle decrypted media directly at the Worker edge without loading binaries into DO memory.
 
-- Dispatch is at least once. The console defines the dispatch key and keeps it stable across its own retries; the worker deduplicates by that key at admission, exactly like a repeated comment, so a duplicate dispatch reuses the original job.
-- Pending records on the console are delivery attempts, not a queue of record. Losing them loses no work, and re-dispatching the same key is always safe. There is still no second scheduler, lease, or ack-based reordering: the worker's own job chain serializes work.
-- A pending command is retained until the worker accepts or the console rejects it, independently of how much history the console keeps for display. A long-offline worker misses nothing that was never delivered.
-- An unknown outcome is resolved by looking up the dispatch key, never by resending blindly. A worker can always answer which job a key created.
-- The consumed cursor lives on the worker. The console does not track what a worker has already consumed, so a console that loses its state cannot replay a command into a second job.
-- A command carries a delivery deadline. The worker rejects an expired command at admission, because the console cannot recall a record from a worker that is offline.
-- A dispatch key identifies one command for one repository. Two repositories are two storage owners, so the key carries the repository and is deduplicated per repository.
-- A dispatch is in exactly one of three states: submitted (the console recorded it, the worker has not accepted it), accepted (the worker admitted it and returned a job ID), observed (the console read the job). Only the worker's job record is authoritative, and observed states carry when they were observed.
+### 8.2 iLink invariants and cross-channel GitHub tools
 
-### 8.3 Console boundaries
-
-- The console holds no GitHub credential and none of a worker's model credentials. It submits commands, reads job records, and answers in its own interface.
-- Workers keep their own storage. The console never writes a task, conversation, or job record, and never reads conversation transcripts.
-- Reply channel rules for console commands are in §2.1.
-
-### 8.4 Deployment and registration
-
-- The console is a separate application with its own durable storage. Its state is cross-repository (registrations, pending deliveries, observations) while a worker's storage is per repository, so the two never share a database.
-- The console must be reachable by workers over HTTPS without a worker exposing an inbound port.
-- Registration is an operator action backed by a one-time enrollment token. Reaching the console never registers a worker, because registration is what grants the console the right to run commands on that worker's machine.
-- A registration declares the worker's identity, version, transport, credential, repository scope, and capabilities. A capability declares a name, a parameter schema, a scope, and whether it is dangerous.
-- The console renders and checks capability parameters from the declared schema and never interprets their meaning. The worker is always the validator of its own parameters.
-- A dangerous capability always requires a person's confirmation, whatever the origin of the request.
-- Adding a kind of worker never requires console changes. The console knows workers only through their declaration.
-
-### 8.5 Observation
-
-- The console stores what it read and when it read it. Observations are a cache with an observation time, never authority.
-- Observations are keyed by worker, repository, and job, and reconciled by the job's state revision rather than by last write.
-- A worker's repository set is what it declared plus what the console observed, because the Cloudflare host cannot enumerate its own repositories. The console shows "never observed" differently from "observed and idle".
-- An outbound worker is never dialled. It pushes its own observations on each session, and the console records them with the time they were reported.
-- A console that loses its observations loses no work and no authoritative state; it rebuilds by reading workers again.
-- Console v1 is a status board plus a command box. A natural-language layer may sit above them, but neither depends on one, and every dispatched command is a structured proposal with its target, write target, and parameters shown and confirmed before it is sent.
-- A natural-language layer only produces proposals. It has no dispatch capability, it drops proposals the worker would reject, and the operator confirms before anything is sent.
+- Every request between the relay and the Worker/DO (in both directions, including binary media uploads) is signed with HMAC-SHA256 over timestamp, method, path, and raw bytes (`X-PiG-iLink-Timestamp`, `X-PiG-iLink-Signature`) with a 5-minute skew window.
+- `POST /api/ilink/<account>/updates` commits message deduplication (`messageId`), sender allowlist checks, latest `context_token`, per-peer task chaining, and cursor compare-and-swap atomically, then returns `200` immediately without waiting for model execution.
+- By default, only the WeChat account that scanned the QR code (`ownerUserId`) may start model turns. Operators may override this with `PIG_ILINK_ALLOW_USERS` (comma-separated IDs or `*`).
+- Each sender has a continuing `pi-durable` conversation; turns for one sender are chained in message order. `/new` resets the conversation context; `/help` responds without invoking a model.
+- Replies are formatted to plain text, split into WeChat-sized chunks, and checkpointed per chunk (`delivered` count + deterministic `clientId`) so retries never duplicate already-sent chunks.
+- When iLink returns session-expired (`errcode: -14`), the relay reports `status: "expired"` to the DO and pauses polling until fresh credentials are stored via `npm run ilink:login`.
+- **Cross-channel GitHub dispatch**: when `PIG_ILINK_GITHUB_ACTOR` (or a single login in `PIG_ALLOWED_ACTORS`) is configured and `REPOS` is bound, `IlinkDurableObject` equips the WeChat assistant with idempotent tools (`github_list_jobs`, `github_dispatch_work`, `github_dispatch_review`, `github_cancel_jobs`) that call `RepoDurableObject` directly inside Cloudflare using deterministic dispatch keys (`ilink:<taskId>:<callId>`). `RepoDurableObject` remains the sole authority for GitHub credentials, allowlists, and repository permissions.
+- **Authenticated Dispatch & Read API**: `POST /api/dispatch`, `GET /api/capabilities`, `GET /api/jobs`, and `GET /api/ilink/<account>/turns` remain available behind `PIG_ADMIN_TOKEN`. Dispatch is at-least-once and deduplicated by `dispatchKey` at admission.
 
 ## 9. Limits and non-goals (v1)
 

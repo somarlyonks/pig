@@ -123,7 +123,6 @@ function config(workspaceRoot: string): AppConfig {
 		allowedActors: [],
 		servedRepos: [],
 		modelGateway: null,
-		console: null,
 	};
 }
 

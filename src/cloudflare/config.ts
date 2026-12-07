@@ -39,6 +39,5 @@ export function cloudflareConfig(env: CloudflareEnv): AppConfig {
 		adminToken: env.PIG_ADMIN_TOKEN?.trim() || undefined,
 		allowedActors: parseAllowedActors(env.PIG_ALLOWED_ACTORS),
 		servedRepos: parseServedRepos(env.PIG_REPOS),
-		console: null,
 	};
 }

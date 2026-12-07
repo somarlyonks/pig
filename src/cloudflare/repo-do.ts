@@ -1,7 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Wake } from "@earendil-works/pi-durable";
-import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { createGitHubClients } from "../github/app.ts";
 import {
 	createCloudflareCodingRuntime,
@@ -23,18 +21,18 @@ import {
 	type RunnerCallDocValue,
 } from "../durable/outbound-runner.ts";
 import { cloudflareConfig } from "./config.ts";
+import { AlarmScheduler, RECOVERY_ALARM_MS, openDoStorage, seedProviderEnv } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { createConsoleLogger } from "./logger.ts";
-
-const RECOVERY_ALARM_MS = 60_000;
 
 export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 	#runtime: DurableRuntime | null = null;
 	#runnerBridge: RunnerBridge | null = null;
-	#alarmQueue: Promise<void> = Promise.resolve();
+	#alarms: AlarmScheduler;
 
 	constructor(ctx: DurableObjectState, env: CloudflareEnv) {
 		super(ctx, env);
+		this.#alarms = new AlarmScheduler(ctx.storage, "PiG", RECOVERY_ALARM_MS);
 		void ctx.blockConcurrencyWhile(() => this.#initialize());
 	}
 
@@ -42,18 +40,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		const logger = createConsoleLogger("info");
 		const config = cloudflareConfig(this.env);
 		const clients = createGitHubClients(config, logger);
-		for (const key of [
-			"ANTHROPIC_API_KEY",
-			"OPENAI_API_KEY",
-			"DEEPSEEK_API_KEY",
-			"GEMINI_API_KEY",
-			"OPENROUTER_API_KEY",
-		]) {
-			const value = (this.env as unknown as Record<string, unknown>)[key];
-			if (typeof value === "string" && value !== "") {
-				process.env[key] = value;
-			}
-		}
+		seedProviderEnv(this.env);
 		const runnerUrl = this.env.PIG_RUNNER_URL?.trim();
 		const runnerToken = this.env.PIG_RUNNER_TOKEN?.trim();
 		const wantsOutbound =
@@ -117,15 +104,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					? new OutboundRunnerClient(bridge)
 					: null;
 		this.#runnerBridge = wantsOutbound ? bridge : null;
-		const storage = await openDurableObjectSqliteStorage(
-			this.ctx.storage,
-			config.tablePrefix === "" ? {} : { prefix: config.tablePrefix },
-		);
-		const onWake = (wake: Wake) => {
-			void this.#arm(wake).catch((error) => {
-				console.error("Could not arm the PiG alarm", error);
-			});
-		};
+		const storage = await openDoStorage(this.ctx, config.tablePrefix);
 		const runtime = runner
 			? await createCloudflareCodingRuntime({
 					storage,
@@ -134,7 +113,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					logger,
 					runner,
 					recoveryMs: RECOVERY_ALARM_MS,
-					onWake,
+					onWake: this.#alarms.onWake,
 				})
 			: await createOrchestrationRuntime({
 					storage,
@@ -142,7 +121,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					clients,
 					logger,
 					recoveryMs: RECOVERY_ALARM_MS,
-					onWake,
+					onWake: this.#alarms.onWake,
 				});
 		this.#runtime = runtime;
 		await this.#dropInheritedRunnerCall();
@@ -151,7 +130,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				this.ctx.abort("PiG harness failed");
 			}
 		});
-		await this.#arm(runtime.wake());
+		await this.#alarms.arm(runtime.wake());
 		runtime.resume();
 	}
 
@@ -190,42 +169,8 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		return this.#runtime;
 	}
 
-	#arm(wake: Wake): Promise<void> {
-		const run = async () => {
-			const recovery = Date.now() + RECOVERY_ALARM_MS;
-			const at =
-				wake.active && wake.at !== undefined
-					? Math.min(recovery, wake.at)
-					: wake.active
-						? recovery
-						: wake.at;
-			if (at === undefined) {
-				await this.ctx.storage.deleteAlarm();
-			} else {
-				await this.ctx.storage.setAlarm(at);
-			}
-		};
-		const next = this.#alarmQueue.then(run, run);
-		this.#alarmQueue = next.catch(() => {});
-		return next;
-	}
-
-	async #refreshAlarm(): Promise<void> {
-		const at = await this.#requireRuntime().nextAlarm(Date.now());
-		const run = async () => {
-			if (at === undefined) {
-				await this.ctx.storage.deleteAlarm();
-			} else {
-				await this.ctx.storage.setAlarm(at);
-			}
-		};
-		const next = this.#alarmQueue.then(run, run);
-		this.#alarmQueue = next.catch(() => {});
-		await next;
-	}
-
 	override async alarm(): Promise<void> {
-		await this.#refreshAlarm();
+		await this.#alarms.setAt(await this.#requireRuntime().nextAlarm(Date.now()));
 		this.#requireRuntime().resume();
 	}
 

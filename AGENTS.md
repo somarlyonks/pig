@@ -12,6 +12,8 @@ npm run dev           # node --watch src/main.ts
 npm run cf:typecheck  # typecheck the Worker/Durable Object host
 npm run cf:dry-run    # bundle the Worker without deploying
 npm run runner        # run the trusted remote coding runner
+npm run ilink:login   # scan WeChat QR code and store iLink credentials in the DO
+npm run ilink:relay   # run the stateless WeChat iLink long-poll relay
 ```
 
 Tests use `node --test` with Node's TypeScript type stripping. Import source files with explicit `.ts` extensions; `rewriteRelativeImportExtensions` converts them on build.
@@ -22,11 +24,9 @@ Tests use `node --test` with Node's TypeScript type stripping. Import source fil
 - `src/server.ts` — HTTP routes: webhook, health, admin.
 - `src/webhooks/` — raw-body signature verification (Node and WebCrypto), command parsing, webhook planning, repository extraction.
 - `src/durable/` — pi-durable app: Harness, `pig.job` and `pig.orchestration` tasks, admission, docs, model resolution, tools, agent adapter, remote workspace/tools, and host runtimes.
-- `src/cloudflare/` — Worker + per-repository Durable Object host, alarms, WebCrypto verification.
-- `src/dispatch/` — console dispatch planning, capability declarations, worker-side admission glue.
-- `src/console/` — operator console runtime: worker registry, enrollment, command proposals, session polling, observation log, board UI.
-- `src/worker-kit/` — the worker side of the console protocol for non-PiG agents: declared capabilities, parameter validation, idempotent dispatch.
-- `src/cloudflare/console/` — the console Worker and its Durable Object (separate deployment, `wrangler.console.jsonc`).
+- `src/cloudflare/` — Worker, shared DO host (`do-host.ts`), per-repository `RepoDurableObject`, per-account `IlinkDurableObject`, alarms, WebCrypto verification.
+- `src/ilink/` — WeChat iLink Bot protocol client, message normalization/chunking, WebCrypto HMAC signing, dual-mode outbound delivery (`RelaySender` + zero-port `OutboxBridge`), cross-channel GitHub tools (`github-tools.ts`), durable `ilink.turn` runtime, edge/DO/R2 HTTP handlers, and stateless cloud relay + AES-128-ECB media crypto + QR login CLI (`src/ilink/relay/`).
+- `src/dispatch/` — idempotent dispatch planning, capability declarations, and admission glue (used by `/api/dispatch` and WeChat → GitHub tools).
 - `src/runner/` — trusted remote coding runner for Cloudflare full mode.
 - `src/jobs/` — GitHub job handlers (work/review/control), contracts, errors.
 - `src/github/` — App clients, repository metadata, `.pig.yml` loading.
@@ -71,7 +71,10 @@ Keep skills in sync when architecture, deployment, or debugging knowledge change
 - The Cloudflare full mode uses the same `pig.job` task, remote workspace, and remote tools as the coding path. Its coding tools go through the authenticated runner, never through a local `ExecutionEnv`.
 - Map `harness.wake()` and stored task deadlines to the Durable Object alarm. Alarms are at-least-once; keep admission and task phases idempotent.
 - One Durable Object owns one repository storage. Do not open the same DO SQLite from another process.
-- Keep `PIG_TABLE_PREFIX` stable; changing it does not migrate existing state.
+- Keep `PIG_TABLE_PREFIX` and `PIG_ILINK_TABLE_PREFIX` stable; changing them does not migrate existing state.
+- The iLink relay must remain stateless: bot credentials, `get_updates_buf` cursor, `context_token`, and conversation history live in `IlinkDurableObject`, never on the relay's disk. All relay ↔ Worker traffic (including R2 media uploads) must be signed with HMAC-SHA256 (`X-PiG-iLink-Timestamp` + `X-PiG-iLink-Signature`).
+- `src/cloudflare/` must never import `src/ilink/relay/` (Node-only HTTP server, `media-crypto.ts`, CLIs). Verify with `npm run cf:dry-run`.
+- WeChat → GitHub tools (`src/ilink/github-tools.ts`) must pass deterministic dispatch keys (`ilink:<taskId>:<callId>`) and the operator-configured actor login to `RepoDurableObject`; `RepoDurableObject` remains the sole authority for GitHub credentials and permission checks.
 - Remote workspace IDs must include the repository and task ID; never key runner checkouts by task ID alone across repositories.
 - The runner transport is declared, never negotiated: `inbound` listens and is called; `outbound` opens no port and polls the Worker, which routes each poll to the repository's Durable Object. Both transports must share one operation implementation (`src/runner/operations.ts`).
 - The runner authenticates with `PIG_RUNNER_TOKEN`, validates every path inside the checkout, uses the sanitized shell environment, and receives only short-lived GitHub installation tokens for clone/push.

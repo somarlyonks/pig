@@ -25,7 +25,6 @@ function config(): AppConfig {
 		allowedActors: [],
 		servedRepos: [],
 		modelGateway: null,
-		console: null,
 	};
 }
 

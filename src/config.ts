@@ -4,13 +4,6 @@ import { parseModelGateway, type ModelGatewayConfig } from "./durable/model-gate
 import { normalizePrivateKey } from "./github/private-key.ts";
 import { isLogLevel, type LogLevel } from "./logger.ts";
 
-export interface ConsoleSessionConfig {
-	baseUrl: string;
-	workerId: string;
-	token: string;
-	repos: string[];
-}
-
 export interface AppConfig {
 	appId: number;
 	privateKey: string;
@@ -31,7 +24,6 @@ export interface AppConfig {
 	allowedActors: string[];
 	/** When non-empty, PiG serves only these repositories; others are ignored. */
 	servedRepos: string[];
-	console: ConsoleSessionConfig | null;
 }
 
 function requireValue(env: NodeJS.ProcessEnv, name: string): string {
@@ -113,7 +105,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 		adminToken: env.PIG_ADMIN_TOKEN?.trim() || undefined,
 		allowedActors: parseAllowedActors(env.PIG_ALLOWED_ACTORS),
 		servedRepos: parseServedRepos(env.PIG_REPOS),
-		console: loadConsoleSession(env),
 	};
 }
 
@@ -129,25 +120,4 @@ export function parseServedRepos(raw: string | undefined): string[] {
 		.split(",")
 		.map((repo) => repo.trim().toLowerCase())
 		.filter((repo) => repo.includes("/"));
-}
-
-function loadConsoleSession(env: NodeJS.ProcessEnv): ConsoleSessionConfig | null {
-	const baseUrl = env.PIG_CONSOLE_URL?.trim();
-	const workerId = env.PIG_CONSOLE_WORKER_ID?.trim();
-	const token = env.PIG_CONSOLE_SESSION_TOKEN?.trim();
-	if (!baseUrl && !workerId && !token) return null;
-	if (!baseUrl || !workerId || !token) {
-		throw new Error(
-			"Set PIG_CONSOLE_URL, PIG_CONSOLE_WORKER_ID, and PIG_CONSOLE_SESSION_TOKEN together",
-		);
-	}
-	return {
-		baseUrl,
-		workerId,
-		token,
-		repos: (env.PIG_CONSOLE_REPOS ?? "")
-			.split(",")
-			.map((repo) => repo.trim())
-			.filter((repo) => repo.includes("/")),
-	};
 }

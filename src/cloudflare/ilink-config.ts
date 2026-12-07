@@ -1,0 +1,92 @@
+import { parseAllowedActors } from "../config.ts";
+import {
+	DEFAULT_ILINK_INSTRUCTIONS,
+	type IlinkAllowedUsers,
+	type IlinkRuntimeConfig,
+} from "../ilink/runtime.ts";
+import type { CloudflareEnv } from "./env.ts";
+
+export interface CloudflareIlinkConfig {
+	secret: string;
+	/** When set, DO pushes replies directly over HTTPS; otherwise uses outbound outbox polling. */
+	relayUrl: string | null;
+	tablePrefix: string;
+	/** GitHub login used when WeChat chat invokes RepoDurableObject tools, or null to disable. */
+	githubActor: string | null;
+	runtime: IlinkRuntimeConfig;
+}
+
+function positiveInteger(raw: string | undefined, fallback: number, name: string): number {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const parsed = Number(raw);
+	if (!Number.isInteger(parsed) || parsed <= 0) {
+		throw new Error(`${name} must be a positive integer`);
+	}
+	return parsed;
+}
+
+export function parseAllowedUsers(raw: string | undefined): IlinkAllowedUsers {
+	const trimmed = raw?.trim();
+	if (!trimmed) return null;
+	if (trimmed === "*") return "*";
+	const list = trimmed
+		.split(",")
+		.map((entry) => entry.trim())
+		.filter((entry) => entry !== "");
+	return list.length > 0 ? list : null;
+}
+
+function resolveGitHubActor(env: CloudflareEnv): string | null {
+	const explicit = env.PIG_ILINK_GITHUB_ACTOR?.trim();
+	if (explicit) {
+		const lower = explicit.toLowerCase();
+		if (lower === "none" || lower === "off" || lower === "false") return null;
+		return explicit;
+	}
+	const actors = parseAllowedActors(env.PIG_ALLOWED_ACTORS);
+	return actors.length === 1 ? (actors[0] ?? null) : null;
+}
+
+export function cloudflareIlinkConfig(env: CloudflareEnv): CloudflareIlinkConfig {
+	const secret = env.PIG_ILINK_SECRET?.trim();
+	if (!secret) {
+		throw new Error("Missing Cloudflare secret PIG_ILINK_SECRET");
+	}
+	const rawRelayUrl = env.PIG_ILINK_RELAY_URL?.trim() || null;
+	if (rawRelayUrl !== null && !/^https?:\/\/[^\s]+$/.test(rawRelayUrl)) {
+		throw new Error("PIG_ILINK_RELAY_URL must be an http(s) URL");
+	}
+	const tablePrefix = env.PIG_ILINK_TABLE_PREFIX?.trim() ?? "ilink_";
+	if (tablePrefix !== "" && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tablePrefix)) {
+		throw new Error("PIG_ILINK_TABLE_PREFIX must be a SQLite identifier prefix");
+	}
+	const turnTimeoutSeconds = positiveInteger(
+		env.PIG_ILINK_TURN_TIMEOUT_SECONDS,
+		120,
+		"PIG_ILINK_TURN_TIMEOUT_SECONDS",
+	);
+	const githubActor = resolveGitHubActor(env);
+	const baseInstructions = env.PIG_ILINK_INSTRUCTIONS?.trim() || DEFAULT_ILINK_INSTRUCTIONS;
+	const instructions = githubActor
+		? `${baseInstructions}\n- You have GitHub tools (github_list_jobs, github_dispatch_work, github_dispatch_review, github_cancel_jobs) acting as "${githubActor}". Use them when the user asks about or wants work on a GitHub repository.`
+		: baseInstructions;
+	return {
+		secret,
+		relayUrl: rawRelayUrl,
+		tablePrefix,
+		githubActor,
+		runtime: {
+			modelSpec: env.PIG_ILINK_MODEL?.trim() || env.PIG_MODEL?.trim() || null,
+			thinking: env.PIG_ILINK_THINKING?.trim() || env.PIG_THINKING?.trim() || null,
+			instructions,
+			allowedUsers: parseAllowedUsers(env.PIG_ILINK_ALLOW_USERS),
+			maxTurns: positiveInteger(env.PIG_ILINK_MAX_TURNS, 8, "PIG_ILINK_MAX_TURNS"),
+			turnTimeoutMs: turnTimeoutSeconds * 1_000,
+			maxDeliveryAttempts: positiveInteger(
+				env.PIG_ILINK_MAX_DELIVERY_ATTEMPTS,
+				5,
+				"PIG_ILINK_MAX_DELIVERY_ATTEMPTS",
+			),
+		},
+	};
+}
