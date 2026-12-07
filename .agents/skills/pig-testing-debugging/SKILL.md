@@ -47,6 +47,9 @@ Live checks that need real credentials (never in CI):
 npm run doctor -- owner/name
 npm run smoke -- owner/name <issue-or-pr> [--work] [--actor=login]
 ```
+
+The manual checks to run after those, including the runner call persistence check, live in [PIG_SMOKE.md](../../../PIG_SMOKE.md).
+
 - `test/git.test.ts` — Git safety, workflow guard, askpass, commit.
 - `test/contract.test.ts`, `diff.test.ts`, `semver.test.ts`, `repo-config.test.ts`, `verify.test.ts` — pure helpers.
 

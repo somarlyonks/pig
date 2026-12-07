@@ -1,0 +1,3 @@
+# PiG smoke checks
+
+- **Runner call persistence check** — run a full-mode Cloudflare job end to end, then read it back with `GET /api/jobs/:id` (admin token) and confirm the runner calls were persisted before the result was used: the conversation's `pig.agent-workspace` document still records the repository-and-task workspace ID, the job events and progress comment survived, and the work branch is on the remote. Re-running the same attempt must reuse that workspace through the authenticated runner (its `checkout.json` marker matches the attempt and ref) instead of cloning again — a runner call that was not persisted is lost on the next alarm.

@@ -343,6 +343,8 @@ docker compose run --rm pig node dist/doctor-cli.js owner/name
 docker compose run --rm pig node dist/smoke-cli.js owner/name 7
 ```
 
+The checks to run by hand after a smoke or a full-mode deploy — including the runner call persistence check — are listed in [PIG_SMOKE.md](PIG_SMOKE.md).
+
 ## Operator console
 
 The console is an optional separate app: one Worker and one Durable Object with its own storage, a status board, and a command box. It is a client of the workers it registers and holds no GitHub credential. Deploy it apart from PiG:
