@@ -1,15 +1,23 @@
 ---
 name: pig-github-git-safety
-description: Use when changing GitHub webhook planning, permission checks, work/review/release handlers, or host Git operations. Covers GitHub App permissions/events, review diff line mapping, release idempotency, and the Git safety invariants.
+description: Use when changing GitHub webhook planning, permission checks, work/review handlers, or host Git operations. Covers GitHub App permissions/events, review diff line mapping, and the Git safety invariants.
 ---
 
 # PiG GitHub + Git safety
+
+## Mention parsing
+
+`findMention` (`src/webhooks/commands.ts`) matches `@slug`, `@slug[bot]`, and `/slug`.
+
+- GitHub renders none of them as a mention link: the account is `slug[bot]`, and its markdown tokenizer accepts neither the bare slug (no such user) nor the brackets.
+- The trailing `[bot]` is consumed as part of the mention, so `@slug[bot] status` is a status command rather than a work request with instructions `[bot] status`.
+- A negative lookahead prevents a shorter slug from matching a longer one: with slug `pig`, `@pig-durable status` must not match.
 
 ## GitHub App contract
 
 Required repository permissions:
 - Metadata: read
-- Contents: read/write (branches, tags, releases)
+- Contents: read/write (branches, commits, pushes)
 - Issues: read/write (progress comments; PR conversation comments)
 - Pull requests: read/write (PRs, reviews, inline comments)
 - Workflows: no access by default; optional and guarded
@@ -61,17 +69,6 @@ Webhook:
 - Recheck PR open and same head immediately before posting.
 - Post review with `commit_id` = live head.
 
-## Release handler
-
-- Only semver tags under `release.tag_prefix`.
-- `auto` bump from merged PRs since latest tag (breaking/major, feat/minor, else patch); first release 0.1.0 (or 1.0.0 for major).
-- `major|minor|patch` bumps latest; exact version allowed, reject lower than latest unless it already exists.
-- Exclude `skip-changelog`/`no-changelog`/`release-skip`, `chore(release)`, other base branches.
-- Notes groups: Breaking, Features, Fixes, Performance, Documentation, Maintenance, Other; compare link.
-- Checkpoint plan (tag/version/commit/notes/draft/prerelease) before `createRef`.
-- Idempotent: existing release → report; existing tag without release → create release; recheck after retry.
-- No package publishing, assets, or version-file commit.
-
 ## Git safety
 
 Host Git uses `src/git.ts` `runGit`:
@@ -92,7 +89,6 @@ Runner Git operations reuse the same helpers; the installed token is passed only
 - Do not construct push URLs with tokens.
 - Do not review a stale head; skip auto, retry manual.
 - Do not post duplicate inline comments; validate and dedupe.
-- Do not create a release if the checkpoint says the tag exists but the release step did not finish? Actually recheck GitHub; create only the missing side.
 - Do not approve by default.
 - Do not let agent edit `.github/workflows/**` unless explicitly allowed and permitted.
 - Do not push to a fork branch; PiG cannot.

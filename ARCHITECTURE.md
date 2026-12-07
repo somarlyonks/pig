@@ -1,6 +1,6 @@
 # PiG — Architecture and Product Specification
 
-PiG (Pi-durable In GitHub) is a GitHub App that runs durable AI coding jobs with [Pi](https://pi.dev). It is built on [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi/tree/main/packages/durable): every job, agent conversation, model turn, tool call, and app checkpoint is committed to storage before it is shown or acted on. GitHub is the entire user interface: install the app, mention it in a comment, and it opens pull requests, reviews code, or releases a version.
+PiG (Pi-durable In GitHub) is a GitHub App that runs durable AI coding jobs with [Pi](https://pi.dev). It is built on [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi/tree/main/packages/durable): every job, agent conversation, model turn, tool call, and app checkpoint is committed to storage before it is shown or acted on. GitHub is the entire user interface: install the app, mention it in a comment, and it opens pull requests or reviews code.
 
 This document specifies observable behavior. Implementation choices live in the code; product rules that must not drift live here.
 
@@ -20,15 +20,19 @@ Users interact by commenting on an issue or pull request:
 
 | Command | Effect |
 | --- | --- |
-| `@pig <anything>` | Work request: change code and open/update a pull request |
+| `@pig <anything>` | Natural language: the job resolves it into work, review, cancel, help, or a plain reply |
 | `@pig fix <instructions>` | Same as above, explicit work request |
 | `@pig review [focus]` | Review the current pull request, optionally focusing on a topic |
-| `@pig release [auto\|major\|minor\|patch\|<version>]` | Tag the default branch and publish a GitHub Release |
-| `@pig status` | Show recent durable jobs for the repository |
 | `@pig cancel` | Cancel queued/waiting/sleeping jobs and stop the running job |
 | `@pig help` | Show usage |
 
-`/pig` is accepted as an alias for `@pig`. Commands are case-insensitive. A bare `@pig` shows help. Review and release flags: `--draft`, `--prerelease`.
+An explicit keyword (`fix`, `review`, `cancel`, `stop`, `help`) is resolved at planning time and costs no model call. Any other text becomes an `intent` job: admission is committed first, then the job resolves the text with a model into work, review, cancel, help, or a reply, and records that resolution in its checkpoint so a retry reuses it. This keeps the command key stable, makes the decision auditable, and means a question or a compliment never turns into a pull request. A host that cannot run a model resolves nothing: it answers with a notice.
+
+An instance may also claim the repositories it serves (`PIG_REPOS`). A delivery for any other repository is recorded and ignored, so two PiG instances cannot both work the same repository by accident.
+
+When an operator configures an allowlist, PiG acts only for those GitHub logins and ignores every other actor before admission, including automatic reviews of pull requests they opened. With no allowlist, any author the repository authorizes may use PiG.
+
+`/pig` is accepted as an alias for `@pig`, and the bot-style form `@pig[bot]` is accepted too. GitHub does not link any of these: the app's account is `pig[bot]` and its markdown mention token rejects both the bare slug and the brackets. PiG matches the text itself, so the missing link never affects delivery. Commands are case-insensitive. A bare `@pig` shows help.
 
 Automatic behavior:
 
@@ -45,14 +49,14 @@ PiG never edits a pull request body to add reviews, and never approves by defaul
 Every command records an **origin**: `github` or `console`.
 
 - `github` is a mention in an issue or pull request comment. Replies and progress go to that issue or pull request.
-- `console` is an operator console submitting a command through the authenticated dispatch API (§9). The console is a client only: PiG behaves the same whether or not a console exists, and no job depends on one.
+- `console` is an operator console submitting a command through the authenticated dispatch API (§8). The console is a client only: PiG behaves the same whether or not a console exists, and no job depends on one.
 
 A console command carries a **dispatch key**, stable across console retries, and a **claimed actor**, the GitHub login it acts for.
 
 The reply channel follows the origin, not the job kind:
 
-- Console commands whose artifacts live on GitHub (`work`, `review`, `release`) report progress on GitHub exactly like GitHub-originated commands.
-- Console commands whose entire result is informational (`status`, `help`, `cancel`) are answered in the console. PiG posts no GitHub comment for them and records the answer on the job record, so the reply survives a console restart.
+- Console commands whose artifacts live on GitHub (`work`, `review`) report progress on GitHub exactly like GitHub-originated commands.
+- Console commands whose entire result is informational (`help`, `cancel`) are answered in the console. PiG posts no GitHub comment for them and records the answer on the job record, so the reply survives a console restart.
 
 PiG verifies the claimed actor's repository permission with the GitHub API before running, and applies `.pig.yml` `permissions.allow` on top. The console holds **no GitHub credential**: the console's token authorizes "may submit commands to this PiG", and every GitHub read, write, and permission decision is PiG's own, made with its installation token.
 
@@ -65,7 +69,7 @@ PiG uses one `pi-durable` Harness over one SQLite storage per host session. On t
 Every `work` and `review` job is anchored to a real GitHub issue or pull request, whatever its origin. The anchor is what the job operates on and where it reports. PiG may create it, but never invents one that does not exist on GitHub.
 
 - `work` and `review` require an issue or an open pull request.
-- `release` and `control` are repository-scoped and take no anchor.
+- `control` is repository-scoped and takes no anchor.
 - A console command may ask PiG to create the anchor (`anchor: auto`). PiG then creates one issue before preparing the workspace, and the job records the anchor number as a checkpoint before doing any work. This is the only way PiG creates an issue on its own.
 - Anchor creation is idempotent through a hidden marker carrying the job's idempotency key: an attempt, retry, or resumed job reuses an existing anchor instead of opening a second one, and a missing marker search never falls back to creating a duplicate.
 - A PiG-created anchor is a report location, not a command. It names the requesting login and its origin, and PiG adds no command text to it. Opening the issue plans no command, so PiG records that delivery and ignores it.
@@ -92,7 +96,7 @@ Ignored events (no mention, bot author, unsupported action) also record their de
 ### Ordering and concurrency
 
 - Agent jobs for one repository run in admission order. Each new job task waits on the previous agent job task for that repository before doing work. A terminal, failed, or cancelled predecessor does not block the successor.
-- Control jobs (`status`, `help`, `cancel`) bypass the repository chain so cancellation and inspection remain responsive. They still require authorization.
+- Control jobs (`help`, `cancel`, and notices) bypass the repository chain so cancellation stays responsive. An `intent` job is chained, because it may become work. They still require authorization.
 - Different repositories may run concurrently. There is no global concurrency cap in v1; the operator limits concurrency by limiting repositories and host resources.
 
 ### Retries and recovery
@@ -117,13 +121,12 @@ Handlers persist checkpoints for irreversible steps:
 - A PiG-created anchor issue number is recorded before the workspace is prepared.
 - A work PR update records the pushed commit before PR bookkeeping.
 - A review records the posted review URL after the review succeeds, and also detects a review already posted by PiG for the same head commit before posting again.
-- A release records the planned tag, target commit, version, notes, and draft/prerelease flags before creating external state.
 
 Retries resume from the checkpoint rather than rebuilding completed work.
 
 ### Progress reporting
 
-- Work, manual review, and release jobs post one progress comment, then edit it instead of adding comments. A console command whose result is informational posts no GitHub comment and is answered in the console.
+- Work and manual review jobs post one progress comment, then edit it instead of adding comments. A console command whose result is informational posts no GitHub comment and is answered in the console.
 - Automatic reviews are silent until the review is posted.
 - Failures update the progress comment with the actionable error; automatic reviews fail silently to avoid noise on every push.
 - Job status, request, events, and progress-comment ID are available to the operator over an authenticated admin endpoint.
@@ -185,26 +188,9 @@ A work request names its write target explicitly. The target is part of the comm
 - If GitHub rejects inline comments, PiG retries as a single review body. A review is never partially lost.
 - Default verdict is `COMMENT`. `REQUEST_CHANGES` is only emitted according to `review.request_changes_on` (`blocker`, `any`, or `never`). `APPROVE` is only possible when `review.allow_approve` is true and there are no findings.
 - Reviews are posted against the live head commit. Automatic reviews whose recorded SHA no longer matches are skipped, not posted against stale code.
+- An automatic review that already covers the head commit is not repeated. An explicit request always reviews, because a person asking again at the same commit wants a fresh look rather than a duplicate check.
 
-## 6. Releases
-
-- A release targets the repository's default branch.
-- Only semantic versions under `release.tag_prefix` are considered. Comparison follows semver, including prerelease ordering.
-- Version selection:
-  - `auto`: infer from merged PRs since the last tag using labels and conventional-commit titles (`!`/breaking labels → major, `feat`/feature labels → minor, otherwise patch). First release is `0.1.0`, or `1.0.0` if breaking.
-  - `major` / `minor` / `patch`: bump the latest release version.
-  - Exact version: used as-is; versions below the latest are rejected.
-- Merged pull requests are collected from GitHub, excluding PRs labeled `skip-changelog`, `no-changelog`, or `release-skip`, internal `chore(release)` PRs, and PRs merged into other branches.
-- Notes group PRs into Breaking Changes, Features, Fixes, Performance, Documentation, Maintenance, and Other Changes. The notes include a compare link to the previous tag and may carry a truncation notice for very large histories.
-- Releasing creates a lightweight tag at the default branch head and a GitHub Release. Draft and prerelease flags are honored from the command or `.pig.yml`.
-- Releases are idempotent:
-  - An existing release for the target tag is reported, not duplicated.
-  - An existing tag without a release gets the missing release.
-  - A retry reuses the checkpointed tag/notes/commit and re-checks GitHub state.
-- If there are no merged PRs for a new version, nothing is released.
-- No package registry publishing, asset upload, or version-file commit happens in v1. Tag and release only.
-
-## 7. Repository configuration
+## 6. Repository configuration
 
 `.pig.yml` on the default branch tunes behavior. An absent file means all defaults. Invalid values produce warnings and fall back per-field. The file is read no more than once per five minutes per repository.
 
@@ -227,17 +213,13 @@ work:
   branch_prefix: pig/           # must end in /
   allow_workflow_changes: false
 
-release:
-  tag_prefix: v
-  draft: false
-
 permissions:
   allow: []                     # extra GitHub logins allowed without write access
 ```
 
 Configuration is trusted only from the default branch. A PR cannot change PiG's behavior until it is merged.
 
-## 7.1 Deployment hosts
+## 6.1 Deployment hosts
 
 PiG has one durable job model and two hosts.
 
@@ -245,15 +227,16 @@ PiG has one durable job model and two hosts.
 
 - One process owns one SQLite storage.
 - The HTTP server verifies webhooks from the raw body with `node:crypto`.
-- Work, review, release, and control jobs run with Node execution tools, local Git operations, and model calls.
+- Work, review, and control jobs run with Node execution tools, local Git operations, and model calls.
 - Retry sleeps use the harness's timers. A graceful shutdown leaves unfinished tasks durable for the next process.
 
 **Cloudflare host (experimental):**
 
 - A Worker verifies webhooks with WebCrypto and routes each repository to its own Durable Object.
 - The Durable Object owns `pi-durable` SQLite storage and the `pig.job` task. It hibernates while idle and uses its alarm to wake for stored task deadlines and in-flight work.
-- Without a coding runner, it runs as an **orchestration host**: control and release jobs work, manual work/review commands become a notice, automatic reviews are ignored, and no model calls are made.
-- With `PIG_RUNNER_URL` and `PIG_RUNNER_TOKEN`, it runs in **full mode**: work and review jobs run with the same handlers as the Node host. The Durable Object owns state, orchestration, model calls, reviews, releases, progress comments, and GitHub output. Agent file/shell/Git tools execute on the runner through a remote workspace.
+- It converts a PKCS#1 App key to PKCS#8 at startup, because the Workers runtime signs with WebCrypto, which accepts only PKCS#8.
+- Without a coding runner, it runs as an **orchestration host**: control jobs work, a natural-language mention is classified and answered by a model, work and review become a single notice naming the missing execution host, and automatic reviews are ignored. The notice never claims that natural language needs a model, because it does not. A model call is one HTTPS request, so it needs no execution host; only code changes and reviews do.
+- With `PIG_RUNNER_URL` and `PIG_RUNNER_TOKEN`, it runs in **full mode**: work and review jobs run with the same handlers as the Node host. The Durable Object owns state, orchestration, model calls, reviews, progress comments, and GitHub output. Agent file/shell/Git tools execute on the runner through a remote workspace.
 - State and admin listing are partitioned per repository. One repository is one Durable Object and one storage owner.
 - Agent state stays in the DO; the runner holds only an ephemeral checkout and performs tool calls. The runner is not a second durable-state owner.
 
@@ -263,12 +246,29 @@ PiG has one durable job model and two hosts.
 - Authenticates callers with `PIG_RUNNER_TOKEN`.
 - Creates one checkout per job attempt under a persistent workspace root and reuses it for the same attempt.
 - Implements file read/write/edit/list, shell execution, changed paths, workflow reverts, commit, push, reset, and cleanup.
+- Uses one of two declared transports. `inbound` listens on a port and PiG calls it. `outbound` opens no port: the runner polls the Worker, which routes the poll to the repository's Durable Object, executes the operation, and posts the result back. An outbound runner needs no tunnel and exposes no endpoint, at the cost of one round trip per call.
+- An outbound call is recorded before it is handed over, together with the moment it was handed over. A call already handed out is never dispatched again, because write, commit, and push are not idempotent; an instance that inherits such a call drops it and reports the unknown outcome instead of repeating the work. The re-run phase creates its own call against its own checkout.
+- The runner reports a finished call until PiG accepts the report, for about as long as the attempt is willing to wait. It never re-runs the operation to recover a lost report: the operation already happened, so an unreported result ends the attempt instead.
+- A polling request waits for this instance to record a call instead of re-checking on a timer, so an idle runner costs the Durable Object nothing.
 - Receives short-lived GitHub installation tokens for clone/push; it never receives model provider keys or the App private key.
 - Treat it as an execution host with the same trust level as the Node host's agent tools. Isolate it from unrelated secrets and data.
 
 Both hosts share command planning, admission records, job documents, per-repository chaining, retries, cancellation, checkpoints, and progress comments. The orchestration-only mode uses a separate `pig.orchestration` task so it does not execute coding or model work; Worker-compatible code may still be bundled for full mode.
 
-## 8. Safety and isolation
+## 6.2 Model selection
+
+The operator picks the model, never the agent.
+
+- Resolution order is repository `.pig.yml` `agent.model`, then `PIG_MODEL`, then the first model whose provider has credentials. `PIG_THINKING` and a `:thinking` suffix set the thinking level. An unresolvable model fails the job before any work starts and is reported with the models that were available.
+- Models come from Pi's catalog for every provider with credentials in the process, and from one optional declaration: `PIG_MODEL_GATEWAY` describes an OpenAI-compatible endpoint and the models it serves. The console has its own declaration, `PIG_CONSOLE_MODEL_GATEWAY`, because it holds none of a worker's credentials.
+- The declaration is one JSON object with `baseUrl`, `apiKey`, and a non-empty `models` list. A model entry is a bare id or an object with `id` plus optional `alias`, `name`, `reasoning`, `input`, `contextWindow`, `maxTokens`, and `cost`.
+- A declared model is exposed as `gateway/<id>` and is usable without any provider credential in the environment.
+- `alias` names a `<provider>/<model>` entry in Pi's catalog whose specification the model inherits. Precedence is an entry field, then the alias, then the defaults. Only a catalog entry served over OpenAI chat completions contributes request-level compatibility, so an alias never makes PiG send a protocol the endpoint cannot relay.
+- The declared list is authoritative. PiG does not query the endpoint for models, so an undeclared model is not selectable.
+- A malformed declaration fails startup by naming the offending field rather than falling back to another model.
+- The gateway URL and key stay in the process that calls models. They are not passed to agent shells, the runner, or the console.
+
+## 7. Safety and isolation
 
 - Webhooks require a valid `X-Hub-Signature-256` HMAC. Unsigned or stale deliveries are rejected before parsing. The Node host uses `node:crypto`; the Cloudflare Worker uses WebCrypto.
 - Authorization happens server-side per job. `.pig.yml` may grant named users, but only writers can change that file on the default branch.
@@ -282,11 +282,11 @@ Both hosts share command planning, admission records, job documents, per-reposit
 - The in-process agent can still read files the PiG process can read. Run PiG in a container or dedicated host, as a non-root user, with only the data volume mounted.
 - The agent's process group is cleaned up when a bash tool call exits.
 
-## 9. Operator console
+## 8. Operator console
 
 An operator console is an optional client that submits commands to workers and observes their jobs. PiG is one kind of worker; a Pi instance on a personal machine is another. A console is never a dependency: everything in this document works with no console running. This section specifies the worker side of the contract.
 
-### 9.1 Workers and transport
+### 8.1 Workers and transport
 
 - A worker declares its repositories, capabilities, and transport when it registers. Registration is an operator action, not self-service discovery.
 - Transport is declared, never negotiated. `inbound` means the console calls the worker over HTTPS. `outbound` means the worker keeps an outbound session to the console. A worker uses exactly one path, and an unreachable worker is offline rather than retried on the other path.
@@ -295,7 +295,7 @@ An operator console is an optional client that submits commands to workers and o
 - The addressable unit is a worker plus its repository, never a worker alone. On the Cloudflare host this is structural: one repository is one Durable Object, and the worker routes internally.
 - A worker that loses or invalidates its credential pauses delivery until it is registered again. Delivery is not retried into a dead session.
 
-### 9.2 Dispatch semantics
+### 8.2 Dispatch semantics
 
 - Dispatch is at least once. The console defines the dispatch key and keeps it stable across its own retries; the worker deduplicates by that key at admission, exactly like a repeated comment, so a duplicate dispatch reuses the original job.
 - Pending records on the console are delivery attempts, not a queue of record. Losing them loses no work, and re-dispatching the same key is always safe. There is still no second scheduler, lease, or ack-based reordering: the worker's own job chain serializes work.
@@ -303,15 +303,16 @@ An operator console is an optional client that submits commands to workers and o
 - An unknown outcome is resolved by looking up the dispatch key, never by resending blindly. A worker can always answer which job a key created.
 - The consumed cursor lives on the worker. The console does not track what a worker has already consumed, so a console that loses its state cannot replay a command into a second job.
 - A command carries a delivery deadline. The worker rejects an expired command at admission, because the console cannot recall a record from a worker that is offline.
+- A dispatch key identifies one command for one repository. Two repositories are two storage owners, so the key carries the repository and is deduplicated per repository.
 - A dispatch is in exactly one of three states: submitted (the console recorded it, the worker has not accepted it), accepted (the worker admitted it and returned a job ID), observed (the console read the job). Only the worker's job record is authoritative, and observed states carry when they were observed.
 
-### 9.3 Console boundaries
+### 8.3 Console boundaries
 
 - The console holds no GitHub credential and none of a worker's model credentials. It submits commands, reads job records, and answers in its own interface.
 - Workers keep their own storage. The console never writes a task, conversation, or job record, and never reads conversation transcripts.
 - Reply channel rules for console commands are in §2.1.
 
-### 9.4 Deployment and registration
+### 8.4 Deployment and registration
 
 - The console is a separate application with its own durable storage. Its state is cross-repository (registrations, pending deliveries, observations) while a worker's storage is per repository, so the two never share a database.
 - The console must be reachable by workers over HTTPS without a worker exposing an inbound port.
@@ -321,7 +322,7 @@ An operator console is an optional client that submits commands to workers and o
 - A dangerous capability always requires a person's confirmation, whatever the origin of the request.
 - Adding a kind of worker never requires console changes. The console knows workers only through their declaration.
 
-### 9.5 Observation
+### 8.5 Observation
 
 - The console stores what it read and when it read it. Observations are a cache with an observation time, never authority.
 - Observations are keyed by worker, repository, and job, and reconciled by the job's state revision rather than by last write.
@@ -331,14 +332,14 @@ An operator console is an optional client that submits commands to workers and o
 - Console v1 is a status board plus a command box. A natural-language layer may sit above them, but neither depends on one, and every dispatched command is a structured proposal with its target, write target, and parameters shown and confirmed before it is sent.
 - A natural-language layer only produces proposals. It has no dispatch capability, it drops proposals the worker would reject, and the operator confirms before anything is sent.
 
-## 10. Limits and non-goals (v1)
+## 9. Limits and non-goals (v1)
 
 - Single GitHub host (github.com); GitHub Enterprise Server is not configured.
 - One process or Durable Object owns one `pi-durable` SQLite storage. There is no cross-process locking or horizontal scaling. High availability comes from restart/hibernation and durable resume, not from replicas.
 - The Cloudflare full mode still needs a runner execution host; state is serverless, execution is not part of the Durable Object.
 - The Cloudflare host runs work/review only in full mode, which requires the separate coding runner. Without it, coding commands are notices.
 - The app depends on an **experimental** `pi-durable` API. Upgrades may require data migrations; PiG pins an exact version.
-- PiG ships no UI of its own. GitHub comments, reviews, releases, the status command, an authenticated read API, and an authenticated dispatch API are the interface. An operator console may exist outside PiG, but PiG never depends on one, and losing it loses no work.
+- PiG ships no UI of its own. GitHub comments, reviews, an authenticated read API, and an authenticated dispatch API are the interface. An operator console may exist outside PiG, but PiG never depends on one, and losing it loses no work.
 - PiG does not interpret a request to decide where a change lands. A work target is always explicit in the command.
 - The Cloudflare host has no global admin listing across repository Durable Objects.
 - No package publishing, deployment automation, merge queues, or issue triage.

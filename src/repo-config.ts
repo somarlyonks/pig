@@ -20,10 +20,6 @@ export interface RepoConfig {
 		branchPrefix: string;
 		allowWorkflowChanges: boolean;
 	};
-	release: {
-		tagPrefix: string;
-		draft: boolean;
-	};
 	permissions: {
 		allow: string[];
 	};
@@ -52,10 +48,6 @@ export function defaultRepoConfig(defaultTimeoutMinutes = 30): RepoConfig {
 		work: {
 			branchPrefix: "pig/",
 			allowWorkflowChanges: false,
-		},
-		release: {
-			tagPrefix: "v",
-			draft: false,
 		},
 		permissions: {
 			allow: [],
@@ -152,7 +144,6 @@ export function parseRepoConfig(text: string, defaults: RepoConfig): RepoConfigR
 		agent: { ...defaults.agent },
 		review: { ...defaults.review },
 		work: { ...defaults.work },
-		release: { ...defaults.release },
 		permissions: { allow: [...defaults.permissions.allow] },
 	};
 
@@ -209,20 +200,6 @@ export function parseRepoConfig(text: string, defaults: RepoConfig): RepoConfigR
 		}
 		const allowWorkflowChanges = readBoolean(work, "allow_workflow_changes", warnings, "work");
 		if (allowWorkflowChanges !== undefined) config.work.allowWorkflowChanges = allowWorkflowChanges;
-	}
-
-	const release = asRecord(root.release);
-	if (release) {
-		const tagPrefix = readString(release, "tag_prefix", warnings, "release");
-		if (tagPrefix !== undefined) {
-			if (tagPrefix === null || /^[A-Za-z0-9._-]{0,20}$/.test(tagPrefix)) {
-				config.release.tagPrefix = tagPrefix ?? "";
-			} else {
-				warnings.push("release.tag_prefix must use letters, digits, dots, underscores, or dashes");
-			}
-		}
-		const draft = readBoolean(release, "draft", warnings, "release");
-		if (draft !== undefined) config.release.draft = draft;
 	}
 
 	const permissions = asRecord(root.permissions);

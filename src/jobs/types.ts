@@ -1,4 +1,4 @@
-export type JobKind = "review" | "work" | "release" | "control";
+export type JobKind = "review" | "work" | "control" | "intent";
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 /** Where a command came from. Only the reply channel and audit trail differ. */
@@ -57,8 +57,7 @@ export type ReviewSource = PullRequestAnchor;
  */
 export type WorkTarget = "new" | "head" | "patch";
 
-export type ReleaseBump = "auto" | "major" | "minor" | "patch";
-export type ControlAction = "help" | "status" | "cancel" | "notice";
+export type ControlAction = "help" | "cancel" | "notice";
 
 interface JobRequestBase {
 	origin: JobOrigin;
@@ -82,15 +81,6 @@ export interface WorkJobRequest extends JobRequestBase {
 	instructions: string;
 }
 
-export interface ReleaseJobRequest extends JobRequestBase {
-	kind: "release";
-	source: JobSource;
-	bump: ReleaseBump;
-	version: string | null;
-	draft: boolean | null;
-	prerelease: boolean | null;
-}
-
 export interface ControlJobRequest extends JobRequestBase {
 	kind: "control";
 	source: JobSource;
@@ -98,8 +88,15 @@ export interface ControlJobRequest extends JobRequestBase {
 	message: string | null;
 }
 
+/** A mention whose intent has not been resolved yet. Only a comment creates one. */
+export interface IntentJobRequest extends JobRequestBase {
+	kind: "intent";
+	source: IssueAnchor | PullRequestAnchor;
+	text: string;
+}
+
 export type JobRequest =
 	| ReviewJobRequest
 	| WorkJobRequest
-	| ReleaseJobRequest
-	| ControlJobRequest;
+	| ControlJobRequest
+	| IntentJobRequest;

@@ -40,7 +40,7 @@ export class ConsoleDurableObject extends DurableObject<ConsoleEnv> {
 		this.#runtime = await createConsoleRuntime({
 			storage,
 			config,
-			models: createModelRuntime(),
+			models: createModelRuntime(config.modelGateway),
 			logger: createConsoleLogger("info"),
 			fetch: (input, init) => fetch(input, init),
 		});

@@ -38,6 +38,9 @@ function config(overrides: Partial<AppConfig> = {}): AppConfig {
 		jobTimeoutMs: 60_000,
 		logLevel: "error",
 		adminToken: "admin-token",
+		allowedActors: [],
+		servedRepos: [],
+		modelGateway: null,
 		console: null,
 		...overrides,
 	};
@@ -302,7 +305,7 @@ test("serves capabilities and dispatch to the admin token only", async () => {
 				authorization: "Bearer admin-token",
 				"content-type": "application/json",
 			},
-			body: JSON.stringify({ capability: "pig.status" }),
+			body: JSON.stringify({ capability: "pig.cancel" }),
 		});
 		assert.equal(invalid.status, 400);
 

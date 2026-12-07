@@ -14,12 +14,34 @@ export interface Check {
 
 const REQUIRED_PERMISSIONS: { name: string; level: string; why: string }[] = [
 	{ name: "metadata", level: "read", why: "mandatory" },
-	{ name: "contents", level: "write", why: "branches, tags, releases" },
+	{ name: "contents", level: "write", why: "branches and commits" },
 	{ name: "issues", level: "write", why: "progress comments and anchor issues" },
 	{ name: "pull_requests", level: "write", why: "pull requests and reviews" },
 ];
 
+/** Webhook events PiG must receive, with the label GitHub shows. */
+const REQUIRED_EVENTS: { event: string; label: string }[] = [
+	{ event: "issue_comment", label: "Issue comment" },
+	{ event: "pull_request", label: "Pull request" },
+	{ event: "pull_request_review_comment", label: "Pull request review comment" },
+];
+
 const WRITE = new Set(["write", "admin"]);
+
+/** Permissions PiG never uses; holding them only widens the blast radius. */
+const EXCESS_PERMISSIONS = [
+	"administration",
+	"secrets",
+	"actions",
+	"workflows",
+	"packages",
+	"pages",
+	"deployments",
+	"codespaces",
+	"environments",
+	"security_events",
+	"organization_administration",
+];
 
 function permissionSatisfied(granted: string | undefined, required: string): boolean {
 	if (!granted) return false;
@@ -47,12 +69,29 @@ export interface DoctorOptions {
 async function checkApp(options: DoctorOptions, checks: Check[]): Promise<void> {
 	try {
 		const { data } = await options.app.request("GET /app");
-		const app = data as { slug?: string; permissions?: Record<string, string> };
+		const app = data as {
+			slug?: string;
+			permissions?: Record<string, string>;
+			events?: string[];
+		};
 		checks.push({
 			level: "ok",
 			title: "app credentials",
 			detail: `authenticated as ${app.slug ?? "unknown"}`,
 		});
+		if (app.slug && app.slug !== options.config.appSlug) {
+			checks.push({
+				level: "fail",
+				title: "app slug",
+				detail: `PIG_APP_SLUG is "${options.config.appSlug}" but the app's slug is "${app.slug}". Mentions, bot self-detection, and duplicate-review detection all depend on it; set PIG_APP_SLUG=${app.slug}`,
+			});
+		} else if (app.slug) {
+			checks.push({
+				level: "ok",
+				title: "app slug",
+				detail: `mentions use @${app.slug}`,
+			});
+		}
 		const permissions = app.permissions ?? {};
 		const configured = REQUIRED_PERMISSIONS.filter(
 			(requirement) => permissions[requirement.name] !== undefined,
@@ -71,6 +110,26 @@ async function checkApp(options: DoctorOptions, checks: Check[]): Promise<void> 
 				level: "ok",
 				title: "app permissions declared",
 				detail: formatPermissions(permissions),
+			});
+		}
+
+		// Subscribed events are the other half of a working bot: permissions let
+		// PiG act, events tell it when to. A missing "Issue comment" is silent.
+		const subscribed = new Set(app.events ?? []);
+		const missingEvents = REQUIRED_EVENTS.filter((entry) => !subscribed.has(entry.event));
+		if (missingEvents.length > 0) {
+			checks.push({
+				level: "fail",
+				title: "webhook events subscribed",
+				detail: `missing ${missingEvents
+					.map((entry) => `${entry.label} (${entry.event})`)
+					.join(", ")} — enable them under "Subscribe to events" in the App settings`,
+			});
+		} else {
+			checks.push({
+				level: "ok",
+				title: "webhook events subscribed",
+				detail: REQUIRED_EVENTS.map((entry) => entry.event).join(", "),
 			});
 		}
 	} catch (error) {
@@ -158,6 +217,16 @@ async function checkRepository(
 	const missing = REQUIRED_PERMISSIONS.filter(
 		(requirement) => !permissionSatisfied(granted[requirement.name], requirement.level),
 	);
+	const excess = EXCESS_PERMISSIONS.filter(
+		(name) => granted[name] !== undefined && granted[name] !== "read",
+	);
+	if (excess.length > 0) {
+		checks.push({
+			level: "warn",
+			title: `excess permissions for ${repo}`,
+			detail: `PiG never uses ${excess.join(", ")}; reduce them in the App settings`,
+		});
+	}
 	if (missing.length === 0) {
 		checks.push({
 			level: "ok",
@@ -219,7 +288,7 @@ async function checkModel(options: DoctorOptions, checks: Check[]): Promise<void
 		checks.push({
 			level: "fail",
 			title: "model",
-			detail: `${describe(error)} — set a provider key or PIG_MODEL`,
+			detail: `${describe(error)} — set a provider key, PIG_MODEL, or PIG_MODEL_GATEWAY`,
 		});
 	}
 }

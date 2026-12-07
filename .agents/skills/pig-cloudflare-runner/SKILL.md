@@ -7,6 +7,17 @@ description: Use when changing the Cloudflare Worker/Durable Object host, alarm/
 
 Read `references/protocol.md` before changing the runner API or remote tools.
 
+## Runner transports
+
+`src/runner/operations.ts` holds the single implementation; `server.ts` (inbound) and `session.ts` (outbound) are thin transports over it.
+
+- inbound: `POST /workspaces`, `POST /workspaces/:id/:op`; needs a reachable HTTPS endpoint.
+- outbound: the runner polls `POST /api/runner/poll` and answers `POST /api/runner/complete`. The Worker routes by `repo` to the repository's Durable Object, because a DO has no address of its own. No listening port, so no tunnel.
+- `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` keep one call in flight; a call nobody answers fails the attempt, which retries with a fresh checkout.
+- The call is recorded before the hand-off with a delivery time. A call already handed out is never dispatched again; an instance that inherits one drops it and logs the unknown outcome.
+- `/runner/poll` waits on `bridge.waitForCall()` rather than re-checking on a timer, so an idle runner does not keep the Durable Object busy.
+- The runner retries `POST /runner/complete` and never re-runs an operation whose report was lost.
+
 ## Modes
 
 Cloudflare chooses a runtime at DO initialization:
@@ -14,11 +25,11 @@ Cloudflare chooses a runtime at DO initialization:
 - **Orchestration-only** — no `PIG_RUNNER_URL`/`PIG_RUNNER_TOKEN`.
   - runtime: `createOrchestrationRuntime`
   - task: `pig.orchestration`
-  - control/release work; manual work/review become a notice; auto reviews ignored; no model calls.
+  - control works; manual work/review become a notice; auto reviews ignored; no model calls.
 - **Full** — both runner settings present.
   - runtime: `createCloudflareCodingRuntime`
   - task: `pig.job`
-  - work/review/release/control work; model calls in the DO; coding tools via runner.
+  - work/review/control work; model calls in the DO; coding tools via runner.
 
 If only one runner setting is present, initialization throws. Enabling/disabling the runner changes the active task kind; old jobs of the other kind remain in storage but the active admin view does not list them.
 
@@ -111,7 +122,7 @@ Runner security:
 - vars `PIG_APP_SLUG`, `PIG_TABLE_PREFIX`
 
 Secrets:
-`PIG_GITHUB_APP_ID`, `PIG_GITHUB_PRIVATE_KEY`, `PIG_WEBHOOK_SECRET`, optional `PIG_ADMIN_TOKEN`, `PIG_RUNNER_URL`, `PIG_RUNNER_TOKEN`, provider keys (`ANTHROPIC_API_KEY`, etc.). `PIG_MODEL`/`PIG_THINKING` can be vars/secrets.
+`PIG_GITHUB_APP_ID`, `PIG_GITHUB_PRIVATE_KEY`, `PIG_WEBHOOK_SECRET`, optional `PIG_ADMIN_TOKEN`, `PIG_RUNNER_URL`, `PIG_RUNNER_TOKEN`, provider keys (`ANTHROPIC_API_KEY`, etc.). `PIG_MODEL`/`PIG_THINKING` can be vars/secrets, and `PIG_MODEL_GATEWAY` declares an OpenAI-compatible endpoint (`parseModelGateway` in `src/durable/model-gateway.ts`, registered as provider `gateway`); it is read from the binding, not copied into `process.env`.
 
 Local: `.dev.vars` (ignored); `npm run cf:dev`. Full-mode local test: run runner on 8790 and set `PIG_RUNNER_URL=http://127.0.0.1:8790`.
 
@@ -123,7 +134,7 @@ Local: `.dev.vars` (ignored); `npm run cf:dev`. Full-mode local test: run runner
 - Admin detail requires `repo`; a job ID alone is ambiguous across DOs.
 - DO alarms: one alarm per object; serialize writes; `onWake` may fire during init.
 - `ctx.abort` on harness failure; next event reopens storage and recovers.
-- Runner down → work/review fail with a progress comment; control/release still work.
+- Runner down → work/review fail with a progress comment; control still works.
 - Runner cleanup may 404 if the checkout never existed; treat as best-effort.
 - Runner path traversal must be rejected; keep tests.
 - Do not add a second writer to DO SQLite.

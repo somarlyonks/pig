@@ -200,7 +200,7 @@ test("chains agent jobs per repository but not control jobs", async () => {
 		const status = await app.admit({
 			event: "issue_comment",
 			deliveryId: "status-1",
-			payload: issueComment("@pig status", 2003),
+			payload: issueComment("@pig help", 2003),
 		});
 		const third = await app.admit({
 			event: "issue_comment",
@@ -280,7 +280,7 @@ test("chains console work but not console control", async () => {
 		const work = await app.dispatch(consoleWork("console-chain-1"));
 		const status = await app.dispatch({
 			...consoleWork("console-chain-2"),
-			capability: "pig.status",
+			capability: "pig.cancel",
 			params: { repo: "acme/app" },
 		});
 		const next = await app.dispatch(consoleWork("console-chain-3"));

@@ -9,22 +9,22 @@ import {
 	type TaskRuntime,
 } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../config.ts";
+import type { Models } from "@earendil-works/pi-ai/models";
 import type { GitHubClients } from "../github/app.ts";
 import { fetchRepository, splitRepository, type RepositoryInfo } from "../github/repo.ts";
 import type { RepoConfigLoader } from "../github/repo-config.ts";
 import type { OrchestrationContext, JobOutcome, JobSummary } from "../jobs/context.ts";
+import { NEEDS_CODING_HOST, resolveIntentForJob, type MentionIntent } from "./intent-step.ts";
 import { PermanentJobError, toJobError, truncateError } from "../jobs/errors.ts";
 import { runControlJob } from "../jobs/handlers/control.ts";
-import { runReleaseJob } from "../jobs/handlers/release.ts";
 import type { JobRequest } from "../jobs/types.ts";
 import type { Logger } from "../logger.ts";
 import type { RepoConfig } from "../repo-config.ts";
 import { assertAuthorized } from "./authorization.ts";
-import { JobDoc, appendEvent } from "./docs.ts";
+import { JobDoc, appendEvent, type JobDocValue } from "./docs.ts";
 import {
 	ackText,
 	backoffForAttempt,
-	safeUpdateProgress,
 	shouldAck,
 	shouldReportFailure,
 } from "./failure.ts";
@@ -42,6 +42,7 @@ export interface OrchestrationTaskDeps {
 	logger: Logger;
 	clients: GitHubClients;
 	configLoader: RepoConfigLoader;
+	models: Models;
 	harness: Harness;
 	listJobs(repo: string, limit: number): Promise<JobSummary[]>;
 	cancelRepoJobs(repo: string, exceptTaskId: TaskId): Promise<{ cancelled: number; running: number }>;
@@ -60,19 +61,52 @@ interface PreparedJob {
 	repoConfig: RepoConfig;
 }
 
+function progressIssueNumber(
+	request: JobRequest,
+	checkpoint: JsonValue | null,
+): number | null {
+	const source = request.source;
+	if (source.type === "issue" || source.type === "pull_request") return source.number;
+	if (source.type === "generated") {
+		const record = checkpoint as { anchorNumber?: unknown } | null;
+		return typeof record?.anchorNumber === "number" ? record.anchorNumber : null;
+	}
+	return null;
+}
+
+async function deliverOutcome(
+	deps: OrchestrationTaskDeps,
+	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
+	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	context: Context,
+	progress: ProgressComment | null,
+	text: string,
+): Promise<void> {
+	// A repository-scoped command has no GitHub thread to answer in, so the
+	// answer belongs on the job record where the console reads it back.
+	const delivered = progress ? await progress.update(text) : false;
+	if (delivered) return;
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+		doc.reply = text.slice(0, 20_000);
+		doc.updatedAt = runtime.now();
+		return undefined;
+	}, context);
+}
+
 function createProgress(
 	deps: OrchestrationTaskDeps,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
-	progressCommentId: number | null,
+	jobDoc: JobDocValue,
 ): ProgressComment {
 	const { owner, name } = splitRepository(task.input.repo);
 	return new ProgressComment({
 		octokit: deps.clients.installation(task.input.installationId),
 		repoInfo: { owner, name },
-		issueNumber: task.input.request.source.number,
-		initialId: progressCommentId,
+		issueNumber: progressIssueNumber(task.input.request, jobDoc.checkpoint),
+		initialId: jobDoc.progressCommentId,
 		logger: deps.logger,
 		onCreated: async (id) => {
 			await runtime.commit(async (tx) => {
@@ -114,6 +148,7 @@ function buildContext(
 	prepared: PreparedJob,
 	progress: ProgressComment,
 	jobDoc: Awaited<ReturnType<typeof readJobDoc>>,
+	request: JobRequest,
 ): OrchestrationContext {
 	const input = task.input;
 	const state = task.state.checkpoint;
@@ -122,12 +157,12 @@ function buildContext(
 			id: jobKey(task.id),
 			installationId: input.installationId,
 			repo: input.repo,
-			kind: input.request.kind,
+			kind: request.kind,
 			attempts: state.attempt,
 			maxAttempts: input.maxAttempts,
 			createdAt: input.createdAt,
 		},
-		request: input.request,
+		request,
 		repoInfo: prepared.repoInfo,
 		config: prepared.repoConfig,
 		octokit: prepared.octokit,
@@ -168,14 +203,26 @@ function buildContext(
 	return jobContext;
 }
 
+export const CODING_NEEDS_HOST_MESSAGE =
+	"PiG has no coding execution host here, so it cannot change code or review a pull request. Set PIG_RUNNER_URL and PIG_RUNNER_TOKEN, or run the Node host.";
+
 function runHandler(request: JobRequest, context: OrchestrationContext): Promise<JobOutcome> {
 	switch (request.kind) {
 		case "control":
 			return runControlJob(context);
-		case "release":
-			return runReleaseJob(context);
-		default:
-			return Promise.reject(new Error("This host does not run coding jobs."));
+		case "work":
+		case "review":
+			return Promise.resolve({
+				comment: CODING_NEEDS_HOST_MESSAGE,
+				summary: "Coding command needs an execution host",
+				result: { needsCodingHost: true, intent: request.kind },
+			});
+		case "intent":
+			return Promise.resolve({
+				comment: CODING_NEEDS_HOST_MESSAGE,
+				summary: "Unresolved intent",
+				result: { needsCodingHost: true },
+			});
 	}
 }
 
@@ -202,11 +249,13 @@ async function handleFailure(
 	if (jobError.retryable && state.attempt < input.maxAttempts) {
 		const nextAttempt = state.attempt + 1;
 		const until = runtime.now() + backoffForAttempt(state.attempt);
-		await safeUpdateProgress(
+		await deliverOutcome(
+			deps,
+			task,
+			runtime,
+			context,
 			progress,
-			input.request,
-			() => `PiG hit a temporary problem and will retry (attempt ${nextAttempt}/${input.maxAttempts}).`,
-			deps.logger,
+			`PiG hit a temporary problem and will retry (attempt ${nextAttempt}/${input.maxAttempts}).`,
 		);
 		await runtime.commit(async (tx) => {
 			const doc = await tx.doc(JobDoc, jobKey(task.id), null);
@@ -223,12 +272,10 @@ async function handleFailure(
 		return;
 	}
 
-	await safeUpdateProgress(
-		progress,
-		input.request,
-		() => `PiG could not complete this request: ${message}`,
-		deps.logger,
-	);
+	const failureText = `PiG could not complete this request: ${message}`;
+	if (shouldReportFailure(input.request)) {
+		await deliverOutcome(deps, task, runtime, context, progress, failureText);
+	}
 	await runtime.commit(async (tx) => {
 		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
 		doc.status = "failed";
@@ -270,15 +317,50 @@ async function runPhase(
 	}, context);
 
 	const jobDoc = await readJobDoc(deps.harness, task.id, context);
-	const progress = createProgress(deps, task, runtime, context, jobDoc.progressCommentId);
+	const progress = createProgress(deps, task, runtime, context, jobDoc);
 	let prepared: PreparedJob | null = null;
 	try {
 		prepared = await prepareJob(deps, task, progress);
-		const jobContext = buildContext(deps, task, runtime, context, prepared, progress, jobDoc);
-		const outcome = await runHandler(task.input.request, jobContext);
+		const requested = task.input.request;
+		let request = requested;
+		if (requested.kind === "intent") {
+			const resolution = await resolveIntentForJob({
+				models: deps.models,
+				logger: deps.logger,
+				repoConfig: prepared.repoConfig,
+				fallbackModel: deps.config.model ?? null,
+				fallbackThinking: deps.config.thinking ?? null,
+				appSlug: deps.config.appSlug,
+				repo: task.input.repo,
+				request: requested,
+				checkpoint: jobDoc.resolvedIntent,
+				now: () => runtime.now(),
+			});
+			request = resolution.request;
+			if (resolution.resolved) {
+				const intent = resolution.resolved;
+				await runtime.commit(async (tx) => {
+					const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+					doc.resolvedIntent = intent as unknown as JsonValue;
+					doc.updatedAt = runtime.now();
+					return undefined;
+				}, context);
+			}
+		}
+		const jobContext = buildContext(
+			deps,
+			task,
+			runtime,
+			context,
+			prepared,
+			progress,
+			jobDoc,
+			request,
+		);
+		const outcome = await runHandler(request, jobContext);
 		if (runtime.signal.aborted) return;
 		if (outcome.comment !== null) {
-			await progress.update(outcome.comment);
+			await deliverOutcome(deps, task, runtime, context, progress, outcome.comment);
 		}
 		const result: JobTaskResult = {
 			summary: outcome.summary,
@@ -316,7 +398,7 @@ async function abortPhase(
 	const input = task.input;
 	const jobDoc = await readJobDoc(deps.harness, task.id, context);
 	try {
-		const progress = createProgress(deps, task, runtime, context, jobDoc.progressCommentId);
+		const progress = createProgress(deps, task, runtime, context, jobDoc);
 		if (shouldReportFailure(input.request)) {
 			await progress.update("PiG cancelled this job.");
 		}

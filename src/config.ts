@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { parseModelGateway, type ModelGatewayConfig } from "./durable/model-gateway.ts";
+import { normalizePrivateKey } from "./github/private-key.ts";
 import { isLogLevel, type LogLevel } from "./logger.ts";
 
 export interface ConsoleSessionConfig {
@@ -19,10 +21,16 @@ export interface AppConfig {
 	workspaceRoot: string;
 	model: string | undefined;
 	thinking: string | undefined;
+	/** OpenAI-compatible endpoint declared by PIG_MODEL_GATEWAY, if any. */
+	modelGateway: ModelGatewayConfig | null;
 	tablePrefix: string;
 	jobTimeoutMs: number;
 	logLevel: LogLevel;
 	adminToken: string | undefined;
+	/** When non-empty, PiG acts only for these GitHub logins. */
+	allowedActors: string[];
+	/** When non-empty, PiG serves only these repositories; others are ignored. */
+	servedRepos: string[];
 	console: ConsoleSessionConfig | null;
 }
 
@@ -49,13 +57,13 @@ function readPositiveInteger(env: NodeJS.ProcessEnv, name: string, fallback: num
 function loadPrivateKey(env: NodeJS.ProcessEnv): string {
 	const inline = env.PIG_GITHUB_PRIVATE_KEY?.trim();
 	if (inline) {
-		return inline.replace(/\\n/g, "\n");
+		return normalizePrivateKey(inline.replace(/\\n/g, "\n"));
 	}
 	const path = env.PIG_GITHUB_PRIVATE_KEY_PATH?.trim();
 	if (!path) {
 		throw new Error("Set PIG_GITHUB_PRIVATE_KEY or PIG_GITHUB_PRIVATE_KEY_PATH");
 	}
-	return readFileSync(resolve(path), "utf8");
+	return normalizePrivateKey(readFileSync(resolve(path), "utf8"));
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -98,12 +106,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 		workspaceRoot,
 		model: env.PIG_MODEL?.trim() || undefined,
 		thinking: env.PIG_THINKING?.trim() || undefined,
+		modelGateway: parseModelGateway(env.PIG_MODEL_GATEWAY),
 		tablePrefix,
 		jobTimeoutMs: jobTimeoutMinutes * 60 * 1000,
 		logLevel: logLevelRaw,
 		adminToken: env.PIG_ADMIN_TOKEN?.trim() || undefined,
+		allowedActors: parseAllowedActors(env.PIG_ALLOWED_ACTORS),
+		servedRepos: parseServedRepos(env.PIG_REPOS),
 		console: loadConsoleSession(env),
 	};
+}
+
+export function parseAllowedActors(raw: string | undefined): string[] {
+	return (raw ?? "")
+		.split(",")
+		.map((login) => login.trim().toLowerCase())
+		.filter((login) => login !== "");
+}
+
+export function parseServedRepos(raw: string | undefined): string[] {
+	return (raw ?? "")
+		.split(",")
+		.map((repo) => repo.trim().toLowerCase())
+		.filter((repo) => repo.includes("/"));
 }
 
 function loadConsoleSession(env: NodeJS.ProcessEnv): ConsoleSessionConfig | null {

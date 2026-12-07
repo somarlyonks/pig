@@ -13,12 +13,20 @@
 			"new_sqlite_classes": ["RepoDurableObject"]
 		}
 	],
+	// Optional: serve the Worker from your own zone. A Custom Domain also creates
+	// the DNS record and certificate. Deployment-specific, so replace or remove.
+	// "routes": [{ "pattern": "pig.example.com", "custom_domain": true }],
+	// A deploy replaces every Worker var not listed here, so keep this block
+	// complete. These are the live values of the deployed Worker.
 	"vars": {
-		"PIG_APP_SLUG": "pig",
-		"PIG_TABLE_PREFIX": "pig_"
-		// Optional model selection for the full Cloudflare host:
-		// "PIG_MODEL": "anthropic/claude-sonnet-4-5",
+		"PIG_APP_SLUG": "yangs-pig",
+		"PIG_TABLE_PREFIX": "pig_",
+		"PIG_ALLOWED_ACTORS": "somarlyonks",
+		"PIG_RUNNER_TRANSPORT": "outbound",
+		"PIG_MODEL": "gateway/opendesign/deepseek-v4.1-flash"
 		// "PIG_THINKING": "high"
+		// The gateway declaration, including its apiKey, stays a secret:
+		// npx wrangler secret put PIG_MODEL_GATEWAY
 	},
 	"observability": {
 		"enabled": true

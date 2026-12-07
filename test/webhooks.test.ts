@@ -6,7 +6,6 @@ import type {
 } from "../src/webhooks/plan.ts";
 import type {
 	ControlJobRequest,
-	ReleaseJobRequest,
 	ReviewJobRequest,
 	WorkJobRequest,
 } from "../src/jobs/types.ts";
@@ -208,26 +207,14 @@ test("queues cancellation without touching jobs in the planner", () => {
 	assert.equal(plan.maxAttempts, 1);
 });
 
-test("rejects invalid commands through a visible notice", () => {
+test("defers an unrecognised command to intent resolution", () => {
 	const plan = admission(
 		planWebhook("issue_comment", issueCommentPayload({ body: "@pig release banana" }), "pig"),
 	);
-	assert.equal(plan.request.kind, "control");
-	assert.equal((plan.request as ControlJobRequest).action, "notice");
-	assert.match((plan.request as ControlJobRequest).message ?? "", /Unrecognized release target/);
-});
-
-test("parses release commands into chained release jobs", () => {
-	const plan = admission(
-		planWebhook("issue_comment", issueCommentPayload({ body: "@pig release minor --draft" }), "pig"),
-	);
-	assert.equal(plan.jobKind, "release");
+	assert.equal(plan.jobKind, "intent");
 	assert.equal(plan.chained, true);
-	const release = plan.request as ReleaseJobRequest;
-	assert.equal(release.kind, "release");
-	assert.equal(release.bump, "minor");
-	assert.equal(release.draft, true);
-	assert.equal(release.version, null);
+	assert.equal(plan.request.kind, "intent");
+	assert.equal(plan.request.kind === "intent" ? plan.request.text : null, "release banana");
 });
 
 test("handles inline review comments with file and line context", () => {
@@ -258,4 +245,98 @@ test("falls back to the review comment's pull request URL", () => {
 	);
 	assert.equal(plan.request.kind, "work");
 	assert.equal(plan.request.source.number, 5);
+});
+
+test("ignores commands from logins outside the allowlist", () => {
+	const mention = "@pig cancel";
+	const allowed = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: mention, login: "alice" }),
+		"pig",
+		Date.now(),
+		["alice"],
+	);
+	assert.equal(allowed.kind, "admit");
+
+	const blocked = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: mention, login: "mallory" }),
+		"pig",
+		Date.now(),
+		["alice"],
+	);
+	assert.deepEqual(blocked, { kind: "ignore", reason: "actor not allowed" });
+
+	const caseInsensitive = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: mention, login: "ALICE" }),
+		"pig",
+		Date.now(),
+		["alice"],
+	);
+	assert.equal(caseInsensitive.kind, "admit");
+
+	const unrestricted = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: mention, login: "mallory" }),
+		"pig",
+		Date.now(),
+		[],
+	);
+	assert.equal(unrestricted.kind, "admit");
+});
+
+test("ignores automatic reviews for authors outside the allowlist", () => {
+	const payload = {
+		action: "opened",
+		...REPOSITORY,
+		pull_request: {
+			number: 5,
+			title: "Add app",
+			head: { sha: "abc123" },
+			user: { login: "mallory", type: "User" },
+		},
+	};
+	assert.deepEqual(
+		planWebhook("pull_request", payload, "pig", Date.now(), ["alice"]),
+		{ kind: "ignore", reason: "actor not allowed" },
+	);
+	assert.equal(
+		planWebhook("pull_request", payload, "pig", Date.now(), ["alice", "mallory"]).kind,
+		"admit",
+	);
+});
+
+test("ignores a repository this instance does not serve", () => {
+	const served = ["acme/app"];
+	const mine = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: "@pig help" }),
+		"pig",
+		Date.now(),
+		[],
+		served,
+	);
+	assert.equal(mine.kind, "admit");
+
+	const other = planWebhook(
+		"issue_comment",
+		{ ...issueCommentPayload({ body: "@pig help" }), repository: { full_name: "acme/other" } },
+		"pig",
+		Date.now(),
+		[],
+		served,
+	);
+	assert.deepEqual(other, { kind: "ignore", reason: "repo not served" });
+
+	// no claim means every repository the installation covers
+	const unrestricted = planWebhook(
+		"issue_comment",
+		{ ...issueCommentPayload({ body: "@pig help" }), repository: { full_name: "acme/other" } },
+		"pig",
+		Date.now(),
+		[],
+		[],
+	);
+	assert.equal(unrestricted.kind, "admit");
 });

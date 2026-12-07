@@ -1,6 +1,8 @@
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { createModels, type Models, type MutableModels } from "@earendil-works/pi-ai/models";
+import type { Models, MutableModels } from "@earendil-works/pi-ai/models";
+import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ModelRef } from "@earendil-works/pi-durable";
+import { registerModelGateway, type ModelGatewayConfig } from "./model-gateway.ts";
 
 const THINKING_LEVELS: readonly ModelThinkingLevel[] = [
 	"off",
@@ -34,8 +36,14 @@ export function isThinkingLevel(value: string): value is ModelThinkingLevel {
 	return (THINKING_LEVELS as readonly string[]).includes(value);
 }
 
-export function createModelRuntime(): MutableModels {
-	return createModels();
+export function createModelRuntime(
+	gateway: ModelGatewayConfig | null = null,
+): MutableModels {
+	const models = builtinModels();
+	if (gateway) {
+		registerModelGateway(models, gateway);
+	}
+	return models;
 }
 
 function splitProvider(
@@ -122,7 +130,7 @@ function findModel(
 
 function availableSummary(available: readonly Model<Api>[]): string {
 	if (available.length === 0) {
-		return "No model providers have credentials configured. Set a provider API key (for example ANTHROPIC_API_KEY or OPENAI_API_KEY).";
+		return "No model providers have credentials configured. Set a provider API key (for example ANTHROPIC_API_KEY or OPENAI_API_KEY) or declare PIG_MODEL_GATEWAY.";
 	}
 	const labels = available.slice(0, 12).map(modelLabel).join(", ");
 	return `Available models: ${labels}${available.length > 12 ? ", …" : ""}.`;

@@ -95,7 +95,6 @@ interface FakeState {
 		comments: { path: string; line: number; side: string; body: string }[];
 		commit_id: string;
 	}[];
-	tags: { name: string; commit: { sha: string } }[];
 	pulls: {
 		number: number;
 		title: string;
@@ -105,9 +104,6 @@ interface FakeState {
 		user: { login: string };
 		labels: { name: string }[];
 	}[];
-	release: { html_url: string; tag_name: string } | null;
-	createdRefs: string[];
-	createdReleases: { tag_name: string; name: string; body: string; draft: boolean; prerelease: boolean }[];
 }
 
 function fakeOctokit(state: FakeState): Octokit {
@@ -143,52 +139,7 @@ function fakeOctokit(state: FakeState): Octokit {
 				if (state.permission === null) throw httpError(404);
 				return { data: { permission: state.permission } };
 			},
-			listTags: async () => ({ data: state.tags }),
-			getCommit: async () => ({
-				data: {
-					commit: {
-						committer: { date: new Date().toISOString() },
-						author: { date: new Date().toISOString() },
-					},
-				},
-			}),
 			getBranch: async () => ({ data: { commit: { sha: "head-sha" } } }),
-			getReleaseByTag: async () => {
-				if (!state.release) throw httpError(404);
-				return { data: state.release };
-			},
-			createRelease: async (parameters: {
-				tag_name: string;
-				name: string;
-				body: string;
-				draft: boolean;
-				prerelease: boolean;
-			}) => {
-				state.createdReleases.push(parameters);
-				const release = {
-					html_url: `https://github.com/acme/app/releases/tag/${parameters.tag_name}`,
-					tag_name: parameters.tag_name,
-				};
-				state.release = release;
-				return { data: release };
-			},
-		},
-		git: {
-			getRef: async (parameters: { ref: string }) => {
-				const tag = parameters.ref.replace(/^tags\//, "");
-				if (state.tags.some((entry) => entry.name === tag)) {
-					return { data: {} };
-				}
-				throw httpError(404);
-			},
-			createRef: async (parameters: { ref: string; sha: string }) => {
-				state.createdRefs.push(parameters.ref);
-				state.tags.push({
-					name: parameters.ref.replace(/^refs\/tags\//, ""),
-					commit: { sha: parameters.sha },
-				});
-				return { data: {} };
-			},
 		},
 		issues: {
 			get: async (parameters: { issue_number: number }) => {
@@ -309,6 +260,9 @@ function baseConfig(workspaceRoot: string): AppConfig {
 		jobTimeoutMs: 60_000,
 		logLevel: "error",
 		adminToken: undefined,
+		allowedActors: [],
+		servedRepos: [],
+		modelGateway: null,
 		console: null,
 	};
 }
@@ -377,11 +331,7 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 		files: [],
 		reviews: [],
 		reviewRequests: [],
-		tags: [],
 		pulls: [],
-		release: null,
-		createdRefs: [],
-		createdReleases: [],
 		createdIssues: [],
 		commentIssues: new Map(),
 	};
@@ -794,72 +744,6 @@ new file mode 100644
 	}
 });
 
-function releaseRequest(
-	version: string | null = null,
-	bump: "auto" | "major" | "minor" | "patch" = "minor",
-): JobRequest {
-	return {
-		kind: "release",
-		bump,
-		version,
-		draft: null,
-		prerelease: null,
-		origin: "github",
-		actor: "alice",
-		source: { type: "issue", number: 7, title: "An issue" },
-		trigger: {
-			commentId: 1003,
-			commentBody: "@pig release minor",
-			commentAuthor: "alice",
-			reviewComment: null,
-		},
-		receivedAt: Date.now(),
-	};
-}
-
-test("creates a release and reports an existing one", async () => {
-	const app = await setup();
-	const now = new Date().toISOString();
-	app.state.pulls = [
-		{
-			number: 10,
-			title: "feat: add batch endpoint",
-			merged_at: now,
-			updated_at: now,
-			base: { ref: "main" },
-			user: { login: "alice" },
-			labels: [],
-		},
-		{
-			number: 11,
-			title: "fix: avoid duplicate writes",
-			merged_at: now,
-			updated_at: now,
-			base: { ref: "main" },
-			user: { login: "bob" },
-			labels: [],
-		},
-	];
-	try {
-		const id = await app.run(releaseRequest());
-		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
-		assert.equal(record.state.outcome.status, "completed");
-		assert.equal(app.state.createdReleases.length, 1);
-		assert.equal(app.state.createdReleases[0]?.tag_name, "v0.1.0");
-		assert.match(app.state.createdReleases[0]?.body ?? "", /add batch endpoint/);
-		assert.match(app.state.createdReleases[0]?.body ?? "", /avoid duplicate writes/);
-		assert.match([...app.state.comments.values()].join("\n"), /released v0\.1\.0/);
-
-		const second = await app.run(releaseRequest("0.1.0"));
-		const secondRecord = await app.harness.waitForTask(second, BACKGROUND_CONTEXT);
-		assert.equal(secondRecord.state.outcome.status, "completed");
-		assert.equal(app.state.createdReleases.length, 1);
-		assert.match([...app.state.comments.values()].join("\n"), /already exists/);
-	} finally {
-		await app.close();
-	}
-});
-
 async function prepareRemote(root: string, withFeatureBranch: boolean): Promise<{
 	bare: string;
 	headSha: string;
@@ -1031,12 +915,12 @@ test("creates an anchor issue for a console work command without one", async () 
 	}
 });
 
-test("answers a console status command on the job instead of GitHub", async () => {
+test("answers a console control command on the job instead of GitHub", async () => {
 	const app = await setup();
 	try {
 		const id = await app.run({
 			kind: "control",
-			action: "status",
+			action: "help",
 			message: null,
 			origin: "console",
 			actor: "alice",
@@ -1052,9 +936,119 @@ test("answers a console status command on the job instead of GitHub", async () =
 		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
 		assert.equal(record.state.outcome?.status, "completed");
 		const doc = await app.harness.snapshot(JobDoc, String(id), BACKGROUND_CONTEXT);
-		assert.match(doc?.reply ?? "", /PiG status/);
+		assert.match(doc?.reply ?? "", /PiG — Pi-durable In GitHub/);
 		assert.equal(app.state.comments.size, 0);
 	} finally {
 		await app.close();
+	}
+});
+
+function intentRequest(text: string): JobRequest {
+	return {
+		kind: "intent",
+		origin: "github",
+		actor: "alice",
+		text,
+		source: { type: "pull_request", number: 5, title: "Add app" },
+		trigger: {
+			commentId: 1004,
+			commentBody: `@pig ${text}`,
+			commentAuthor: "alice",
+			reviewComment: null,
+		},
+		receivedAt: Date.now(),
+	};
+}
+
+test("resolves a natural-language mention into a reply instead of a code change", async () => {
+	const app = await setup({
+		responses: [
+			fauxAssistantMessage('{"intent":"reply","text":"Nothing is running right now."}'),
+		],
+	});
+	try {
+		const id = await app.run(intentRequest("what's going on?"));
+		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
+		assert.equal(record.state.outcome?.status, "completed");
+		const doc = await app.harness.snapshot(JobDoc, String(id), BACKGROUND_CONTEXT);
+		assert.deepEqual(doc?.resolvedIntent, { kind: "reply", text: "Nothing is running right now." });
+		assert.equal(doc?.summary, "Control command: notice");
+		assert.equal(app.state.pullRequests.length, 0, "no pull request for a question");
+		assert.match([...app.state.comments.values()].join("\n"), /Nothing is running right now/);
+	} finally {
+		await app.close();
+	}
+});
+
+test("never turns an unparseable classification into a code change", async () => {
+	const app = await setup({ responses: [fauxAssistantMessage("I think so?")] });
+	try {
+		const id = await app.run(intentRequest("looks good to me"));
+		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
+		assert.equal(record.state.outcome?.status, "completed");
+		assert.equal(app.state.pullRequests.length, 0);
+		const doc = await app.harness.snapshot(JobDoc, String(id), BACKGROUND_CONTEXT);
+		assert.equal((doc?.resolvedIntent as { kind?: string } | null)?.kind, "reply");
+		assert.match([...app.state.comments.values()].join("\n"), /could not tell what to do/);
+	} finally {
+		await app.close();
+	}
+});
+
+test("resolves a natural-language stop into cancellation", async () => {
+	const app = await setup({
+		responses: [fauxAssistantMessage('{"intent":"cancel"}')],
+	});
+	try {
+		const id = await app.run(intentRequest("please stop everything"));
+		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
+		assert.equal(record.state.outcome?.status, "completed");
+		assert.match([...app.state.comments.values()].join("\n"), /Cancellation requested/);
+	} finally {
+		await app.close();
+	}
+});
+
+test("an explicit review request reviews again at the same commit", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-rereview-"));
+	const { bare, headSha } = await prepareRemote(root, true);
+	const diff = `diff --git a/src/app.ts b/src/app.ts
+new file mode 100644
+--- /dev/null
++++ b/src/app.ts
+@@ -0,0 +1,1 @@
++export const value = 1;
+`;
+	const app = await setup({
+		remoteUrl: bare,
+		responses: [
+			fauxAssistantMessage('{"summary":"First look","verdict":"comment","findings":[]}'),
+			fauxAssistantMessage('{"summary":"Second look","verdict":"comment","findings":[]}'),
+		],
+	});
+	app.state.diff = diff;
+	app.state.files = [{ filename: "src/app.ts", status: "added", additions: 1, deletions: 0 }];
+	app.state.pullRequest = {
+		number: 5,
+		title: "Add app",
+		body: "Adds an app.",
+		state: "open",
+		merged: false,
+		user: { login: "alice" },
+		head: { sha: headSha, ref: "feature" },
+		base: { ref: "main" },
+	};
+	try {
+		const first = await app.run(reviewRequest());
+		const firstRecord = await app.harness.waitForTask(first, BACKGROUND_CONTEXT);
+		assert.equal(firstRecord.state.outcome?.status, "completed");
+		const second = await app.run(reviewRequest());
+		const record = await app.harness.waitForTask(second, BACKGROUND_CONTEXT);
+		assert.equal(record.state.outcome?.status, "completed");
+		// Asking again must produce a second review, not "already reviewed".
+		assert.equal(app.state.reviews.length, 2);
+	} finally {
+		await app.close();
+		rmSync(root, { recursive: true, force: true });
 	}
 });

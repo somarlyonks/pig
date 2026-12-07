@@ -29,7 +29,7 @@ import { ReviewTools, WorkTools } from "./tools.ts";
 export async function openPigApp(config: AppConfig, logger: Logger): Promise<PigApp> {
 	const clients = createGitHubClients(config, logger);
 	const configLoader = new RepoConfigLoader(30, logger);
-	const models = createModelRuntime();
+	const models = createModelRuntime(config.modelGateway);
 	const storage = await openNodeSqliteStorage(
 		config.databasePath,
 		config.tablePrefix === "" ? {} : { prefix: config.tablePrefix },
@@ -93,6 +93,8 @@ export async function openPigApp(config: AppConfig, logger: Logger): Promise<Pig
 					appSlug: config.appSlug,
 					logger,
 					task: jobTask,
+					allowedActors: config.allowedActors,
+		servedRepos: config.servedRepos,
 				},
 				input,
 			),
@@ -106,6 +108,8 @@ export async function openPigApp(config: AppConfig, logger: Logger): Promise<Pig
 					appSlug: config.appSlug,
 					logger,
 					task: jobTask,
+					allowedActors: config.allowedActors,
+		servedRepos: config.servedRepos,
 				},
 			}),
 		listJobs: (repo, limit) => listJobsForRepo(harness, JOB_TASK_NAME, repo, limit),
