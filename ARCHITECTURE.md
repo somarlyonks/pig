@@ -246,10 +246,10 @@ PiG has one durable job model and two hosts.
 - Authenticates callers with `PIG_RUNNER_TOKEN`.
 - Creates one checkout per job attempt under a persistent workspace root and reuses it for the same attempt.
 - Implements file read/write/edit/list, shell execution, changed paths, workflow reverts, commit, push, reset, and cleanup.
-- Uses one of two declared transports. `inbound` listens on a port and PiG calls it. `outbound` opens no port: the runner polls the Worker, which routes the poll to the repository's Durable Object, executes the operation, and posts the result back. An outbound runner needs no tunnel and exposes no endpoint, at the cost of one round trip per call.
+- Uses one of two declared transports. `inbound` listens on a port and PiG calls it. `outbound` opens no port: the runner connects one Hibernating WebSocket per repository (`GET /api/runner/connect?repo=...`) to the Worker, which routes it to the repository's Durable Object; the DO pushes calls over the open socket, and the runner executes the operation and posts the result back via `POST /api/runner/complete`. An outbound runner needs no tunnel and exposes no endpoint.
 - An outbound call is recorded before it is handed over, together with the moment it was handed over. A call already handed out is never dispatched again, because write, commit, and push are not idempotent; an instance that inherits such a call drops it and reports the unknown outcome instead of repeating the work. The re-run phase creates its own call against its own checkout.
 - The runner reports a finished call until PiG accepts the report, for about as long as the attempt is willing to wait. It never re-runs the operation to recover a lost report: the operation already happened, so an unreported result ends the attempt instead.
-- A polling request waits for this instance to record a call instead of re-checking on a timer, so an idle runner costs the Durable Object nothing.
+- Idle outbound runner sockets use Cloudflare's WebSocket Hibernation API with `setWebSocketAutoResponse("ping", "pong")`, so an idle repository Durable Object hibernates at zero duration cost while staying ready for instant push delivery. Legacy `POST /api/runner/poll` remains accepted for rolling upgrades.
 - Receives short-lived GitHub installation tokens for clone/push; it never receives model provider keys or the App private key.
 - Treat it as an execution host with the same trust level as the Node host's agent tools. Isolate it from unrelated secrets and data.
 
@@ -295,7 +295,8 @@ PiG serves two external entry channels from one Cloudflare Worker + Durable Obje
 - **Per-account `IlinkDurableObject`**: shares the Worker's model runtime (`builtinModels()` + `PIG_MODEL_GATEWAY`), SQLite prefix opener, and serialized `AlarmScheduler` via `src/cloudflare/do-host.ts`. It stores bot credentials, the `get_updates_buf` cursor, per-sender `context_token`, message deduplication records, continuing ownerless `pi-durable` conversations, and `ilink.turn` tasks.
 - **Dual-mode outbound delivery**:
   - When `PIG_ILINK_RELAY_URL` is configured, the DO pushes replies directly to the relay over signed HTTPS (`RelaySender`).
-  - When `PIG_ILINK_RELAY_URL` is omitted, the DO holds replies in a zero-spin `OutboxBridge` and the relay polls `/api/ilink/<account>/outbox/poll` + `/outbox/ack`, requiring no inbound port or TLS certificate on the relay host.
+  - When `PIG_ILINK_RELAY_URL` is omitted, the DO holds replies in `OutboxBridge` and the relay polls `/api/ilink/<account>/outbox/poll` + `/outbox/ack` **on demand** only while turns are active (and sleeps locally during retry backoffs), requiring no inbound port or TLS certificate on the relay host while letting an idle `IlinkDurableObject` hibernate completely.
+  - While credentials are active, the relay does not periodically poll `/state` or commit empty `getupdates` cursor advances to the DO; it keeps empty-poll cursor progress in memory until real messages arrive (or refreshes on startup, `SIGHUP`, session expiry, or cursor mismatch).
 - **Optional R2 media bridge**: when `ILINK_MEDIA` (R2Bucket) is bound, signed `PUT/GET /api/ilink/<account>/media/<key>` routes handle decrypted media directly at the Worker edge without loading binaries into DO memory.
 
 ### 8.2 iLink invariants and cross-channel GitHub tools

@@ -25,14 +25,20 @@ import { AlarmScheduler, RECOVERY_ALARM_MS, openDoStorage, seedProviderEnv } fro
 import type { CloudflareEnv } from "./env.ts";
 import { createConsoleLogger } from "./logger.ts";
 
+const RUNNER_WS_TAG = "runner";
+const WS_READY_STATE_OPEN = 1;
+
 export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 	#runtime: DurableRuntime | null = null;
 	#runnerBridge: RunnerBridge | null = null;
 	#alarms: AlarmScheduler;
+	#dispatchQueue: Promise<void> = Promise.resolve();
 
 	constructor(ctx: DurableObjectState, env: CloudflareEnv) {
 		super(ctx, env);
 		this.#alarms = new AlarmScheduler(ctx.storage, "PiG", RECOVERY_ALARM_MS);
+		// Answer keepalive pings at the Cloudflare edge without waking the DO.
+		this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
 		void ctx.blockConcurrencyWhile(() => this.#initialize());
 	}
 
@@ -95,6 +101,9 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				if (!call || !doc) return null;
 				await writeCall({ ...doc, deliveredAt: Date.now() });
 				return call;
+			},
+			onCallPersisted: () => {
+				void this.#dispatchPendingToWebSocket();
 			},
 		});
 		const runner: RunnerTransport | null =
@@ -169,15 +178,98 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		return this.#runtime;
 	}
 
+	#openRunnerSockets(): WebSocket[] {
+		return this.ctx
+			.getWebSockets(RUNNER_WS_TAG)
+			.filter((socket) => socket.readyState === WS_READY_STATE_OPEN);
+	}
+
+	#dispatchPendingToWebSocket(): Promise<void> {
+		const run = async () => {
+			const bridge = this.#runnerBridge;
+			if (!bridge) return;
+			const sockets = this.#openRunnerSockets();
+			const target = sockets[sockets.length - 1];
+			if (!target) return;
+			const call = await bridge.poll();
+			if (!call) return;
+			try {
+				target.send(JSON.stringify({ type: "call", call }));
+			} catch (error) {
+				console.warn("Could not push runner call over WebSocket", {
+					callId: call.id,
+					operation: call.operation,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				try {
+					target.close(1011, "send failed");
+				} catch {
+					// ignore
+				}
+			}
+		};
+		const next = this.#dispatchQueue.then(run, run);
+		this.#dispatchQueue = next.catch(() => {});
+		return next;
+	}
+
 	override async alarm(): Promise<void> {
 		await this.#alarms.setAt(await this.#requireRuntime().nextAlarm(Date.now()));
 		this.#requireRuntime().resume();
+	}
+
+	override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+		if (message === "ping") {
+			ws.send("pong");
+		}
+	}
+
+	override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+		try {
+			ws.close(code, reason);
+		} catch {
+			// already closed
+		}
+	}
+
+	override async webSocketError(ws: WebSocket): Promise<void> {
+		try {
+			ws.close(1011, "error");
+		} catch {
+			// already closed
+		}
 	}
 
 	override async fetch(request: Request): Promise<Response> {
 		const runtime = this.#requireRuntime();
 		const url = new URL(request.url);
 		try {
+			if (request.method === "GET" && url.pathname === "/runner/connect") {
+				if (!this.#runnerBridge) {
+					return Response.json(
+						{ error: "this PiG does not accept an outbound runner" },
+						{ status: 404 },
+					);
+				}
+				if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+					return Response.json({ error: "expected WebSocket upgrade" }, { status: 426 });
+				}
+				const pair = new WebSocketPair();
+				const client = pair[0];
+				const server = pair[1];
+				const previous = this.ctx.getWebSockets(RUNNER_WS_TAG);
+				this.ctx.acceptWebSocket(server, [RUNNER_WS_TAG]);
+				for (const old of previous) {
+					if (old === server) continue;
+					try {
+						old.close(1000, "superseded");
+					} catch {
+						// ignore
+					}
+				}
+				void this.#dispatchPendingToWebSocket();
+				return new Response(null, { status: 101, webSocket: client });
+			}
 			if (request.method === "POST" && url.pathname === "/admit") {
 				const input = (await request.json()) as {
 					event: string;

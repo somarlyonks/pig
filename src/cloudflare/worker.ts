@@ -67,8 +67,8 @@ async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Resp
 }
 
 /**
- * The outbound runner polls the Worker because a Durable Object has no address
- * of its own; the repository in the body decides which one receives the call.
+ * The outbound runner connects to or polls the Worker because a Durable Object
+ * has no address of its own; the repository decides which DO receives the call.
  */
 async function handleRunner(request: Request, env: CloudflareEnv, path: string): Promise<Response> {
 	const expected = env.PIG_RUNNER_TOKEN?.trim();
@@ -85,6 +85,21 @@ async function handleRunner(request: Request, env: CloudflareEnv, path: string):
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify(body),
 	});
+}
+
+async function handleRunnerConnect(request: Request, env: CloudflareEnv, url: URL): Promise<Response> {
+	const expected = env.PIG_RUNNER_TOKEN?.trim();
+	if (!expected) return json({ error: "no runner is configured" }, 404);
+	const authorization = request.headers.get("authorization") ?? "";
+	if (!authorization.startsWith("Bearer ") || !tokenEquals(authorization.slice(7).trim(), expected)) {
+		return json({ error: "unauthorized" }, 401);
+	}
+	if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+		return json({ error: "expected WebSocket upgrade" }, 426);
+	}
+	const repo = url.searchParams.get("repo")?.trim() ?? "";
+	if (!repo.includes("/")) return json({ error: "repo query parameter is required" }, 400);
+	return stubFor(env, repo).fetch(new Request("https://pig-do/runner/connect", request));
 }
 
 async function handleDispatch(request: Request, env: CloudflareEnv): Promise<Response> {
@@ -162,6 +177,12 @@ const worker: ExportedHandler<CloudflareEnv> = {
 					worker: { name: "PiG", version: "cloudflare" },
 					capabilities: PIG_CAPABILITIES,
 				});
+			}
+			if (url.pathname === "/api/runner/connect") {
+				if (request.method !== "GET") {
+					return json({ error: "method not allowed" }, 405);
+				}
+				return await handleRunnerConnect(request, env, url);
 			}
 			if (url.pathname === "/api/runner/poll" || url.pathname === "/api/runner/complete") {
 				if (request.method !== "POST") {

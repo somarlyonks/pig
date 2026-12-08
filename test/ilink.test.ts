@@ -1266,3 +1266,254 @@ test("WeChat chat uses DeepSeek web_search and web_fetch tools", async () => {
 		await runtime.shutdown();
 	}
 });
+
+test("idle outbound relay sends zero outbox/state/cursor DO calls and wakes on demand", async () => {
+	const secret = "idle-hibernation-secret";
+	const operations: string[] = [];
+	const sentToWechat: string[] = [];
+	let releaseMessage = false;
+	let emptyPolls = 0;
+
+	const mockIlink = await startNodeServer(async (req, res) => {
+		const url = new URL(req.url ?? "/", "http://127.0.0.1");
+		const rawBody = await readNodeBody(req);
+		const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+
+		if (url.pathname === "/ilink/bot/getupdates") {
+			res.writeHead(200, { "content-type": "application/json" });
+			if (releaseMessage) {
+				releaseMessage = false;
+				res.end(
+					JSON.stringify({
+						ret: 0,
+						get_updates_buf: "cursor-after-msg",
+						msgs: [
+							{
+								message_id: 999,
+								from_user_id: "owner@im.wechat",
+								context_token: "ctx-idle",
+								create_time_ms: Date.now(),
+								message_type: IlinkMessageType.user,
+								item_list: [{ type: IlinkItemType.text, text_item: { text: "醒了吗" } }],
+							},
+						],
+					}),
+				);
+				return;
+			}
+			emptyPolls += 1;
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			// Even if iLink rotates get_updates_buf on every empty poll, the DO must stay asleep.
+			res.end(
+				JSON.stringify({
+					ret: 0,
+					get_updates_buf: `empty-cursor-${emptyPolls}`,
+					msgs: [],
+				}),
+			);
+			return;
+		}
+		if (url.pathname === "/ilink/bot/getconfig") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ ret: 0, typing_ticket: "tt-idle" }));
+			return;
+		}
+		if (url.pathname === "/ilink/bot/sendtyping") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ ret: 0 }));
+			return;
+		}
+		if (url.pathname === "/ilink/bot/sendmessage") {
+			const msg = body.msg as { item_list: Array<{ text_item: { text: string } }> };
+			sentToWechat.push(msg.item_list[0]?.text_item.text ?? "");
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ ret: 0 }));
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+
+	const outbox = new OutboxBridge({ textTimeoutMs: 5_000, typingTimeoutMs: 2_000 });
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	faux.setResponses([fauxAssistantMessage("醒了，随时待命。")]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender: new OutboundRelaySender(outbox),
+		outbox,
+		config: {
+			modelSpec: "faux/faux-1",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: null,
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 3,
+		},
+		logger: silentLogger(),
+		retryDelayMs: () => 20,
+	});
+
+	await runtime.setCredentials({
+		botToken: "tok-idle",
+		baseUrl: mockIlink.url,
+		botId: "bot-idle@im.bot",
+		ownerUserId: "owner@im.wechat",
+	});
+
+	const mockWorker = await startNodeServer(async (req, res) => {
+		const url = new URL(req.url ?? "/", mockWorker.url);
+		const rawBody = await readNodeBody(req);
+		const webRequest = new Request(url, {
+			method: req.method ?? "GET",
+			headers: Object.entries(req.headers).flatMap(([k, v]) =>
+				v === undefined ? [] : Array.isArray(v) ? v.map((item) => [k, item] as [string, string]) : [[k, v] as [string, string]],
+			),
+			...(req.method === "GET" || req.method === "HEAD" ? {} : { body: rawBody }),
+		});
+		const response = await routeIlinkRequest(webRequest, url, {
+			secret,
+			adminToken: undefined,
+			now: () => Date.now(),
+			forward: (_account, operation, forward) => {
+				operations.push(operation);
+				return handleIlinkDoRequest(ilinkDoRequest(operation, forward), runtime);
+			},
+		});
+		const text = await response.text();
+		res.writeHead(response.status, { "content-type": "application/json" });
+		res.end(text);
+	});
+
+	const relay = await startRelay({
+		port: null,
+		secret,
+		worker: new IlinkWorkerClient({ workerUrl: mockWorker.url, secret, account: "default" }),
+		logger: silentLogger(),
+		minEmptyPollMs: 0,
+		outboxWaitMs: 2_000,
+	});
+
+	try {
+		// Let several empty getupdates polls with rotating cursors complete while idle.
+		await waitUntil(() => emptyPolls >= 4);
+		assert.deepEqual(operations, ["state"]);
+
+		// Now deliver a real message: outbox polling wakes on demand and commits the cursor cleanly.
+		releaseMessage = true;
+		await waitUntil(() => sentToWechat.length === 1);
+		assert.equal(sentToWechat[0], "醒了，随时待命。");
+		await waitUntil(async () => (await runtime.activeTurns()) === 0);
+		assert.equal((await runtime.relayState()).cursor, "cursor-after-msg");
+
+		// Wait briefly for the final outbox/poll to observe activeTurns=0, then verify silence.
+		await new Promise((resolve) => setTimeout(resolve, 120));
+		const opsAfterIdle = operations.length;
+		const emptyBefore = emptyPolls;
+		await waitUntil(() => emptyPolls >= emptyBefore + 4);
+		assert.equal(operations.length, opsAfterIdle);
+	} finally {
+		await relay.close();
+		await runtime.shutdown();
+		await mockWorker.close();
+		await mockIlink.close();
+	}
+});
+
+test("outbox/poll returns immediately when idle or when all turns are sleeping in retry backoff", async () => {
+	const outbox = new OutboxBridge({ textTimeoutMs: 5_000, typingTimeoutMs: 2_000 });
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	faux.setResponses([fauxAssistantMessage("稍后重试这条回复")]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender: new OutboundRelaySender(outbox),
+		outbox,
+		config: {
+			modelSpec: "faux/faux-1",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 3,
+		},
+		logger: silentLogger(),
+		retryDelayMs: () => 15_000,
+	});
+
+	try {
+		// 1. Idle poll returns immediately instead of holding the DO open for waitMs.
+		const idleStart = Date.now();
+		const idleRes = await handleIlinkDoRequest(
+			ilinkDoRequest("outbox/poll", { method: "POST", body: JSON.stringify({ waitMs: 10_000 }) }),
+			runtime,
+		);
+		assert.equal(idleRes.status, 200);
+		assert.ok(Date.now() - idleStart < 1_000);
+		const idleBody = (await idleRes.json()) as {
+			item: unknown;
+			activeTurns: number;
+			nextWakeAt: number | null;
+		};
+		assert.equal(idleBody.item, null);
+		assert.equal(idleBody.activeTurns, 0);
+		assert.equal(idleBody.nextWakeAt, null);
+
+		// 2. Admit a message, fail delivery once so the turn enters sleeping backoff.
+		await runtime.admitUpdates({
+			cursor: "",
+			nextCursor: "c1",
+			messages: [makeMessage({ messageId: "sleep-1", text: "你好" })],
+		});
+
+		// Drain typing (if queued) and then fail the text item so deliverPhase sleeps for 15s.
+		let failedText = false;
+		while (!failedText) {
+			const res = await handleIlinkDoRequest(
+				ilinkDoRequest("outbox/poll", { method: "POST", body: JSON.stringify({ waitMs: 3_000 }) }),
+				runtime,
+			);
+			const poll = (await res.json()) as {
+				item: { id: string; kind: "text" | "typing" } | null;
+			};
+			assert(poll.item);
+			const error = poll.item.kind === "text" ? "transient relay error" : null;
+			if (poll.item.kind === "text") failedText = true;
+			await handleIlinkDoRequest(
+				ilinkDoRequest("outbox/ack", {
+					method: "POST",
+					body: JSON.stringify({ id: poll.item.id, error, retryable: true }),
+				}),
+				runtime,
+			);
+		}
+
+		// Poll again: must return immediately with nextWakeAt rather than holding for 10s.
+		const sleepStart = Date.now();
+		const sleepRes = await handleIlinkDoRequest(
+			ilinkDoRequest("outbox/poll", { method: "POST", body: JSON.stringify({ waitMs: 10_000 }) }),
+			runtime,
+		);
+		assert.equal(sleepRes.status, 200);
+		assert.ok(Date.now() - sleepStart < 1_000);
+		const sleepBody = (await sleepRes.json()) as {
+			item: unknown;
+			activeTurns: number;
+			nextWakeAt: number | null;
+		};
+		assert.equal(sleepBody.item, null);
+		assert.equal(sleepBody.activeTurns, 1);
+		assert.equal(typeof sleepBody.nextWakeAt, "number");
+		assert.ok((sleepBody.nextWakeAt ?? 0) > Date.now());
+	} finally {
+		await runtime.shutdown();
+	}
+});

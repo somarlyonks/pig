@@ -60,6 +60,14 @@ async function main(): Promise<void> {
 	};
 	process.on("SIGINT", () => void shutdown());
 	process.on("SIGTERM", () => void shutdown());
+	process.on("SIGHUP", () => {
+		logger.info("Reloading iLink relay state on SIGHUP");
+		void relay.refreshState().catch((error) => {
+			logger.warn("Could not reload iLink relay state", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
+	});
 }
 
 main().catch((error) => {

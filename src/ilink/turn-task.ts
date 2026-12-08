@@ -64,6 +64,7 @@ export interface IlinkTurnDeps {
 	maxAnswerAttempts: number;
 	maxDeliveryAttempts: number;
 	retryDelayMs: (attempt: number) => number;
+	onStateChange?: () => void;
 }
 
 export type IlinkTurnTask = Task<IlinkTurnInput, IlinkTurnCheckpoint, IlinkTurnResult, object>;
@@ -410,6 +411,7 @@ async function answerPhase(
 					checkpoint: { phase: "answer", previousTaskId: null, attempt: state.attempt + 1 },
 				};
 			}, context);
+			deps.onStateChange?.();
 			return;
 		}
 		answer = "抱歉，PiG 处理这条消息时出错了，请稍后再试。";
@@ -457,6 +459,7 @@ async function failDelivery(
 				checkpoint: { phase: "deliver", attempt: attempt + 1 },
 			};
 		}, context);
+		deps.onStateChange?.();
 		return;
 	}
 	await runtime.commit(async (tx) => {
@@ -466,6 +469,7 @@ async function failDelivery(
 		doc.updatedAt = runtime.now();
 		return { status: "terminal", outcome: { status: "failed", error: { message } } };
 	}, context);
+	deps.onStateChange?.();
 }
 
 async function deliverPhase(
@@ -511,9 +515,11 @@ async function deliverPhase(
 		turn.updatedAt = runtime.now();
 		return { status: "terminal", outcome: { status: "completed", result: { chunks: chunks.length } } };
 	}, context);
+	deps.onStateChange?.();
 }
 
 async function abortTurn(
+	deps: IlinkTurnDeps,
 	runtime: Runtime,
 	task: RunningTask<IlinkTurnInput, IlinkTurnCheckpoint, IlinkTurnResult>,
 	context: Context,
@@ -525,6 +531,7 @@ async function abortTurn(
 		doc.updatedAt = runtime.now();
 		return { status: "terminal", outcome: { status: "aborted", reason: "cancelled" } };
 	}, context);
+	deps.onStateChange?.();
 }
 
 /**
@@ -540,6 +547,6 @@ export function createIlinkTurnTask(deps: IlinkTurnDeps): IlinkTurnTask {
 			answer: (task, runtime, context) => answerPhase(deps, task, runtime, context),
 			deliver: (task, runtime, context) => deliverPhase(deps, task, runtime, context),
 		},
-		abort: (task, runtime, context) => abortTurn(runtime, task, context),
+		abort: (task, runtime, context) => abortTurn(deps, runtime, task, context),
 	});
 }

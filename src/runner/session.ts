@@ -6,6 +6,19 @@ import {
 	type RunnerConfig,
 } from "./operations.ts";
 
+export interface RunnerSocket {
+	readonly readyState: number;
+	send(data: string): void;
+	close(code?: number, reason?: string): void;
+	addEventListener(type: "open", listener: () => void): void;
+	addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+	addEventListener(
+		type: "close",
+		listener: (event: { code?: number; reason?: string }) => void,
+	): void;
+	addEventListener(type: "error", listener: (event: unknown) => void): void;
+}
+
 export interface RunnerSessionOptions {
 	pigUrl: string;
 	token: string;
@@ -14,8 +27,10 @@ export interface RunnerSessionOptions {
 	logger: Logger;
 	signal: AbortSignal;
 	fetch?: typeof fetch;
+	connectWebSocket?: (url: string, headers: Record<string, string>) => RunnerSocket;
 	sleep?: (ms: number) => Promise<void>;
-	waitMs?: number;
+	pingIntervalMs?: number;
+	pongTimeoutMs?: number;
 	remoteUrlForRepo?: (repo: string) => string;
 }
 
@@ -27,8 +42,12 @@ interface RunnerCall {
 	args: Record<string, unknown>;
 }
 
+const WS_OPEN = 1;
 const MAX_BACKOFF_MS = 30_000;
 const COMPLETE_RETRY_MS = 120_000;
+const DEFAULT_PING_INTERVAL_MS = 55_000;
+const DEFAULT_PONG_TIMEOUT_MS = 15_000;
+const SUPERSEDED_BACKOFF_MS = 5_000;
 
 /**
  * Reports a finished call. The operation already ran, so retrying the operation
@@ -51,19 +70,79 @@ export async function reportCompletion(
 	}
 }
 
-function describe(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
+export function runnerWebSocketUrl(pigUrl: string, repo: string): string {
+	const url = new URL(pigUrl.endsWith("/") ? pigUrl : `${pigUrl}/`);
+	if (url.protocol === "https:") url.protocol = "wss:";
+	else if (url.protocol === "http:") url.protocol = "ws:";
+	else throw new Error(`Unsupported PiG URL protocol for WebSocket: ${url.protocol}`);
+	const target = new URL("api/runner/connect", url);
+	target.searchParams.set("repo", repo);
+	return target.toString();
 }
 
-async function readJson(response: Response): Promise<Record<string, unknown> | null> {
+function defaultConnectWebSocket(url: string, headers: Record<string, string>): RunnerSocket {
+	return new WebSocket(url, { headers }) as unknown as RunnerSocket;
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+	return new Promise((resolve) => {
+		if (signal.aborted) {
+			resolve();
+			return;
+		}
+		const timer = setTimeout(done, ms);
+		function done() {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", done);
+			resolve();
+		}
+		signal.addEventListener("abort", done, { once: true });
+	});
+}
+
+function describe(error: unknown): string {
+	if (error instanceof Error) return error.message;
+	if (typeof error === "object" && error !== null && "message" in error) {
+		return String((error as { message: unknown }).message);
+	}
+	return String(error);
+}
+
+function decodeMessage(data: unknown): string | null {
+	if (typeof data === "string") return data;
+	if (data instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(data));
+	if (ArrayBuffer.isView(data)) {
+		return new TextDecoder().decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+	}
+	return null;
+}
+
+function parseCallEnvelope(text: string, repo: string): RunnerCall | null {
+	let parsed: unknown;
 	try {
-		const value = (await response.json()) as unknown;
-		return typeof value === "object" && value !== null && !Array.isArray(value)
-			? (value as Record<string, unknown>)
-			: null;
+		parsed = JSON.parse(text);
 	} catch {
 		return null;
 	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+	const envelope = parsed as Record<string, unknown>;
+	if (envelope.type !== "call") return null;
+	const raw = envelope.call;
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+	const record = raw as Record<string, unknown>;
+	const id = typeof record.id === "string" ? record.id : "";
+	const operation = typeof record.operation === "string" ? record.operation : "";
+	if (id === "" || operation === "") return null;
+	return {
+		id,
+		repo,
+		operation,
+		args:
+			typeof record.args === "object" && record.args !== null && !Array.isArray(record.args)
+				? (record.args as Record<string, unknown>)
+				: {},
+		...(typeof record.workspaceId === "string" ? { workspaceId: record.workspaceId } : {}),
+	};
 }
 
 async function executeCall(config: RunnerConfig, call: RunnerCall): Promise<unknown> {
@@ -77,114 +156,194 @@ async function executeCall(config: RunnerConfig, call: RunnerCall): Promise<unkn
 }
 
 /**
- * Outbound transport: the runner polls PiG and answers. Nothing listens on the
- * machine, so there is no endpoint to scan, probe, or brute-force, and no
- * tunnel is needed for a laptop behind NAT.
- *
- * A Durable Object has no address of its own, so the runner polls the Worker,
- * which routes the poll to the Durable Object that owns that repository.
+ * Outbound transport: the runner keeps one Hibernating WebSocket open per
+ * repository so idle Durable Objects hibernate at zero duration cost, executes
+ * pushed calls locally, and reports results over `POST /api/runner/complete`.
  */
 export async function runRunnerSession(options: RunnerSessionOptions): Promise<void> {
 	const fetchImpl = options.fetch ?? fetch;
-	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+	const connectWebSocket = options.connectWebSocket ?? defaultConnectWebSocket;
+	const sleep = options.sleep ?? ((ms: number) => sleepAbortable(ms, options.signal));
+	const pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
+	const pongTimeoutMs = options.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
 	const baseUrl = options.pigUrl.replace(/\/+$/, "");
 	const config: RunnerConfig = {
 		workspaceRoot: options.workspaceRoot,
 		...(options.remoteUrlForRepo ? { remoteUrlForRepo: options.remoteUrlForRepo } : {}),
 	};
-	const headers = {
-		authorization: `Bearer ${options.token}`,
+	const authHeader = `Bearer ${options.token}`;
+	const postHeaders = {
+		authorization: authHeader,
 		"content-type": "application/json",
 	};
-	let backoff = 1_000;
-	let index = 0;
 
 	options.logger.info("Runner session started", {
 		pigUrl: baseUrl,
 		repos: options.repos.length,
-		transport: "outbound",
+		transport: "outbound-ws",
 	});
 
-	while (!options.signal.aborted) {
-		const repo = options.repos[index % options.repos.length];
-		index += 1;
-		if (!repo) return;
+	async function handleCall(call: RunnerCall): Promise<void> {
+		let result: unknown = null;
+		let error: string | null = null;
 		try {
-			const response = await fetchImpl(`${baseUrl}/api/runner/poll`, {
+			result = await executeCall(config, call);
+		} catch (caught) {
+			error = describe(caught);
+			options.logger.warn("Runner operation failed", {
+				repo: call.repo,
+				operation: call.operation,
+				workspaceId: call.workspaceId,
+				error,
+			});
+		}
+		const reported = await reportCompletion(async () => {
+			const response = await fetchImpl(`${baseUrl}/api/runner/complete`, {
 				method: "POST",
-				headers,
-				body: JSON.stringify({ repo, waitMs: options.waitMs ?? 20_000 }),
+				headers: postHeaders,
+				body: JSON.stringify({ repo: call.repo, callId: call.id, result, error }),
 				signal: options.signal,
 			});
-			if (response.status === 401 || response.status === 403) {
-				options.logger.warn("Runner session rejected; check PIG_RUNNER_TOKEN", {
-					status: response.status,
-				});
-				return;
-			}
-			if (!response.ok) throw new Error(`poll failed: ${response.status}`);
-			const body = await readJson(response);
-			const raw = body?.call;
-			if (typeof raw !== "object" || raw === null) {
-				backoff = 1_000;
-				continue;
-			}
-			const record = raw as Record<string, unknown>;
-			const call: RunnerCall = {
-				id: String(record.id ?? ""),
-				repo,
-				operation: String(record.operation ?? ""),
-				args:
-					typeof record.args === "object" && record.args !== null
-						? (record.args as Record<string, unknown>)
-						: {},
-				...(typeof record.workspaceId === "string"
-					? { workspaceId: record.workspaceId }
-					: {}),
-			};
-			if (call.id === "" || call.operation === "") continue;
-
-			let result: unknown = null;
-			let error: string | null = null;
-			try {
-				result = await executeCall(config, call);
-			} catch (caught) {
-				error = describe(caught);
-				options.logger.warn("Runner operation failed", {
-					operation: call.operation,
-					workspaceId: call.workspaceId,
-					error,
-				});
-			}
-			const reported = await reportCompletion(async () => {
-				const response = await fetchImpl(`${baseUrl}/api/runner/complete`, {
-					method: "POST",
-					headers,
-					body: JSON.stringify({ repo, callId: call.id, result, error }),
-					signal: options.signal,
-				});
-				if (!response.ok) throw new Error(`complete failed: ${response.status}`);
+			if (!response.ok) throw new Error(`complete failed: ${response.status}`);
+		});
+		if (!reported) {
+			// The work is done but PiG never learned the outcome. Re-running it
+			// would repeat a commit or a push, so stop and let the attempt time out.
+			options.logger.error("Could not report a finished runner call", {
+				repo: call.repo,
+				callId: call.id,
+				operation: call.operation,
 			});
-			if (!reported) {
-				// The work is done but PiG never learned the outcome. Re-running it
-				// would repeat a commit or a push, so stop and let the attempt time out.
-				options.logger.error("Could not report a finished runner call", {
-					callId: call.id,
-					operation: call.operation,
-				});
-				await sleep(backoff);
-				backoff = Math.min(MAX_BACKOFF_MS, backoff * 2);
-				continue;
-			}
-			backoff = 1_000;
-		} catch (error) {
-			if (options.signal.aborted) return;
-			options.logger.warn("Runner session error; retrying", {
-				error: describe(error),
-				retryInMs: backoff,
-			});
-			await sleep(backoff);
-			backoff = Math.min(MAX_BACKOFF_MS, backoff * 2);
 		}
 	}
+
+	async function runRepoSocket(repo: string): Promise<void> {
+		const wsUrl = runnerWebSocketUrl(baseUrl, repo);
+		let backoff = 1_000;
+		let execChain: Promise<void> = Promise.resolve();
+
+		while (!options.signal.aborted) {
+			let opened = false;
+			let closeReason = "";
+			let lastError: string | null = null;
+
+			try {
+				await new Promise<void>((resolve) => {
+					const socket = connectWebSocket(wsUrl, { authorization: authHeader });
+					let settled = false;
+					let pingTimer: ReturnType<typeof setInterval> | null = null;
+					let pongTimer: ReturnType<typeof setTimeout> | null = null;
+
+					const clearTimers = () => {
+						if (pingTimer !== null) {
+							clearInterval(pingTimer);
+							pingTimer = null;
+						}
+						if (pongTimer !== null) {
+							clearTimeout(pongTimer);
+							pongTimer = null;
+						}
+					};
+
+					const finish = () => {
+						if (settled) return;
+						settled = true;
+						clearTimers();
+						options.signal.removeEventListener("abort", onAbort);
+						resolve();
+					};
+
+					const onAbort = () => {
+						try {
+							socket.close(1000, "shutdown");
+						} catch {
+							// ignore
+						}
+						finish();
+					};
+
+					options.signal.addEventListener("abort", onAbort, { once: true });
+
+					socket.addEventListener("open", () => {
+						opened = true;
+						backoff = 1_000;
+						options.logger.info("Runner WebSocket connected", { repo });
+						if (pingIntervalMs > 0) {
+							pingTimer = setInterval(() => {
+								if (socket.readyState !== WS_OPEN) return;
+								try {
+									socket.send("ping");
+								} catch {
+									return;
+								}
+								if (pongTimer === null && pongTimeoutMs > 0) {
+									pongTimer = setTimeout(() => {
+										pongTimer = null;
+										lastError = "pong timeout";
+										try {
+											socket.close(4000, "pong timeout");
+										} catch {
+											// ignore
+										}
+										finish();
+									}, pongTimeoutMs);
+								}
+							}, pingIntervalMs);
+						}
+					});
+
+					socket.addEventListener("message", (event) => {
+						const text = decodeMessage(event.data);
+						if (text === null) return;
+						if (text === "pong") {
+							if (pongTimer !== null) {
+								clearTimeout(pongTimer);
+								pongTimer = null;
+							}
+							return;
+						}
+						const call = parseCallEnvelope(text, repo);
+						if (!call) return;
+						execChain = execChain
+							.then(() => handleCall(call))
+							.catch((caught) => {
+								options.logger.error("Unexpected runner call handler error", {
+									repo,
+									callId: call.id,
+									error: describe(caught),
+								});
+							});
+					});
+
+					socket.addEventListener("error", (event) => {
+						lastError = describe(event);
+					});
+
+					socket.addEventListener("close", (event) => {
+						closeReason = typeof event.reason === "string" ? event.reason : "";
+						finish();
+					});
+				});
+			} catch (caught) {
+				lastError = describe(caught);
+			}
+
+			if (options.signal.aborted) break;
+
+			const delay =
+				closeReason === "superseded" ? Math.max(backoff, SUPERSEDED_BACKOFF_MS) : backoff;
+			options.logger.warn("Runner WebSocket disconnected; reconnecting", {
+				repo,
+				opened,
+				reason: closeReason || lastError || "closed",
+				retryInMs: delay,
+			});
+			await sleep(delay);
+			backoff = Math.min(MAX_BACKOFF_MS, backoff * 2);
+		}
+
+		await execChain;
+	}
+
+	await Promise.all(options.repos.map((repo) => runRepoSocket(repo)));
 }

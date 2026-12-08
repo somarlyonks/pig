@@ -103,6 +103,15 @@ export class OutboxBridge {
 		return this.queue.shift() ?? null;
 	}
 
+	pendingCount(): number {
+		return this.queue.length;
+	}
+
+	/** Wakes waiting pollers when turn activity changes (for example, all turns became idle or sleeping). */
+	notify(): void {
+		this.wakePollers();
+	}
+
 	waitForItem(waitMs: number): Promise<void> {
 		if (waitMs <= 0 || this.queue.length > 0) return Promise.resolve();
 		return new Promise<void>((resolve) => {

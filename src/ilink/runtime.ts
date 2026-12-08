@@ -104,7 +104,13 @@ export interface IlinkCredentialsInput {
 	ownerUserId: string | null;
 }
 
-export interface IlinkRelayState {
+export interface IlinkOutboxActivity {
+	activeTurns: number;
+	/** Earliest retry wake timestamp when all active turns are sleeping, or null if work is runnable/idle. */
+	nextWakeAt: number | null;
+}
+
+export interface IlinkRelayState extends IlinkOutboxActivity {
 	status: IlinkAccountStatus;
 	cursor: string;
 	transport: "inbound" | "outbound";
@@ -145,6 +151,7 @@ export interface IlinkRuntime {
 	account(): Promise<IlinkAccountSummary>;
 	listTurns(limit: number): Promise<IlinkTurnSummary[]>;
 	activeTurns(): Promise<number>;
+	outboxActivity(): Promise<IlinkOutboxActivity>;
 	nextAlarm(now?: number): Promise<number | undefined>;
 	wake(): Wake;
 	resume(): void;
@@ -229,6 +236,13 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		registry.install(extension);
 		extensions.push(extension);
 	}
+	const notifyOutbox = () => {
+		if (!outbox) return;
+		outbox.notify();
+		// Also wake on the next tick after the scheduler finishes retiring/sleeping the invocation.
+		const timer = setTimeout(() => outbox.notify(), 0);
+		(timer as { unref?: () => void }).unref?.();
+	};
 	let harness: Harness | null = null;
 	const turnTask: IlinkTurnTask = createIlinkTurnTask({
 		harness: () => {
@@ -250,6 +264,7 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		maxAnswerAttempts: 3,
 		maxDeliveryAttempts: config.maxDeliveryAttempts,
 		retryDelayMs: options.retryDelayMs ?? backoffForTurn,
+		...(outbox ? { onStateChange: notifyOutbox } : {}),
 	});
 	registry.install({ name: "pig.ilink", tasks: [turnTask] });
 
@@ -270,7 +285,14 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 				restartLimit: 5,
 			},
 			...(options.now ? { now: options.now } : {}),
-			...(options.onWake ? { onWake: options.onWake } : {}),
+			...(options.onWake
+				? {
+						onWake: (wake: Wake) => {
+							notifyOutbox();
+							options.onWake?.(wake);
+						},
+					}
+				: {}),
 			onReport,
 		},
 		BACKGROUND_CONTEXT,
@@ -347,9 +369,19 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 	}
 
 	async function relayState(): Promise<IlinkRelayState> {
-		const account = await opened.snapshot(IlinkAccountDoc, ACCOUNT_DOC_KEY, BACKGROUND_CONTEXT);
+		const [account, activity] = await Promise.all([
+			opened.snapshot(IlinkAccountDoc, ACCOUNT_DOC_KEY, BACKGROUND_CONTEXT),
+			outboxActivity(),
+		]);
 		if (!account) {
-			return { status: "unconfigured", cursor: "", transport, mediaEnabled, credentials: null };
+			return {
+				status: "unconfigured",
+				cursor: "",
+				transport,
+				mediaEnabled,
+				credentials: null,
+				...activity,
+			};
 		}
 		return {
 			status: account.status,
@@ -365,6 +397,7 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 							ownerUserId: account.ownerUserId,
 						}
 					: null,
+			...activity,
 		};
 	}
 
@@ -449,6 +482,40 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		return inspection.tasks.filter((item) => item.record.kind === ILINK_TURN_TASK_NAME).length;
 	}
 
+	async function outboxActivity(): Promise<IlinkOutboxActivity> {
+		const queued = outbox?.pendingCount() ?? 0;
+		const inspection = await opened.inspect(BACKGROUND_CONTEXT);
+		let liveTurns = 0;
+		let anyRunnable = false;
+		let earliestSleep: number | null = null;
+		for (const item of inspection.tasks) {
+			if (item.record.kind !== ILINK_TURN_TASK_NAME) continue;
+			if (item.state.kind === "blocked" || item.record.state.status === "terminal") continue;
+			liveTurns += 1;
+			if (item.state.kind === "sleeping") {
+				earliestSleep =
+					earliestSleep === null ? item.state.until : Math.min(earliestSleep, item.state.until);
+			} else if (item.record.state.status === "sleeping" && !item.record.abortRequested) {
+				earliestSleep =
+					earliestSleep === null
+						? item.record.state.until
+						: Math.min(earliestSleep, item.record.state.until);
+			} else if (item.state.kind !== "waiting" && item.record.state.status !== "waiting") {
+				anyRunnable = true;
+			}
+		}
+		if (queued > 0) {
+			return { activeTurns: Math.max(liveTurns, 1), nextWakeAt: null };
+		}
+		if (liveTurns === 0 || (!anyRunnable && earliestSleep === null)) {
+			return { activeTurns: 0, nextWakeAt: null };
+		}
+		if (anyRunnable) {
+			return { activeTurns: liveTurns, nextWakeAt: null };
+		}
+		return { activeTurns: liveTurns, nextWakeAt: earliestSleep };
+	}
+
 	opened.resume();
 	return {
 		harness: opened,
@@ -460,6 +527,7 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		account,
 		listTurns,
 		activeTurns,
+		outboxActivity,
 		nextAlarm: async (at = Date.now()) => {
 			const inspection = await opened.inspect(BACKGROUND_CONTEXT);
 			return nextAlarmForTasks(inspection.tasks, at, options.recoveryMs ?? 60_000);

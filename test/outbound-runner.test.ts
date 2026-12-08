@@ -184,3 +184,21 @@ test("a waiting poll wakes as soon as a call is persisted", async () => {
 	await waiting;
 	assert.ok(Date.now() - started < 1_000, "the poll should not wait out its timeout");
 });
+
+test("notifies onCallPersisted immediately after persisting a call", async () => {
+	const store = slot();
+	let persistedNotifications = 0;
+	const bridge = new RunnerBridge({
+		...store,
+		now: () => 1_000,
+		onCallPersisted: () => {
+			persistedNotifications += 1;
+			void bridge.poll().then((call) => {
+				if (call) return bridge.complete(call.id, { sha: "deadbeef" }, null);
+			});
+		},
+	});
+	const result = await bridge.call("head", {}, "1");
+	assert.deepEqual(result, { sha: "deadbeef" });
+	assert.equal(persistedNotifications, 1);
+});

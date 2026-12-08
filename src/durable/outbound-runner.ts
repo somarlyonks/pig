@@ -85,8 +85,8 @@ export interface RunnerBridgeOptions {
 	claim(): Promise<RunnerCall | null>;
 	now: () => number;
 	timeoutMs?: number;
-	/** Resolves when a new call may be available, so a poll need not spin. */
-	onCallAvailable?(wake: () => void): void;
+	/** Called after a new call is persisted so push transports (e.g. WebSocket) can dispatch immediately. */
+	onCallPersisted?(): void;
 }
 
 const DEFAULT_TIMEOUT_MS = 180_000;
@@ -129,6 +129,7 @@ export class RunnerBridge {
 			throw error instanceof Error ? error : new Error(String(error));
 		}
 		this.wakeCallWaiters();
+		this.options.onCallPersisted?.();
 		const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const timeout = new Promise<never>((_, reject) => {

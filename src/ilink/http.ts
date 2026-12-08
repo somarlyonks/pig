@@ -255,7 +255,9 @@ export async function handleIlinkDoRequest(request: Request, runtime: IlinkRunti
 		if (request.method === "POST" && operation === "updates") {
 			const parsed = parseUpdateBatch(await request.text());
 			if (!parsed.ok) return json({ error: parsed.error }, 400);
-			return json({ ok: true, ...(await runtime.admitUpdates(parsed.value)) });
+			const admission = await runtime.admitUpdates(parsed.value);
+			const activity = await runtime.outboxActivity();
+			return json({ ok: true, ...admission, ...activity });
 		}
 		if (request.method === "POST" && operation === "status") {
 			const parsed = parseStatus(await request.text());
@@ -275,9 +277,21 @@ export async function handleIlinkDoRequest(request: Request, runtime: IlinkRunti
 			const deadline = Date.now() + waitMs;
 			for (;;) {
 				const item = outbox.poll();
-				if (item) return json({ item });
-				const remaining = deadline - Date.now();
-				if (remaining <= 0) return json({ item: null });
+				if (item) {
+					return json({ item, ...(await runtime.outboxActivity()) });
+				}
+				const activity = await runtime.outboxActivity();
+				const nowMs = Date.now();
+				if (activity.activeTurns === 0) {
+					return json({ item: null, ...activity });
+				}
+				if (activity.nextWakeAt !== null && activity.nextWakeAt > nowMs) {
+					return json({ item: null, ...activity });
+				}
+				const remaining = deadline - nowMs;
+				if (remaining <= 0) {
+					return json({ item: null, ...activity });
+				}
 				await outbox.waitForItem(remaining);
 			}
 		}
@@ -292,7 +306,8 @@ export async function handleIlinkDoRequest(request: Request, runtime: IlinkRunti
 			const error = typeof body?.error === "string" ? body.error : null;
 			const retryable = typeof body?.retryable === "boolean" ? body.retryable : true;
 			const settled = outbox.ack(id, error, retryable);
-			return json(settled ? { ok: true } : { ok: true, ignored: true });
+			const activity = await runtime.outboxActivity();
+			return json(settled ? { ok: true, ...activity } : { ok: true, ignored: true, ...activity });
 		}
 		if (request.method === "GET" && operation === "turns") {
 			const raw = Number(url.searchParams.get("limit") ?? 20);

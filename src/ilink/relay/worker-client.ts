@@ -2,11 +2,23 @@ import type { IlinkAccountStatus } from "../docs.ts";
 import type {
 	IlinkAdmissionResult,
 	IlinkCredentialsInput,
+	IlinkOutboxActivity,
 	IlinkRelayState,
 	IlinkUpdateBatch,
 } from "../runtime.ts";
 import type { IlinkOutboxItem } from "../sender.ts";
 import { signedIlinkHeaders } from "../signing.ts";
+
+export type IlinkUpdateResponse = IlinkAdmissionResult & Partial<IlinkOutboxActivity>;
+
+export interface IlinkOutboxPollResult extends Partial<IlinkOutboxActivity> {
+	item: IlinkOutboxItem | null;
+}
+
+export interface IlinkOutboxAckResult extends Partial<IlinkOutboxActivity> {
+	ok: true;
+	ignored?: boolean;
+}
 
 export class WorkerClientError extends Error {
 	readonly status: number;
@@ -82,7 +94,7 @@ export class IlinkWorkerClient {
 		return this.call("PUT", "credentials", input);
 	}
 
-	postUpdates(batch: IlinkUpdateBatch): Promise<IlinkAdmissionResult> {
+	postUpdates(batch: IlinkUpdateBatch): Promise<IlinkUpdateResponse> {
 		return this.call("POST", "updates", batch);
 	}
 
@@ -90,18 +102,12 @@ export class IlinkWorkerClient {
 		return this.call("POST", "status", { status, reason });
 	}
 
-	async pollOutbox(waitMs: number, signal?: AbortSignal): Promise<IlinkOutboxItem | null> {
-		const result = await this.call<{ item: IlinkOutboxItem | null }>(
-			"POST",
-			"outbox/poll",
-			{ waitMs },
-			signal,
-		);
-		return result.item;
+	pollOutbox(waitMs: number, signal?: AbortSignal): Promise<IlinkOutboxPollResult> {
+		return this.call<IlinkOutboxPollResult>("POST", "outbox/poll", { waitMs }, signal);
 	}
 
-	ackOutbox(id: string, error: string | null, retryable = true): Promise<{ ok: true }> {
-		return this.call("POST", "outbox/ack", { id, error, retryable });
+	ackOutbox(id: string, error: string | null, retryable = true): Promise<IlinkOutboxAckResult> {
+		return this.call<IlinkOutboxAckResult>("POST", "outbox/ack", { id, error, retryable });
 	}
 
 	async putMedia(
