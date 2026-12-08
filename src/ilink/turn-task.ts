@@ -1,0 +1,552 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { Context, JsonValue } from "@earendil-works/chord";
+import type { ImageContent, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
+import type { Models } from "@earendil-works/pi-ai/models";
+import {
+	defineTask,
+	type Conversation,
+	type ConversationId,
+	type Extension,
+	type Harness,
+	type ModelRef,
+	type RunningTask,
+	type SettledSubmissionRecord,
+	type Task,
+	type TaskId,
+	type TaskRuntime,
+	type UserInput,
+} from "@earendil-works/pi-durable";
+import { assistantText } from "../durable/agent.ts";
+import { ModelResolutionError, resolveModel } from "../durable/models.ts";
+import type { Logger } from "../logger.ts";
+import { IlinkPeerDoc, IlinkTurnDoc, turnDocKey, type IlinkTurnValue } from "./docs.ts";
+import type { IlinkMediaStore } from "./http.ts";
+import { formatForWechat, splitForWechat, type IlinkMediaRef } from "./messages.ts";
+import { IlinkDeliveryError, type IlinkSender } from "./sender.ts";
+
+export const ILINK_TURN_TASK_NAME = "ilink.turn";
+
+export interface IlinkTurnInput {
+	[key: string]: JsonValue;
+	peerId: string;
+	messageId: string;
+	text: string;
+	receivedAt: number;
+	previousTaskId: number | null;
+	media?: IlinkMediaRef[];
+}
+
+export type IlinkTurnCheckpoint =
+	| { phase: "answer"; previousTaskId: number | null; attempt: number }
+	| { phase: "deliver"; attempt: number };
+
+export interface IlinkTurnResult {
+	[key: string]: JsonValue;
+	chunks: number;
+}
+
+export interface IlinkAgentSettings {
+	modelSpec: string | null;
+	thinking: string | null;
+	instructions: string;
+	extensions: readonly Extension[];
+	maxTurns: number;
+	timeoutMs: number;
+}
+
+export interface IlinkTurnDeps {
+	harness: () => Harness;
+	models: Models;
+	sender: IlinkSender;
+	media?: IlinkMediaStore;
+	agent: IlinkAgentSettings;
+	logger: Logger;
+	maxAnswerAttempts: number;
+	maxDeliveryAttempts: number;
+	retryDelayMs: (attempt: number) => number;
+	onStateChange?: () => void;
+}
+
+export type IlinkTurnTask = Task<IlinkTurnInput, IlinkTurnCheckpoint, IlinkTurnResult, object>;
+
+type Running<P extends IlinkTurnCheckpoint["phase"]> = RunningTask<
+	IlinkTurnInput,
+	Extract<IlinkTurnCheckpoint, { phase: P }>,
+	IlinkTurnResult
+>;
+type Runtime = TaskRuntime<IlinkTurnInput, IlinkTurnCheckpoint, IlinkTurnResult, object>;
+
+export type ChatCommand = "new" | "help";
+
+export const ILINK_HELP_TEXT = [
+	"直接发消息即可和 PiG 对话，上下文会持续保留。",
+	"/new 开始新的对话（清空上下文）",
+	"/help 显示这条帮助",
+].join("\n");
+
+export function chatCommand(text: string): ChatCommand | null {
+	const normalized = text.trim().toLowerCase();
+	if (normalized === "/new" || normalized === "/reset" || normalized === "/新对话") return "new";
+	if (normalized === "/help" || normalized === "/帮助") return "help";
+	return null;
+}
+
+export function backoffForTurn(attempt: number): number {
+	return Math.min(120_000, 5_000 * 2 ** Math.max(0, attempt - 1));
+}
+
+function hashText(text: string): string {
+	let hash = 5381;
+	for (let index = 0; index < text.length; index += 1) {
+		hash = ((hash << 5) + hash + text.charCodeAt(index)) | 0;
+	}
+	return (hash >>> 0).toString(36);
+}
+
+function agentLabel(
+	ref: ModelRef,
+	thinking: ModelThinkingLevel | null,
+	instructions: string,
+	extensions: readonly Extension[],
+): string {
+	const extNames = extensions.map((ext) => ext.name).join(",");
+	return `${ref.provider}/${ref.modelId}|${thinking ?? ""}|${hashText(instructions)}|${extNames}`;
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+async function commitTurn(
+	runtime: Runtime,
+	context: Context,
+	taskId: TaskId,
+	update: (doc: IlinkTurnValue) => void,
+): Promise<void> {
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(taskId), null);
+		update(doc);
+		doc.updatedAt = runtime.now();
+		return undefined;
+	}, context);
+}
+
+async function setTyping(
+	deps: IlinkTurnDeps,
+	peerId: string,
+	contextToken: string | null,
+	typing: boolean,
+): Promise<void> {
+	if (!contextToken) return;
+	try {
+		await deps.sender.setTyping({ peerId, contextToken, typing });
+	} catch (error) {
+		deps.logger.debug("Could not update the WeChat typing indicator", { error: errorMessage(error) });
+	}
+}
+
+async function peerConversation(
+	deps: IlinkTurnDeps,
+	runtime: Runtime,
+	peerId: string,
+	model: { ref: ModelRef; thinking: ModelThinkingLevel | null },
+	context: Context,
+): Promise<Conversation> {
+	const harness = deps.harness();
+	const label = agentLabel(model.ref, model.thinking, deps.agent.instructions, deps.agent.extensions);
+	const peer = await harness.snapshot(IlinkPeerDoc, peerId, context);
+	if (peer?.conversationId !== null && peer?.conversationId !== undefined) {
+		const existing = await harness.conversation(peer.conversationId as ConversationId, context);
+		if (existing) {
+			if (peer.modelLabel !== label) {
+				await existing.configure(
+					{
+						model: model.ref,
+						thinkingLevel: model.thinking,
+						extensions: deps.agent.extensions,
+						instructions: deps.agent.instructions,
+						maxTurns: deps.agent.maxTurns,
+					},
+					context,
+				);
+				await runtime.commit(async (tx) => {
+					const doc = await tx.doc(IlinkPeerDoc, peerId, null);
+					doc.modelLabel = label;
+					return undefined;
+				}, context);
+			}
+			return existing;
+		}
+	}
+	return harness.createConversation(
+		{
+			ownership: { kind: "ownerless" },
+			agent: {
+				model: model.ref,
+				...(model.thinking ? { thinkingLevel: model.thinking } : {}),
+				extensions: deps.agent.extensions,
+				instructions: deps.agent.instructions,
+				maxTurns: deps.agent.maxTurns,
+			},
+			init: async (tx, conversationId) => {
+				const doc = await tx.doc(IlinkPeerDoc, peerId, null);
+				doc.conversationId = conversationId;
+				doc.modelLabel = label;
+			},
+		},
+		context,
+	);
+}
+
+type WaitOutcome =
+	| { kind: "settled"; settled: SettledSubmissionRecord }
+	| { kind: "timeout" }
+	| { kind: "aborted" };
+
+async function waitForAnswer(
+	conversation: Conversation,
+	settledPromise: Promise<SettledSubmissionRecord>,
+	timeoutMs: number,
+	signal: AbortSignal,
+	logger: Logger,
+): Promise<WaitOutcome> {
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		void conversation.abort(BACKGROUND_CONTEXT).catch((error) => {
+			logger.debug("Could not abort a timed-out WeChat conversation run", {
+				error: errorMessage(error),
+			});
+		});
+	}, timeoutMs);
+	(timer as { unref?: () => void }).unref?.();
+	const aborted = new Promise<"aborted">((resolve) => {
+		if (signal.aborted) resolve("aborted");
+		else signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+	});
+	try {
+		const outcome = await Promise.race([settledPromise, aborted]);
+		if (outcome === "aborted") {
+			settledPromise.catch(() => {});
+			return { kind: "aborted" };
+		}
+		return timedOut ? { kind: "timeout" } : { kind: "settled", settled: outcome };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+const MAX_INLINE_IMAGES = 4;
+const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+
+function bytesToBase64(buffer: ArrayBuffer): string {
+	const bytes = new Uint8Array(buffer);
+	let binary = "";
+	const chunkSize = 0x8000;
+	for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+		binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+	}
+	return btoa(binary);
+}
+
+async function buildUserInput(
+	deps: IlinkTurnDeps,
+	input: IlinkTurnInput,
+	supportsImage: boolean,
+): Promise<UserInput> {
+	if (!supportsImage || !deps.media || !input.media || input.media.length === 0) {
+		return input.text;
+	}
+	const images: ImageContent[] = [];
+	for (const ref of input.media) {
+		if (ref.kind !== "image" || images.length >= MAX_INLINE_IMAGES) continue;
+		try {
+			const object = await deps.media.get(ref.key);
+			if (!object || object.body.byteLength === 0 || object.body.byteLength > MAX_INLINE_IMAGE_BYTES) {
+				continue;
+			}
+			images.push({
+				type: "image",
+				data: bytesToBase64(object.body),
+				mimeType: object.contentType || ref.contentType || "image/jpeg",
+			});
+		} catch (error) {
+			deps.logger.warn("Could not read WeChat image from R2 for model input", {
+				key: ref.key,
+				error: errorMessage(error),
+			});
+		}
+	}
+	if (images.length === 0) return input.text;
+	const parts: (TextContent | ImageContent)[] = [{ type: "text", text: input.text }, ...images];
+	return parts;
+}
+
+async function modelAnswer(
+	deps: IlinkTurnDeps,
+	task: Running<"answer">,
+	runtime: Runtime,
+	context: Context,
+): Promise<string | null> {
+	const input = task.input;
+	let model: { ref: ModelRef; thinking: ModelThinkingLevel | null; supportsImage: boolean };
+	try {
+		const resolved = await resolveModel(deps.models, deps.agent.modelSpec, deps.agent.thinking);
+		model = {
+			ref: resolved.ref,
+			thinking: resolved.thinking,
+			supportsImage: resolved.model.input.includes("image"),
+		};
+	} catch (error) {
+		if (error instanceof ModelResolutionError) {
+			deps.logger.error("No model is available for WeChat replies", { error: error.message });
+			return "PiG 暂时无法回复：没有可用的模型，请联系管理员配置。";
+		}
+		throw error;
+	}
+	const conversation = await peerConversation(deps, runtime, input.peerId, model, context);
+	const content = await buildUserInput(deps, input, model.supportsImage);
+	const submission = await conversation.submit(
+		{
+			type: "input",
+			content,
+			requestId: `ilink:${input.messageId}`,
+			whenBusy: "followUp",
+		},
+		context,
+	);
+	const outcome = await waitForAnswer(
+		conversation,
+		submission.wait(context),
+		deps.agent.timeoutMs,
+		runtime.signal,
+		deps.logger,
+	);
+	if (outcome.kind === "aborted") return null;
+	if (outcome.kind === "timeout") return "这次思考太久了，已经停止。可以换个说法再试一次。";
+	if (outcome.settled.status !== "done") {
+		deps.logger.warn("WeChat conversation run did not answer", {
+			peerId: input.peerId,
+			reason: outcome.settled.reason,
+		});
+		return "抱歉，这次没能生成回复，请稍后再试。";
+	}
+	const page = await conversation.entries({}, 50, undefined, context);
+	const answerEntry =
+		outcome.settled.answer !== undefined
+			? page.items.find((entry) => entry.id === outcome.settled.answer)
+			: undefined;
+	return assistantText(answerEntry ? [answerEntry] : page.items) || "（没有生成文字回复）";
+}
+
+async function produceAnswer(
+	deps: IlinkTurnDeps,
+	task: Running<"answer">,
+	runtime: Runtime,
+	context: Context,
+): Promise<string | null> {
+	const command = chatCommand(task.input.text);
+	if (command === "help") return ILINK_HELP_TEXT;
+	if (command === "new") {
+		const harness = deps.harness();
+		const peer = await harness.snapshot(IlinkPeerDoc, task.input.peerId, context);
+		if (peer?.conversationId !== null && peer?.conversationId !== undefined) {
+			const conversation = await harness.conversation(peer.conversationId as ConversationId, context);
+			await conversation?.reset(undefined, context);
+		}
+		return "好的，已开始新的对话。";
+	}
+	const peer = await deps.harness().snapshot(IlinkPeerDoc, task.input.peerId, context);
+	await setTyping(deps, task.input.peerId, peer?.contextToken ?? null, true);
+	return modelAnswer(deps, task, runtime, context);
+}
+
+async function answerPhase(
+	deps: IlinkTurnDeps,
+	task: Running<"answer">,
+	runtime: Runtime,
+	context: Context,
+): Promise<void> {
+	const state = task.state.checkpoint;
+	if (state.previousTaskId !== null) {
+		const previous = await runtime.getTask(state.previousTaskId as TaskId, context);
+		if (previous && previous.state.status !== "terminal") {
+			await runtime.commit(
+				() => ({
+					status: "waiting",
+					on: [state.previousTaskId as TaskId],
+					policy: "allSettled",
+					checkpoint: { ...state, previousTaskId: null },
+				}),
+				context,
+			);
+			return;
+		}
+	}
+
+	await commitTurn(runtime, context, task.id, (doc) => {
+		doc.status = "answering";
+		doc.attempt = state.attempt;
+	});
+
+	let answer: string | null;
+	try {
+		answer = await produceAnswer(deps, task, runtime, context);
+	} catch (error) {
+		if (runtime.signal.aborted) return;
+		const message = errorMessage(error);
+		deps.logger.warn("WeChat turn could not produce an answer", {
+			taskId: task.id,
+			attempt: state.attempt,
+			error: message,
+		});
+		if (state.attempt < deps.maxAnswerAttempts) {
+			await runtime.commit(async (tx) => {
+				const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
+				doc.error = message.slice(0, 2000);
+				doc.updatedAt = runtime.now();
+				return {
+					status: "sleeping",
+					until: runtime.now() + deps.retryDelayMs(state.attempt),
+					checkpoint: { phase: "answer", previousTaskId: null, attempt: state.attempt + 1 },
+				};
+			}, context);
+			deps.onStateChange?.();
+			return;
+		}
+		answer = "抱歉，PiG 处理这条消息时出错了，请稍后再试。";
+	}
+	if (answer === null || runtime.signal.aborted) return;
+
+	const finalAnswer = answer;
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
+		doc.answer = finalAnswer;
+		doc.status = "delivering";
+		doc.attempt = 1;
+		doc.error = null;
+		doc.updatedAt = runtime.now();
+		return { status: "running", checkpoint: { phase: "deliver", attempt: 1 } };
+	}, context);
+}
+
+async function failDelivery(
+	deps: IlinkTurnDeps,
+	task: Running<"deliver">,
+	runtime: Runtime,
+	context: Context,
+	error: unknown,
+): Promise<void> {
+	const attempt = task.state.checkpoint.attempt;
+	const message = errorMessage(error).slice(0, 2000);
+	const retryable = error instanceof IlinkDeliveryError ? error.retryable : true;
+	deps.logger.warn("WeChat reply delivery failed", {
+		taskId: task.id,
+		peerId: task.input.peerId,
+		attempt,
+		retryable,
+		error: message,
+	});
+	if (retryable && attempt < deps.maxDeliveryAttempts) {
+		await runtime.commit(async (tx) => {
+			const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
+			doc.attempt = attempt + 1;
+			doc.error = message;
+			doc.updatedAt = runtime.now();
+			return {
+				status: "sleeping",
+				until: runtime.now() + deps.retryDelayMs(attempt),
+				checkpoint: { phase: "deliver", attempt: attempt + 1 },
+			};
+		}, context);
+		deps.onStateChange?.();
+		return;
+	}
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
+		doc.status = "failed";
+		doc.error = message;
+		doc.updatedAt = runtime.now();
+		return { status: "terminal", outcome: { status: "failed", error: { message } } };
+	}, context);
+	deps.onStateChange?.();
+}
+
+async function deliverPhase(
+	deps: IlinkTurnDeps,
+	task: Running<"deliver">,
+	runtime: Runtime,
+	context: Context,
+): Promise<void> {
+	const harness = deps.harness();
+	const doc = await harness.snapshot(IlinkTurnDoc, turnDocKey(task.id), context);
+	const chunks = splitForWechat(formatForWechat(doc?.answer ?? ""));
+	if (chunks.length === 0) chunks.push("（没有生成文字回复）");
+	const peer = await harness.snapshot(IlinkPeerDoc, task.input.peerId, context);
+	const contextToken = peer?.contextToken ?? null;
+	try {
+		if (!contextToken) {
+			throw new IlinkDeliveryError("no WeChat context token is recorded for this user", false);
+		}
+		for (let index = doc?.delivered ?? 0; index < chunks.length; index += 1) {
+			if (runtime.signal.aborted) return;
+			await deps.sender.sendText({
+				peerId: task.input.peerId,
+				contextToken,
+				text: chunks[index] ?? "",
+				clientId: `pig-${task.id}-${index}`,
+			});
+			await commitTurn(runtime, context, task.id, (turn) => {
+				turn.delivered = index + 1;
+				turn.chunks = chunks.length;
+			});
+		}
+	} catch (error) {
+		if (runtime.signal.aborted) return;
+		await failDelivery(deps, task, runtime, context, error);
+		return;
+	}
+	await setTyping(deps, task.input.peerId, contextToken, false);
+	await runtime.commit(async (tx) => {
+		const turn = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
+		turn.status = "delivered";
+		turn.chunks = chunks.length;
+		turn.error = null;
+		turn.updatedAt = runtime.now();
+		return { status: "terminal", outcome: { status: "completed", result: { chunks: chunks.length } } };
+	}, context);
+	deps.onStateChange?.();
+}
+
+async function abortTurn(
+	deps: IlinkTurnDeps,
+	runtime: Runtime,
+	task: RunningTask<IlinkTurnInput, IlinkTurnCheckpoint, IlinkTurnResult>,
+	context: Context,
+): Promise<void> {
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
+		doc.status = "cancelled";
+		doc.error = "Cancelled";
+		doc.updatedAt = runtime.now();
+		return { status: "terminal", outcome: { status: "aborted", reason: "cancelled" } };
+	}, context);
+	deps.onStateChange?.();
+}
+
+/**
+ * One WeChat message, answered in the sender's continuing conversation. Turns
+ * of one sender are chained so replies arrive in message order.
+ */
+export function createIlinkTurnTask(deps: IlinkTurnDeps): IlinkTurnTask {
+	return defineTask<IlinkTurnInput, IlinkTurnCheckpoint, IlinkTurnResult>({
+		name: ILINK_TURN_TASK_NAME,
+		version: 1,
+		initial: (input) => ({ phase: "answer", previousTaskId: input.previousTaskId, attempt: 1 }),
+		phases: {
+			answer: (task, runtime, context) => answerPhase(deps, task, runtime, context),
+			deliver: (task, runtime, context) => deliverPhase(deps, task, runtime, context),
+		},
+		abort: (task, runtime, context) => abortTurn(deps, runtime, task, context),
+	});
+}

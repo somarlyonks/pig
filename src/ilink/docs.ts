@@ -1,0 +1,131 @@
+import type { JsonValue } from "@earendil-works/chord";
+import { defineDocFamily } from "@earendil-works/pi-durable";
+
+export type IlinkAccountStatus = "unconfigured" | "active" | "expired";
+
+/** One iLink bot login: credentials the relay polls with, and its cursor. */
+export interface IlinkAccountValue {
+	[key: string]: JsonValue;
+	status: IlinkAccountStatus;
+	botToken: string | null;
+	baseUrl: string | null;
+	botId: string | null;
+	ownerUserId: string | null;
+	cursor: string;
+	cursorAt: number;
+	credentialsAt: number;
+	statusReason: string | null;
+	updatedAt: number;
+}
+
+export interface IlinkMessageValue {
+	[key: string]: JsonValue;
+	processed: boolean;
+	taskId: number | null;
+	ignored: string | null;
+	at: number;
+}
+
+/** One WeChat user talking to the bot: their conversation and reply token. */
+export interface IlinkPeerValue {
+	[key: string]: JsonValue;
+	conversationId: number | null;
+	modelLabel: string | null;
+	contextToken: string | null;
+	contextAt: number;
+	tailTaskId: number | null;
+	turns: number;
+	lastMessageAt: number;
+}
+
+export type IlinkTurnStatus =
+	| "queued"
+	| "answering"
+	| "delivering"
+	| "delivered"
+	| "failed"
+	| "cancelled";
+
+export interface IlinkTurnValue {
+	[key: string]: JsonValue;
+	status: IlinkTurnStatus;
+	answer: string | null;
+	chunks: number;
+	delivered: number;
+	attempt: number;
+	error: string | null;
+	updatedAt: number;
+}
+
+export const ACCOUNT_DOC_KEY = "account";
+
+export function messageDocKey(messageId: string): string {
+	return `m:${messageId}`;
+}
+
+export function turnDocKey(taskId: number): string {
+	return String(taskId);
+}
+
+export const IlinkAccountDoc = defineDocFamily<IlinkAccountValue, null>({
+	kind: "pig.ilink.account",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: () => ({
+		status: "unconfigured",
+		botToken: null,
+		baseUrl: null,
+		botId: null,
+		ownerUserId: null,
+		cursor: "",
+		cursorAt: 0,
+		credentialsAt: 0,
+		statusReason: null,
+		updatedAt: 0,
+	}),
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 50,
+});
+
+export const IlinkMessageDoc = defineDocFamily<IlinkMessageValue, null>({
+	kind: "pig.ilink.message",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: () => ({ processed: false, taskId: null, ignored: null, at: 0 }),
+	checkpointWhen: () => false,
+});
+
+export const IlinkPeerDoc = defineDocFamily<IlinkPeerValue, null>({
+	kind: "pig.ilink.peer",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: () => ({
+		conversationId: null,
+		modelLabel: null,
+		contextToken: null,
+		contextAt: 0,
+		tailTaskId: null,
+		turns: 0,
+		lastMessageAt: 0,
+	}),
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 50,
+});
+
+export const IlinkTurnDoc = defineDocFamily<IlinkTurnValue, null>({
+	kind: "pig.ilink.turn",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: () => ({
+		status: "queued",
+		answer: null,
+		chunks: 0,
+		delivered: 0,
+		attempt: 1,
+		error: null,
+		updatedAt: 0,
+	}),
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 50,
+});

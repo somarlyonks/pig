@@ -1,34 +1,69 @@
 {
-	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "pig",
-	"main": "src/cloudflare/worker.ts",
-	"compatibility_date": "2026-11-01",
-	"compatibility_flags": ["nodejs_compat"],
-	"durable_objects": {
-		"bindings": [{ "name": "REPOS", "class_name": "RepoDurableObject" }]
-	},
-	"migrations": [
-		{
-			"tag": "v1",
-			"new_sqlite_classes": ["RepoDurableObject"]
-		}
-	],
-	// Optional: serve the Worker from your own zone. A Custom Domain also creates
-	// the DNS record and certificate. Deployment-specific, so replace or remove.
-	// "routes": [{ "pattern": "pig.example.com", "custom_domain": true }],
-	// A deploy replaces every Worker var not listed here, so keep this block
-	// complete. These are the live values of the deployed Worker.
-	"vars": {
-		"PIG_APP_SLUG": "yangs-pig",
-		"PIG_TABLE_PREFIX": "pig_",
-		"PIG_ALLOWED_ACTORS": "somarlyonks",
-		"PIG_RUNNER_TRANSPORT": "outbound",
-		"PIG_MODEL": "gateway/opendesign/deepseek-v4.1-flash"
-		// "PIG_THINKING": "high"
-		// The gateway declaration, including its apiKey, stays a secret:
-		// npx wrangler secret put PIG_MODEL_GATEWAY
-	},
-	"observability": {
-		"enabled": true
-	}
+    "$schema": "node_modules/wrangler/config-schema.json",
+    "name": "pig",
+    "main": "src/cloudflare/worker.ts",
+    "compatibility_date": "2026-11-01",
+    "compatibility_flags": [
+        "nodejs_compat"
+    ],
+    "durable_objects": {
+        "bindings": [
+            {
+                "name": "REPOS",
+                "class_name": "RepoDurableObject"
+            },
+            {
+                "name": "ILINK",
+                "class_name": "IlinkDurableObject"
+            }
+        ]
+    },
+    "migrations": [
+        {
+            "tag": "v1",
+            "new_sqlite_classes": [
+                "RepoDurableObject"
+            ]
+        },
+        {
+            "tag": "v2",
+            "new_sqlite_classes": [
+                "IlinkDurableObject"
+            ]
+        }
+    ],
+    "r2_buckets": [
+        {
+            "binding": "ILINK_MEDIA",
+            "bucket_name": "pig"
+        }
+    ],
+    // Optional: serve the Worker from your own zone. A Custom Domain also creates
+    // the DNS record and certificate. Deployment-specific, so replace or remove.
+    "routes": [
+        {
+            "pattern": "pig.somarl.com",
+            "custom_domain": true
+        }
+    ],
+    // A deploy replaces every Worker var not listed here, so keep this block
+    // complete. These are the live values of the deployed Worker.
+    "vars": {
+        "PIG_APP_SLUG": "yangs-pig",
+        "PIG_TABLE_PREFIX": "pig_",
+        "PIG_ILINK_TABLE_PREFIX": "ilink_",
+        "PIG_ILINK_MEDIA_PUBLIC_URL": "https://pig.r2.somarl.com",
+        "PIG_ALLOWED_ACTORS": "somarlyonks",
+        "PIG_RUNNER_TRANSPORT": "outbound",
+        "PIG_MODEL": "gateway/opendesign/deepseek-v4.1-flash",
+        "PIG_THINKING": "high"
+        // Secrets:
+        // npx wrangler secret put PIG_MODEL_GATEWAY
+        // npx wrangler secret put PIG_ILINK_SECRET
+        // Optional (omit for zero-port outbound relay polling):
+        // npx wrangler secret put PIG_ILINK_RELAY_URL
+    },
+    "observability": {
+        "enabled": true
+    }
 }

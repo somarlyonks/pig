@@ -263,7 +263,6 @@ function baseConfig(workspaceRoot: string): AppConfig {
 		allowedActors: [],
 		servedRepos: [],
 		modelGateway: null,
-		console: null,
 	};
 }
 

@@ -222,3 +222,153 @@ test("retries reporting a finished call without running it again", async () => {
 	assert.equal(failed, false);
 	assert.ok(alwaysFailing >= 1);
 });
+
+test("outbound WebSocket runner executes pushed calls, reports completion, and reconnects on pong timeout", async () => {
+	const { runRunnerSession, runnerWebSocketUrl } = await import("../src/runner/session.ts");
+	const { createLogger } = await import("../src/logger.ts");
+	assert.equal(
+		runnerWebSocketUrl("https://pig.example.com", "acme/app"),
+		"wss://pig.example.com/api/runner/connect?repo=acme%2Fapp",
+	);
+	assert.equal(
+		runnerWebSocketUrl("http://127.0.0.1:8787/", "acme/app"),
+		"ws://127.0.0.1:8787/api/runner/connect?repo=acme%2Fapp",
+	);
+
+	const root = mkdtempSync(join(tmpdir(), "pig-runner-ws-"));
+	const work = join(root, "work");
+	mkdirSync(work, { recursive: true });
+	await runGit(["init", "-q", "-b", "main"], { cwd: work });
+	writeFileSync(join(work, "hello.txt"), "from-ws\n");
+	await runGit(["add", "."], { cwd: work });
+	await runGit(
+		["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"],
+		{ cwd: work },
+	);
+	const bare = join(root, "bare.git");
+	await runGit(["clone", "-q", "--bare", work, bare], { cwd: root });
+
+	type Listener = (event?: any) => void;
+	const sockets: Array<{
+		url: string;
+		headers: Record<string, string>;
+		sent: string[];
+		closed: boolean;
+		emit(type: string, event?: unknown): void;
+	}> = [];
+	const completions: Array<{ repo: string; callId: string; result: unknown; error: string | null }> = [];
+	const stop = new AbortController();
+
+	const session = runRunnerSession({
+		pigUrl: "https://pig.example.com",
+		token: "ws-secret",
+		repos: ["acme/app"],
+		workspaceRoot: join(root, "workspaces"),
+		logger: createLogger("error"),
+		signal: stop.signal,
+		pingIntervalMs: 30,
+		pongTimeoutMs: 40,
+		sleep: async () => undefined,
+		connectWebSocket: (url, headers) => {
+			const listeners = new Map<string, Listener[]>();
+			const mock = {
+				url,
+				headers,
+				sent: [] as string[],
+				closed: false,
+				readyState: 1,
+				send(data: string) {
+					mock.sent.push(data);
+				},
+				close(_code?: number, reason?: string) {
+					if (mock.closed) return;
+					mock.closed = true;
+					mock.readyState = 3;
+					mock.emit("close", { code: 1000, reason: reason ?? "" });
+				},
+				addEventListener(type: string, listener: Listener) {
+					const list = listeners.get(type) ?? [];
+					list.push(listener);
+					listeners.set(type, list);
+				},
+				emit(type: string, event?: unknown) {
+					for (const fn of [...(listeners.get(type) ?? [])]) fn(event);
+				},
+			};
+			sockets.push(mock);
+			queueMicrotask(() => mock.emit("open"));
+			return mock;
+		},
+		fetch: async (_input, init) => {
+			const body = JSON.parse(String(init?.body ?? "{}")) as {
+				repo: string;
+				callId: string;
+				result: unknown;
+				error: string | null;
+			};
+			completions.push(body);
+			return new Response(JSON.stringify({ ok: true }), { status: 200 });
+		},
+	});
+
+	try {
+		const wait = async (pred: () => boolean) => {
+			const deadline = Date.now() + 3_000;
+			while (!pred()) {
+				if (Date.now() > deadline) throw new Error("timed out waiting for runner WS condition");
+				await new Promise((r) => setTimeout(r, 10));
+			}
+		};
+
+		await wait(() => sockets.length === 1);
+		assert.equal(sockets[0]?.url, "wss://pig.example.com/api/runner/connect?repo=acme%2Fapp");
+		assert.equal(sockets[0]?.headers.authorization, "Bearer ws-secret");
+
+		// Push create-workspace then read over the open WebSocket.
+		sockets[0]?.emit("message", {
+			data: JSON.stringify({
+				type: "call",
+				call: {
+					id: "c-1",
+					operation: "create-workspace",
+					workspaceId: null,
+					args: {
+						jobId: "ws-1",
+						repo: "acme/app",
+						ref: "main",
+						localBranch: "pig/ws-1",
+						attempt: 1,
+						token: "fake",
+						remoteUrl: bare,
+					},
+				},
+			}),
+		});
+		await wait(() => completions.length === 1);
+		assert.equal(completions[0]?.callId, "c-1");
+		assert.equal(completions[0]?.error, null);
+
+		sockets[0]?.emit("message", {
+			data: JSON.stringify({
+				type: "call",
+				call: {
+					id: "c-2",
+					operation: "read",
+					workspaceId: "ws-1",
+					args: { path: "hello.txt" },
+				},
+			}),
+		});
+		await wait(() => completions.length === 2);
+		assert.deepEqual(completions[1]?.result, { content: "from-ws\n" });
+
+		// Without a "pong" response to the heartbeat "ping", the runner closes and reconnects.
+		await wait(() => sockets.length >= 2);
+		assert.ok(sockets[0]?.sent.includes("ping"));
+		assert.equal(sockets[0]?.closed, true);
+	} finally {
+		stop.abort();
+		await session;
+		rmSync(root, { recursive: true, force: true });
+	}
+});

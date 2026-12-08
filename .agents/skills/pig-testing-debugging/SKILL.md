@@ -32,12 +32,8 @@ Tests use `node --test` with Node type stripping. Import source with explicit `.
 - `test/durable-agent.test.ts` — model resolution, shell env, review path guard, durable agent answer.
 - `test/cloudflare.test.ts` — WebCrypto verification, repo extraction, alarm projection.
 - `test/server.test.ts` — HTTP/webhook/admin with a fake app.
-- `test/dispatch.test.ts` — console dispatch planning, capability catalog, envelope parsing.
-- `test/console.test.ts` — console runtime: enrollment, scoped dispatch, session polling, ack, observations.
-- `test/console-session.test.ts` — worker-side polling loop: cursor, ack, pause, backoff.
-- `test/console-assistant.test.ts` — proposal-only assistant with a faux model.
-- `test/worker-kit.test.ts` — the worker protocol for non-PiG agents.
-- `test/e2e.test.ts` — vertical slice over HTTP: console enroll → dispatch → PiG patch job → branch, draft PR, observation, reply.
+- `test/dispatch.test.ts` — dispatch planning, capability catalog, envelope parsing.
+- `test/ilink.test.ts` — WeChat iLink protocol client, normalization/chunking, HMAC signing, AES-128-ECB + R2 edge media routes, durable turn runtime/SQLite reopen, WeChat → GitHub tool dispatch, and both inbound & zero-port outbound relay end-to-end.
 - `test/doctor.test.ts` — deployment preflight: credentials, granted permissions, subscribed events, installation, repo, model.
 - `test/smoke.test.ts` — synthetic signed delivery: payload planning, signature, real server round trip.
 

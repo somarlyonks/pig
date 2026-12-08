@@ -53,10 +53,9 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 - Workspace contract: `src/durable/workspace.ts`
 - Node workspace: `src/durable/local-workspace.ts`
 - Remote workspace/tools/protocol: `src/durable/remote-workspace.ts`, `remote-tools.ts`, `remote-runner.ts`
-- Cloudflare hosts: `src/cloudflare/` and `src/durable/cloudflare-coding-runtime.ts`
-- Console dispatch (worker side): `src/dispatch/` — planning, capabilities, dispatch keys, expiry
-- Operator console (separate app): `src/console/` + `src/cloudflare/console/`, `wrangler.console.jsonc`
-- Non-PiG worker kit (protocol without PiG): `src/worker-kit/`
+- Cloudflare hosts: `src/cloudflare/` (`do-host.ts`, `RepoDurableObject`, `IlinkDurableObject`, `worker.ts`) and `src/durable/cloudflare-coding-runtime.ts`
+- WeChat iLink channel: `src/ilink/` (protocol, messages, signing, outbox, GitHub tools, durable runtime, HTTP/R2 handlers) + `src/ilink/relay/` (stateless cloud relay, AES-128-ECB media crypto, QR login CLI)
+- Dispatch API: `src/dispatch/` — planning, capabilities, dispatch keys, expiry (used by `/api/dispatch` and WeChat → GitHub tools)
 - Orchestration-only task: `src/durable/orchestration-task.ts`, `orchestration-runtime.ts`
 - GitHub handlers: `src/jobs/handlers/`
 - GitHub auth/metadata/config: `src/github/`

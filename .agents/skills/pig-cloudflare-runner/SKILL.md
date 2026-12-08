@@ -12,10 +12,10 @@ Read `references/protocol.md` before changing the runner API or remote tools.
 `src/runner/operations.ts` holds the single implementation; `server.ts` (inbound) and `session.ts` (outbound) are thin transports over it.
 
 - inbound: `POST /workspaces`, `POST /workspaces/:id/:op`; needs a reachable HTTPS endpoint.
-- outbound: the runner polls `POST /api/runner/poll` and answers `POST /api/runner/complete`. The Worker routes by `repo` to the repository's Durable Object, because a DO has no address of its own. No listening port, so no tunnel.
+- outbound: the runner connects one Hibernating WebSocket per repository (`GET /api/runner/connect?repo=...` with `Authorization: Bearer <token>`) and answers `POST /api/runner/complete`. The Worker routes by `repo` to the repository's Durable Object, because a DO has no address of its own. No listening port, so no tunnel.
 - `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` keep one call in flight; a call nobody answers fails the attempt, which retries with a fresh checkout.
 - The call is recorded before the hand-off with a delivery time. A call already handed out is never dispatched again; an instance that inherits one drops it and logs the unknown outcome.
-- `/runner/poll` waits on `bridge.waitForCall()` rather than re-checking on a timer, so an idle runner does not keep the Durable Object busy.
+- `RepoDurableObject` uses `ctx.acceptWebSocket(server, ["runner"])` and `ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"))` so idle outbound runners let the DO hibernate at zero duration cost; `onCallPersisted` pushes new calls immediately over the open socket. Legacy `POST /api/runner/poll` remains supported for rolling upgrades.
 - The runner retries `POST /runner/complete` and never re-runs an operation whose report was lost.
 
 ## Modes

@@ -41,7 +41,6 @@ function config(overrides: Partial<AppConfig> = {}): AppConfig {
 		allowedActors: [],
 		servedRepos: [],
 		modelGateway: null,
-		console: null,
 		...overrides,
 	};
 }

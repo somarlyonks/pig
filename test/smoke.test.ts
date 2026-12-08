@@ -169,7 +169,6 @@ test("posts a signed delivery to the real server and reads the job back", async 
 			jobTimeoutMs: 1_000,
 			logLevel: "error" as const,
 			adminToken: "admin",
-			console: null,
 		},
 		harness: {} as never,
 		admit: async (input: { event: string; deliveryId: string }) => {

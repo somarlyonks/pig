@@ -1,7 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Wake } from "@earendil-works/pi-durable";
-import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { createGitHubClients } from "../github/app.ts";
 import {
 	createCloudflareCodingRuntime,
@@ -23,18 +21,24 @@ import {
 	type RunnerCallDocValue,
 } from "../durable/outbound-runner.ts";
 import { cloudflareConfig } from "./config.ts";
+import { AlarmScheduler, RECOVERY_ALARM_MS, openDoStorage, seedProviderEnv } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { createConsoleLogger } from "./logger.ts";
 
-const RECOVERY_ALARM_MS = 60_000;
+const RUNNER_WS_TAG = "runner";
+const WS_READY_STATE_OPEN = 1;
 
 export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 	#runtime: DurableRuntime | null = null;
 	#runnerBridge: RunnerBridge | null = null;
-	#alarmQueue: Promise<void> = Promise.resolve();
+	#alarms: AlarmScheduler;
+	#dispatchQueue: Promise<void> = Promise.resolve();
 
 	constructor(ctx: DurableObjectState, env: CloudflareEnv) {
 		super(ctx, env);
+		this.#alarms = new AlarmScheduler(ctx.storage, "PiG", RECOVERY_ALARM_MS);
+		// Answer keepalive pings at the Cloudflare edge without waking the DO.
+		this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
 		void ctx.blockConcurrencyWhile(() => this.#initialize());
 	}
 
@@ -42,18 +46,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		const logger = createConsoleLogger("info");
 		const config = cloudflareConfig(this.env);
 		const clients = createGitHubClients(config, logger);
-		for (const key of [
-			"ANTHROPIC_API_KEY",
-			"OPENAI_API_KEY",
-			"DEEPSEEK_API_KEY",
-			"GEMINI_API_KEY",
-			"OPENROUTER_API_KEY",
-		]) {
-			const value = (this.env as unknown as Record<string, unknown>)[key];
-			if (typeof value === "string" && value !== "") {
-				process.env[key] = value;
-			}
-		}
+		seedProviderEnv(this.env);
 		const runnerUrl = this.env.PIG_RUNNER_URL?.trim();
 		const runnerToken = this.env.PIG_RUNNER_TOKEN?.trim();
 		const wantsOutbound =
@@ -109,6 +102,9 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				await writeCall({ ...doc, deliveredAt: Date.now() });
 				return call;
 			},
+			onCallPersisted: () => {
+				void this.#dispatchPendingToWebSocket();
+			},
 		});
 		const runner: RunnerTransport | null =
 			!wantsOutbound && runnerUrl && runnerToken
@@ -117,15 +113,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					? new OutboundRunnerClient(bridge)
 					: null;
 		this.#runnerBridge = wantsOutbound ? bridge : null;
-		const storage = await openDurableObjectSqliteStorage(
-			this.ctx.storage,
-			config.tablePrefix === "" ? {} : { prefix: config.tablePrefix },
-		);
-		const onWake = (wake: Wake) => {
-			void this.#arm(wake).catch((error) => {
-				console.error("Could not arm the PiG alarm", error);
-			});
-		};
+		const storage = await openDoStorage(this.ctx, config.tablePrefix);
 		const runtime = runner
 			? await createCloudflareCodingRuntime({
 					storage,
@@ -134,7 +122,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					logger,
 					runner,
 					recoveryMs: RECOVERY_ALARM_MS,
-					onWake,
+					onWake: this.#alarms.onWake,
 				})
 			: await createOrchestrationRuntime({
 					storage,
@@ -142,7 +130,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					clients,
 					logger,
 					recoveryMs: RECOVERY_ALARM_MS,
-					onWake,
+					onWake: this.#alarms.onWake,
 				});
 		this.#runtime = runtime;
 		await this.#dropInheritedRunnerCall();
@@ -151,7 +139,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				this.ctx.abort("PiG harness failed");
 			}
 		});
-		await this.#arm(runtime.wake());
+		await this.#alarms.arm(runtime.wake());
 		runtime.resume();
 	}
 
@@ -190,49 +178,98 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		return this.#runtime;
 	}
 
-	#arm(wake: Wake): Promise<void> {
+	#openRunnerSockets(): WebSocket[] {
+		return this.ctx
+			.getWebSockets(RUNNER_WS_TAG)
+			.filter((socket) => socket.readyState === WS_READY_STATE_OPEN);
+	}
+
+	#dispatchPendingToWebSocket(): Promise<void> {
 		const run = async () => {
-			const recovery = Date.now() + RECOVERY_ALARM_MS;
-			const at =
-				wake.active && wake.at !== undefined
-					? Math.min(recovery, wake.at)
-					: wake.active
-						? recovery
-						: wake.at;
-			if (at === undefined) {
-				await this.ctx.storage.deleteAlarm();
-			} else {
-				await this.ctx.storage.setAlarm(at);
+			const bridge = this.#runnerBridge;
+			if (!bridge) return;
+			const sockets = this.#openRunnerSockets();
+			const target = sockets[sockets.length - 1];
+			if (!target) return;
+			const call = await bridge.poll();
+			if (!call) return;
+			try {
+				target.send(JSON.stringify({ type: "call", call }));
+			} catch (error) {
+				console.warn("Could not push runner call over WebSocket", {
+					callId: call.id,
+					operation: call.operation,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				try {
+					target.close(1011, "send failed");
+				} catch {
+					// ignore
+				}
 			}
 		};
-		const next = this.#alarmQueue.then(run, run);
-		this.#alarmQueue = next.catch(() => {});
+		const next = this.#dispatchQueue.then(run, run);
+		this.#dispatchQueue = next.catch(() => {});
 		return next;
 	}
 
-	async #refreshAlarm(): Promise<void> {
-		const at = await this.#requireRuntime().nextAlarm(Date.now());
-		const run = async () => {
-			if (at === undefined) {
-				await this.ctx.storage.deleteAlarm();
-			} else {
-				await this.ctx.storage.setAlarm(at);
-			}
-		};
-		const next = this.#alarmQueue.then(run, run);
-		this.#alarmQueue = next.catch(() => {});
-		await next;
+	override async alarm(): Promise<void> {
+		await this.#alarms.setAt(await this.#requireRuntime().nextAlarm(Date.now()));
+		this.#requireRuntime().resume();
 	}
 
-	override async alarm(): Promise<void> {
-		await this.#refreshAlarm();
-		this.#requireRuntime().resume();
+	override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+		if (message === "ping") {
+			ws.send("pong");
+		}
+	}
+
+	override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+		try {
+			ws.close(code, reason);
+		} catch {
+			// already closed
+		}
+	}
+
+	override async webSocketError(ws: WebSocket): Promise<void> {
+		try {
+			ws.close(1011, "error");
+		} catch {
+			// already closed
+		}
 	}
 
 	override async fetch(request: Request): Promise<Response> {
 		const runtime = this.#requireRuntime();
 		const url = new URL(request.url);
 		try {
+			if (request.method === "GET" && url.pathname === "/runner/connect") {
+				if (!this.#runnerBridge) {
+					return Response.json(
+						{ error: "this PiG does not accept an outbound runner" },
+						{ status: 404 },
+					);
+				}
+				if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+					return Response.json({ error: "expected WebSocket upgrade" }, { status: 426 });
+				}
+				const pair = new WebSocketPair();
+				const client = pair[0];
+				const server = pair[1];
+				const previous = this.ctx.getWebSockets(RUNNER_WS_TAG);
+				this.ctx.acceptWebSocket(server, [RUNNER_WS_TAG]);
+				for (const old of previous) {
+					if (old === server) continue;
+					try {
+						old.close(1000, "superseded");
+					} catch {
+						// ignore
+					}
+				}
+				void this.#dispatchPendingToWebSocket();
+				return new Response(null, { status: 101, webSocket: client });
+			}
 			if (request.method === "POST" && url.pathname === "/admit") {
 				const input = (await request.json()) as {
 					event: string;

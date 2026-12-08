@@ -2,9 +2,16 @@ import type { ExportedHandler } from "@cloudflare/workers-types";
 import { PIG_CAPABILITIES } from "../dispatch/capabilities.ts";
 import { parseDispatchEnvelope } from "../dispatch/input.ts";
 import { dispatchIdempotencyKey, dispatchRepository, isValidDispatchKey } from "../dispatch/plan.ts";
+import {
+	ILINK_ROUTE_PREFIX,
+	ilinkDoRequest,
+	routeIlinkRequest,
+} from "../ilink/http.ts";
 import { extractRepository } from "../webhooks/extract.ts";
 import { verifyWebhookSignatureWebCrypto } from "../webhooks/verify-webcrypto.ts";
+import { r2MediaStore } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
+import { IlinkDurableObject } from "./ilink-do.ts";
 import { RepoDurableObject } from "./repo-do.ts";
 
 function json(body: unknown, status = 200): Response {
@@ -60,8 +67,8 @@ async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Resp
 }
 
 /**
- * The outbound runner polls the Worker because a Durable Object has no address
- * of its own; the repository in the body decides which one receives the call.
+ * The outbound runner connects to or polls the Worker because a Durable Object
+ * has no address of its own; the repository decides which DO receives the call.
  */
 async function handleRunner(request: Request, env: CloudflareEnv, path: string): Promise<Response> {
 	const expected = env.PIG_RUNNER_TOKEN?.trim();
@@ -78,6 +85,21 @@ async function handleRunner(request: Request, env: CloudflareEnv, path: string):
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify(body),
 	});
+}
+
+async function handleRunnerConnect(request: Request, env: CloudflareEnv, url: URL): Promise<Response> {
+	const expected = env.PIG_RUNNER_TOKEN?.trim();
+	if (!expected) return json({ error: "no runner is configured" }, 404);
+	const authorization = request.headers.get("authorization") ?? "";
+	if (!authorization.startsWith("Bearer ") || !tokenEquals(authorization.slice(7).trim(), expected)) {
+		return json({ error: "unauthorized" }, 401);
+	}
+	if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+		return json({ error: "expected WebSocket upgrade" }, 426);
+	}
+	const repo = url.searchParams.get("repo")?.trim() ?? "";
+	if (!repo.includes("/")) return json({ error: "repo query parameter is required" }, 400);
+	return stubFor(env, repo).fetch(new Request("https://pig-do/runner/connect", request));
 }
 
 async function handleDispatch(request: Request, env: CloudflareEnv): Promise<Response> {
@@ -156,6 +178,12 @@ const worker: ExportedHandler<CloudflareEnv> = {
 					capabilities: PIG_CAPABILITIES,
 				});
 			}
+			if (url.pathname === "/api/runner/connect") {
+				if (request.method !== "GET") {
+					return json({ error: "method not allowed" }, 405);
+				}
+				return await handleRunnerConnect(request, env, url);
+			}
 			if (url.pathname === "/api/runner/poll" || url.pathname === "/api/runner/complete") {
 				if (request.method !== "POST") {
 					return json({ error: "method not allowed" }, 405);
@@ -170,6 +198,22 @@ const worker: ExportedHandler<CloudflareEnv> = {
 					return json({ error: "not found" }, env.PIG_ADMIN_TOKEN ? 401 : 404);
 				}
 				return await handleDispatch(request, env);
+			}
+			if (url.pathname.startsWith(ILINK_ROUTE_PREFIX)) {
+				const namespace = env.ILINK;
+				if (!namespace) return json({ error: "not found" }, 404);
+				return (await routeIlinkRequest(request as unknown as Request, url, {
+					secret: env.PIG_ILINK_SECRET,
+					adminToken: env.PIG_ADMIN_TOKEN,
+					now: () => Date.now(),
+					...(env.ILINK_MEDIA ? { media: r2MediaStore(env.ILINK_MEDIA) } : {}),
+					forward: (account, operation, forward) => {
+						const stub = namespace.get(namespace.idFromName(account));
+						return stub.fetch(
+							ilinkDoRequest(operation, forward) as unknown as Parameters<typeof stub.fetch>[0],
+						) as unknown as Promise<Response>;
+					},
+				})) as unknown as ReturnType<NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>>;
 			}
 			if (
 				request.method === "GET" &&
@@ -187,5 +231,5 @@ const worker: ExportedHandler<CloudflareEnv> = {
 	},
 };
 
-export { RepoDurableObject };
+export { IlinkDurableObject, RepoDurableObject };
 export default worker;
