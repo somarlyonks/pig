@@ -2,7 +2,6 @@ import type { Octokit } from "@octokit/rest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Context, JsonValue } from "@earendil-works/chord";
 import type { Models } from "@earendil-works/pi-ai/models";
-import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	defineTask,
@@ -41,7 +40,7 @@ import type { RepoConfig } from "../repo-config.ts";
 import { ModelResolutionError, resolveModel } from "./models.ts";
 import { runDurableAgent } from "./agent.ts";
 import { resolveIntentForJob, type MentionIntent } from "./intent-step.ts";
-import { JobDoc, appendEvent, type JobDocValue } from "./docs.ts";
+import { JobDoc, RepoDoc, appendEvent, type JobDocValue } from "./docs.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
 import {
 	ackText,
@@ -79,6 +78,7 @@ export interface JobTaskDeps {
 	cancelRepoJobs(repo: string, exceptTaskId: TaskId): Promise<{ cancelled: number; running: number }>;
 	workspaceFactory: WorkspaceFactory;
 	toolExtensions: { work: Extension; review: Extension };
+	decisionFetch?: typeof globalThis.fetch;
 }
 
 async function getInstallationToken(
@@ -162,7 +162,6 @@ interface PreparedJob {
 	repoInfo: RepositoryInfo;
 	repoConfig: RepoConfig;
 	settings: AgentSettings;
-	intentModel: Model<Api> | null;
 	jobDoc: JobDocValue;
 }
 
@@ -249,26 +248,9 @@ async function prepareJob(
 	if (shouldAck(input.request)) {
 		await progress.update(ackText(input.request));
 	}
-	const needsModel =
-		input.request.kind === "work" ||
-		input.request.kind === "review" ||
-		input.request.kind === "intent";
+	const needsModel = input.request.kind === "work" || input.request.kind === "review";
 	const settings = await resolveSettings(deps, repoConfig, needsModel);
-	let intentModel: Model<Api> | null = null;
-	if (input.request.kind === "intent") {
-		try {
-			intentModel = (
-				await resolveModel(
-					deps.models,
-					repoConfig.agent.model ?? deps.config.model ?? null,
-					repoConfig.agent.thinking ?? deps.config.thinking ?? null,
-				)
-			).model;
-		} catch (error) {
-			if (!(error instanceof ModelResolutionError)) throw error;
-		}
-	}
-	return { octokit, repoInfo, repoConfig, settings, intentModel, jobDoc };
+	return { octokit, repoInfo, repoConfig, settings, jobDoc };
 }
 
 function buildBaseContext(
@@ -433,7 +415,7 @@ async function handleFailure(
 			progress,
 			`PiG hit a temporary problem and will retry (attempt ${nextAttempt}/${input.maxAttempts}).`,
 		);
-		await runtime.commit(async (tx) => {
+		await runtime.commit(async (tx, current) => {
 			const doc = await tx.doc(JobDoc, jobKey(task.id), null);
 			doc.status = "queued";
 			doc.attempt = nextAttempt;
@@ -446,6 +428,7 @@ async function handleFailure(
 					phase: "run",
 					previousTaskId: null,
 					attempt: nextAttempt,
+					...(current.state.checkpoint.chained ? { chained: true } : {}),
 				},
 			};
 		}, context);
@@ -528,6 +511,10 @@ async function runPhase(
 				repoConfig: prepared.repoConfig,
 				fallbackModel: deps.config.model ?? null,
 				fallbackThinking: deps.config.thinking ?? null,
+				decisionModel: deps.config.decisionModel,
+				modelGateway: deps.config.modelGateway,
+				...(deps.decisionFetch ? { decisionFetch: deps.decisionFetch } : {}),
+				signal: runtime.signal,
 				appSlug: deps.config.appSlug,
 				repo: task.input.repo,
 				request: requested,
@@ -535,11 +522,66 @@ async function runPhase(
 				now: () => runtime.now(),
 			});
 			request = resolution.request;
-			if (resolution.resolved) {
-				const intent = resolution.resolved;
+			const resolvedNow = resolution.resolved
+				? (resolution.resolved as unknown as JsonValue)
+				: null;
+			if (request.kind === "work" || request.kind === "review") {
+				if (!state.chained) {
+					let waited = false;
+					await runtime.commit(async (tx, current) => {
+						const repoDoc = await tx.doc(RepoDoc, task.input.repo, null);
+						const predecessor = repoDoc.tailTaskId;
+						const previous =
+							predecessor !== null && predecessor !== Number(task.id)
+								? await tx.task(predecessor as TaskId)
+								: undefined;
+						repoDoc.tailTaskId = Number(task.id);
+						const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+						if (resolvedNow !== null) {
+							doc.resolvedIntent = resolvedNow;
+						}
+						doc.updatedAt = runtime.now();
+						const nextCheckpoint: JobTaskCheckpoint = {
+							...current.state.checkpoint,
+							previousTaskId: null,
+							chained: true,
+						};
+						if (previous && previous.state.status !== "terminal") {
+							waited = true;
+							doc.status = "queued";
+							return {
+								status: "waiting",
+								on: [predecessor as TaskId],
+								policy: "allSettled",
+								checkpoint: nextCheckpoint,
+							};
+						}
+						return {
+							status: "running",
+							checkpoint: nextCheckpoint,
+						};
+					}, context);
+					if (waited) {
+						return;
+					}
+				} else if (resolvedNow !== null) {
+					await runtime.commit(async (tx) => {
+						const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+						doc.resolvedIntent = resolvedNow;
+						doc.updatedAt = runtime.now();
+						return undefined;
+					}, context);
+				}
+				if (shouldAck(request)) {
+					await progress.update(ackText(request));
+				}
+				if (prepared.settings.model === null) {
+					prepared.settings = await resolveSettings(deps, prepared.repoConfig, true);
+				}
+			} else if (resolvedNow !== null) {
 				await runtime.commit(async (tx) => {
 					const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-					doc.resolvedIntent = intent as unknown as JsonValue;
+					doc.resolvedIntent = resolvedNow;
 					doc.updatedAt = runtime.now();
 					return undefined;
 				}, context);
@@ -627,7 +669,16 @@ async function abortPhase(
 			});
 		}
 	}
-	if (input.request.kind === "work" || input.request.kind === "review") {
+	const resolvedIntentKind =
+		typeof (jobDoc.resolvedIntent as { kind?: unknown } | null)?.kind === "string"
+			? (jobDoc.resolvedIntent as { kind: string }).kind
+			: null;
+	if (
+		input.request.kind === "work" ||
+		input.request.kind === "review" ||
+		resolvedIntentKind === "work" ||
+		resolvedIntentKind === "review"
+	) {
 		try {
 			const workspace = await deps.workspaceFactory({
 				config: deps.config,

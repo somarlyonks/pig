@@ -121,7 +121,12 @@ function commentPayload(body: string, id = 1001): Record<string, unknown> {
 }
 
 async function setup(
-	options: { repoFailure?: number | null; replies?: string[] } = {},
+	options: {
+		repoFailure?: number | null;
+		replies?: string[];
+		decisionModel?: string;
+		decisionFetch?: typeof globalThis.fetch;
+	} = {},
 ) {
 	const state: FakeState = {
 		permission: "write",
@@ -141,12 +146,33 @@ async function setup(
 		faux.setResponses(options.replies.map((text) => fauxAssistantMessage(text)));
 		models.setProvider(faux.provider);
 	}
+	const runtimeConfig = config();
+	if (options.decisionModel) {
+		runtimeConfig.decisionModel = options.decisionModel;
+		runtimeConfig.modelGateway = {
+			baseUrl: "https://gateway.example.com/v1",
+			apiKey: "sk-test-gateway",
+			models: [
+				{
+					id: "subq/subq-snap-1.3",
+					alias: null,
+					name: null,
+					reasoning: null,
+					input: null,
+					contextWindow: null,
+					maxTokens: null,
+					cost: null,
+				},
+			],
+		};
+	}
 	const runtime = await createOrchestrationRuntime({
 		storage: new MemoryStorage(),
-		config: config(),
+		config: runtimeConfig,
 		clients,
 		logger,
 		...(options.replies ? { models } : {}),
+		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
 	});
 	return { runtime, state };
 }
@@ -350,6 +376,38 @@ test("still refuses a code change on a host with no runner", async () => {
 		assert.match(
 			[...app.state.comments.values()].join("\n"),
 			/no coding execution host/,
+		);
+	} finally {
+		await app.runtime.shutdown();
+	}
+});
+
+test("routes mentions with SubQ decision model in orchestration mode", async () => {
+	const app = await setup({
+		decisionModel: "gateway/subq/subq-snap-1.3",
+		decisionFetch: (async () =>
+			Response.json({
+				answers: {
+					intent: { choice: "reply", confidence: 0.92 },
+					needs_code_change: { noul: 0.05 },
+				},
+			})) as typeof globalThis.fetch,
+		replies: ["Everything looks quiet right now."],
+	});
+	try {
+		const result = await app.runtime.admit({
+			event: "issue_comment",
+			deliveryId: "d-subq-orch",
+			payload: commentPayload("@pig anything running?"),
+		});
+		assert.equal(result.status, 202);
+		await app.runtime.harness.waitForTask(
+			Number(result.body.jobId) as never,
+			BACKGROUND_CONTEXT,
+		);
+		assert.match(
+			[...app.state.comments.values()].join("\n"),
+			/Everything looks quiet right now\./,
 		);
 	} finally {
 		await app.runtime.shutdown();

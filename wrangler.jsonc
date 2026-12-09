@@ -56,6 +56,7 @@
         "PIG_ALLOWED_ACTORS": "somarlyonks",
         "PIG_RUNNER_TRANSPORT": "outbound",
         "PIG_MODEL": "gateway/opendesign/deepseek-v4.1-flash",
+        "PIG_DECISION_MODEL": "gateway/subq/subq-snap-1.3",
         "PIG_THINKING": "high"
         // Secrets:
         // npx wrangler secret put PIG_MODEL_GATEWAY

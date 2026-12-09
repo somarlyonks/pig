@@ -207,14 +207,18 @@ test("queues cancellation without touching jobs in the planner", () => {
 	assert.equal(plan.maxAttempts, 1);
 });
 
-test("defers an unrecognised command to intent resolution", () => {
+test("defers an unrecognised command to non-blocking intent resolution", () => {
 	const plan = admission(
 		planWebhook("issue_comment", issueCommentPayload({ body: "@pig release banana" }), "pig"),
 	);
 	assert.equal(plan.jobKind, "intent");
-	assert.equal(plan.chained, true);
+	assert.equal(plan.chained, false);
 	assert.equal(plan.request.kind, "intent");
 	assert.equal(plan.request.kind === "intent" ? plan.request.text : null, "release banana");
+	assert.equal(
+		plan.request.kind === "intent" ? plan.request.threadBody : null,
+		"An issue",
+	);
 });
 
 test("handles inline review comments with file and line context", () => {

@@ -38,10 +38,13 @@ function repoServed(servedRepos: readonly string[], repo: string): boolean {
 	return servedRepos.includes(repo.toLowerCase());
 }
 
+const MAX_THREAD_BODY_EXCERPT = 4000;
+
 interface CommandJobInput {
 	repo: RepositoryWebhook;
 	actor: string;
 	source: IssueAnchor | PullRequestAnchor;
+	threadBody: string | null;
 	trigger: TriggerContext;
 	command: ParsedCommand;
 	keyPrefix: string;
@@ -118,14 +121,19 @@ function buildCommentAdmission(input: CommandJobInput): AdmissionPlan {
 		receivedAt: input.now,
 	};
 
-	const admit = (jobKind: JobKind, request: JobRequest, maxAttempts: number): AdmissionPlan => ({
+	const admit = (
+		jobKind: JobKind,
+		request: JobRequest,
+		maxAttempts: number,
+		chained = true,
+	): AdmissionPlan => ({
 		installationId: input.repo.installationId,
 		repo: input.repo.repo,
 		jobKind,
 		request,
 		idempotencyKey: key,
 		maxAttempts,
-		chained: true,
+		chained,
 	});
 
 	switch (command.kind) {
@@ -154,12 +162,23 @@ function buildCommentAdmission(input: CommandJobInput): AdmissionPlan {
 				2,
 			);
 		}
-		case "intent":
+		case "intent": {
+			const excerpt = input.threadBody?.trim().slice(0, MAX_THREAD_BODY_EXCERPT) ?? "";
 			return admit(
 				"intent",
-				{ kind: "intent", text: command.text, source: input.source, ...base },
+				{
+					kind: "intent",
+					text: command.text,
+					source: input.source,
+					...(excerpt ? { threadBody: excerpt } : {}),
+					...base,
+				},
 				2,
+				// Intent classification runs immediately without waiting behind active coding jobs;
+				// coding intents attach to the repository serial chain after classification.
+				false,
 			);
+		}
 		case "work":
 			return admit(
 				"work",
@@ -228,6 +247,7 @@ function handleIssueComment(
 			repo,
 			actor: login,
 			source,
+			threadBody: asString(issue.body),
 			trigger,
 			command,
 			keyPrefix: `comment:${repo.repo}:${commentId}`,
@@ -299,6 +319,7 @@ function handleReviewComment(
 			repo,
 			actor: login,
 			source: { type: "pull_request", number, title: asString(pullRequest?.title) },
+			threadBody: asString(pullRequest?.body),
 			trigger,
 			command,
 			keyPrefix: `review-comment:${repo.repo}:${commentId}`,

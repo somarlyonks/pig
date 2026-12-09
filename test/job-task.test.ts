@@ -23,7 +23,7 @@ import type { AppConfig } from "../src/config.ts";
 import type { GitHubClients } from "../src/github/app.ts";
 import { RepoConfigLoader } from "../src/github/repo-config.ts";
 import { runGit } from "../src/git.ts";
-import { JobDoc } from "../src/durable/docs.ts";
+import { JobDoc, RepoDoc } from "../src/durable/docs.ts";
 import {
 	createJobTask,
 	type JobTaskInput,
@@ -292,6 +292,9 @@ interface HarnessOptions {
 	repoFailure?: number | null;
 	remoteUrl?: string;
 	responses?: ReturnType<typeof fauxAssistantMessage>[];
+	decisionModel?: string;
+	decisionFetch?: typeof globalThis.fetch;
+	cancelRepoJobs?: () => Promise<{ cancelled: number; running: number }>;
 }
 
 interface TestHarness {
@@ -336,6 +339,25 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 	};
 	const logger = silentLogger();
 	const config = baseConfig(workspaceRoot);
+	if (options.decisionModel) {
+		config.decisionModel = options.decisionModel;
+		config.modelGateway = {
+			baseUrl: "https://gateway.example.com/v1",
+			apiKey: "sk-test-gateway",
+			models: [
+				{
+					id: "subq/subq-snap-1.3",
+					alias: null,
+					name: null,
+					reasoning: null,
+					input: null,
+					contextWindow: null,
+					maxTokens: null,
+					cost: null,
+				},
+			],
+		};
+	}
 	const octokit = fakeOctokit(state);
 	const clients: GitHubClients = {
 		app: octokit,
@@ -368,7 +390,9 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 		models,
 		harness,
 		listJobs: async () => [],
-		cancelRepoJobs: async () => ({ cancelled: 0, running: 0 }),
+		cancelRepoJobs:
+			options.cancelRepoJobs ?? (async () => ({ cancelled: 0, running: 0 })),
+		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
 		workspaceFactory: (workspaceOptions) =>
 			createLocalWorkspace({
 				...workspaceOptions,
@@ -942,7 +966,7 @@ test("answers a console control command on the job instead of GitHub", async () 
 	}
 });
 
-function intentRequest(text: string): JobRequest {
+function intentRequest(text: string): Extract<JobRequest, { kind: "intent" }> {
 	return {
 		kind: "intent",
 		origin: "github",
@@ -1005,6 +1029,141 @@ test("resolves a natural-language stop into cancellation", async () => {
 		assert.match([...app.state.comments.values()].join("\n"), /Cancellation requested/);
 	} finally {
 		await app.close();
+	}
+});
+
+test("routes natural-language reply through SubQ decision model and answers with chat model", async () => {
+	let systemOneCalls = 0;
+	const app = await setup({
+		decisionModel: "gateway/subq/subq-snap-1.3",
+		decisionFetch: (async (input: string | URL | Request) => {
+			assert.equal(String(input), "https://gateway.example.com/v1/systemone");
+			systemOneCalls += 1;
+			return Response.json({
+				answers: {
+					intent: { choice: "reply", confidence: 0.93 },
+					needs_code_change: { noul: 0.04 },
+				},
+			});
+		}) as typeof globalThis.fetch,
+		responses: [fauxAssistantMessage("No jobs are running right now.")],
+	});
+	try {
+		const id = await app.run(intentRequest("any updates on this PR?"));
+		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
+		assert.equal(record.state.outcome?.status, "completed");
+		assert.equal(systemOneCalls, 1);
+		const doc = await app.harness.snapshot(JobDoc, String(id), BACKGROUND_CONTEXT);
+		assert.deepEqual(doc?.resolvedIntent, {
+			kind: "reply",
+			text: "No jobs are running right now.",
+		});
+		assert.match([...app.state.comments.values()].join("\n"), /No jobs are running right now/);
+	} finally {
+		await app.close();
+	}
+});
+
+test("SubQ natural-language cancel interrupts a live repo chain without waiting behind it", async () => {
+	let cancelledRunning = false;
+	const app = await setup({
+		decisionModel: "gateway/subq/subq-snap-1.3",
+		decisionFetch: (async () =>
+			Response.json({
+				answers: {
+					intent: { choice: "cancel", confidence: 0.97 },
+					needs_code_change: { noul: 0.01 },
+				},
+			})) as typeof globalThis.fetch,
+		cancelRepoJobs: async () => {
+			cancelledRunning = true;
+			return { cancelled: 1, running: 1 };
+		},
+	});
+	try {
+		const sleeperId = await app.sleeper();
+		await app.harness.commit(async (tx) => {
+			const repoDoc = await tx.doc(RepoDoc, REPO.full_name, null);
+			repoDoc.tailTaskId = Number(sleeperId);
+			return undefined;
+		}, BACKGROUND_CONTEXT);
+
+		// Intent task starts with previousTaskId: null (unchained) and completes immediately.
+		const id = await app.run(intentRequest("stop whatever is running"));
+		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
+		assert.equal(record.state.outcome?.status, "completed");
+		assert.equal(cancelledRunning, true);
+		assert.match([...app.state.comments.values()].join("\n"), /Cancellation requested/);
+
+		// Tail stays pointed at the sleeper because control intents never join the chain.
+		const repoDoc = await app.harness.snapshot(RepoDoc, REPO.full_name, BACKGROUND_CONTEXT);
+		assert.equal(repoDoc?.tailTaskId, Number(sleeperId));
+		await app.harness.abortTask(sleeperId, BACKGROUND_CONTEXT);
+	} finally {
+		await app.close();
+	}
+});
+
+test("SubQ work intent late-chains behind an active repo job and reuses cached intent on wake", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-late-chain-"));
+	const { bare } = await prepareRemote(root, false);
+	let systemOneCalls = 0;
+	const app = await setup({
+		remoteUrl: bare,
+		decisionModel: "gateway/subq/subq-snap-1.3",
+		decisionFetch: (async () => {
+			systemOneCalls += 1;
+			return Response.json({
+				answers: {
+					intent: { choice: "work", confidence: 0.94 },
+					needs_code_change: { noul: 0.91 },
+				},
+			});
+		}) as typeof globalThis.fetch,
+		responses: [fauxAssistantMessage("No changes needed.")],
+	});
+	try {
+		const sleeperId = await app.sleeper();
+		await app.harness.commit(async (tx) => {
+			const repoDoc = await tx.doc(RepoDoc, REPO.full_name, null);
+			repoDoc.tailTaskId = Number(sleeperId);
+			return undefined;
+		}, BACKGROUND_CONTEXT);
+
+		const id = await app.run({
+			...intentRequest("add a test for edge cases"),
+			source: { type: "issue", number: 7, title: "An issue" },
+		});
+
+		// Wait until the intent job has classified and parked waiting behind the sleeper.
+		const deadline = Date.now() + 5_000;
+		let parked = false;
+		while (Date.now() < deadline) {
+			const current = await app.harness.getTask(id, BACKGROUND_CONTEXT);
+			if (current?.state.status === "waiting") {
+				parked = true;
+				break;
+			}
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		assert.equal(parked, true, "work intent must wait behind the active repository tail");
+		assert.equal(systemOneCalls, 1);
+
+		const repoDoc = await app.harness.snapshot(RepoDoc, REPO.full_name, BACKGROUND_CONTEXT);
+		assert.equal(repoDoc?.tailTaskId, Number(id));
+
+		// Completing/aborting the predecessor wakes the late-chained work job.
+		await app.harness.abortTask(sleeperId, BACKGROUND_CONTEXT);
+		const settled = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
+		assert.equal(settled.state.outcome?.status, "completed");
+		assert.equal(
+			systemOneCalls,
+			1,
+			"waking after waiting must reuse the checkpointed intent instead of calling SubQ again",
+		);
+	} finally {
+		await app.close();
+		rmSync(root, { recursive: true, force: true });
 	}
 });
 

@@ -93,6 +93,8 @@ export interface IntentJobRequest extends JobRequestBase {
 	kind: "intent";
 	source: IssueAnchor | PullRequestAnchor;
 	text: string;
+	/** Optional excerpt of the issue or pull request body for intent routing. */
+	threadBody?: string | null;
 }
 
 export type JobRequest =

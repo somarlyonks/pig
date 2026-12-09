@@ -18,6 +18,8 @@ export interface JobTaskCheckpoint {
 	phase: "run";
 	previousTaskId: number | null;
 	attempt: number;
+	/** Set once an unchained intent task has attached to the repository job chain. */
+	chained?: boolean;
 }
 
 export interface JobTaskResult {

@@ -46,6 +46,7 @@ export interface OrchestrationTaskDeps {
 	harness: Harness;
 	listJobs(repo: string, limit: number): Promise<JobSummary[]>;
 	cancelRepoJobs(repo: string, exceptTaskId: TaskId): Promise<{ cancelled: number; running: number }>;
+	decisionFetch?: typeof globalThis.fetch;
 }
 
 export type OrchestrationTaskDefinition = Task<
@@ -330,6 +331,10 @@ async function runPhase(
 				repoConfig: prepared.repoConfig,
 				fallbackModel: deps.config.model ?? null,
 				fallbackThinking: deps.config.thinking ?? null,
+				decisionModel: deps.config.decisionModel,
+				modelGateway: deps.config.modelGateway,
+				...(deps.decisionFetch ? { decisionFetch: deps.decisionFetch } : {}),
+				signal: runtime.signal,
 				appSlug: deps.config.appSlug,
 				repo: task.input.repo,
 				request: requested,

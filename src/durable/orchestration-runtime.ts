@@ -44,6 +44,7 @@ export interface OrchestrationRuntimeOptions {
 	logger: Logger;
 	configLoader?: RepoConfigLoader;
 	models?: Models;
+	decisionFetch?: typeof globalThis.fetch;
 	now?: () => number;
 	onWake?: (wake: Wake) => void;
 	onReport?: (report: Report) => void;
@@ -107,6 +108,7 @@ export async function createOrchestrationRuntime(
 			listJobsForRepo(harness, ORCHESTRATION_TASK_NAME, repo, limit),
 		cancelRepoJobs: (repo, except) =>
 			cancelJobsForRepo(harness, ORCHESTRATION_TASK_NAME, repo, except),
+		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
 	});
 	registry.install({ name: "pig.orchestration", tasks: [task] });
 	harness.resume();

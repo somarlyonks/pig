@@ -26,7 +26,7 @@ Users interact by commenting on an issue or pull request:
 | `@pig cancel` | Cancel queued/waiting/sleeping jobs and stop the running job |
 | `@pig help` | Show usage |
 
-An explicit keyword (`fix`, `review`, `cancel`, `stop`, `help`) is resolved at planning time and costs no model call. Any other text becomes an `intent` job: admission is committed first, then the job resolves the text with a model into work, review, cancel, help, or a reply, and records that resolution in its checkpoint so a retry reuses it. This keeps the command key stable, makes the decision auditable, and means a question or a compliment never turns into a pull request. A host that cannot run a model resolves nothing: it answers with a notice.
+An explicit keyword (`fix`, `review`, `cancel`, `stop`, `help`) is resolved at planning time and costs no model call. Any other text becomes an `intent` job: admission is committed first without joining the per-repository serial chain, then the job verifies authorization and resolves the text into work, review, cancel, help, or a reply — using the dedicated decision model (`PIG_DECISION_MODEL`, such as `gateway/subq/subq-snap-1.3` over `<gateway>/systemone`) when configured, or the repository's chat model otherwise — and records that resolution in its checkpoint so a retry reuses it. Control intents (`cancel`, `help`, `reply`) finish immediately without waiting behind active coding jobs (when a decision model resolves `reply`, the chat model writes a short answer if configured); coding intents (`work`, `review`) atomically attach to the repository's serial chain before starting work. This keeps the command key stable, makes the decision auditable, lets natural-language cancellation interrupt running work, and means a question or a compliment never turns into a pull request. A host that cannot run a model resolves nothing: it answers with a notice.
 
 An instance may also claim the repositories it serves (`PIG_REPOS`). A delivery for any other repository is recorded and ignored, so two PiG instances cannot both work the same repository by accident.
 
@@ -96,7 +96,7 @@ Ignored events (no mention, bot author, unsupported action) also record their de
 ### Ordering and concurrency
 
 - Agent jobs for one repository run in admission order. Each new job task waits on the previous agent job task for that repository before doing work. A terminal, failed, or cancelled predecessor does not block the successor.
-- Control jobs (`help`, `cancel`, and notices) bypass the repository chain so cancellation stays responsive. An `intent` job is chained, because it may become work. They still require authorization.
+- Control jobs (`help`, `cancel`, and notices) bypass the repository chain so cancellation stays responsive. An `intent` job also starts unchained so authorization and intent classification run immediately (allowing natural-language cancellation and replies without waiting behind long coding jobs); if it resolves to `work` or `review`, it atomically joins the repository chain before starting coding work. They still require authorization.
 - Different repositories may run concurrently. There is no global concurrency cap in v1; the operator limits concurrency by limiting repositories and host resources.
 
 ### Retries and recovery
