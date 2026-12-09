@@ -24,7 +24,7 @@ import { createLocalWorkspace } from "./local-workspace.ts";
 import { createModelRuntime } from "./models.ts";
 import type { PigApp } from "./runtime-types.ts";
 import { JOB_TASK_NAME } from "./task-types.ts";
-import { ReviewTools, WorkTools } from "./tools.ts";
+import { createReviewTools, createWorkTools } from "./tools.ts";
 
 export async function openPigApp(config: AppConfig, logger: Logger): Promise<PigApp> {
 	const clients = createGitHubClients(config, logger);
@@ -35,8 +35,11 @@ export async function openPigApp(config: AppConfig, logger: Logger): Promise<Pig
 		config.tablePrefix === "" ? {} : { prefix: config.tablePrefix },
 	);
 	const registry = createRegistry();
-	registry.install(WorkTools);
-	registry.install(ReviewTools);
+	const webTools = config.deepseekApiKey ? { apiKey: config.deepseekApiKey } : null;
+	const workTools = createWorkTools(webTools);
+	const reviewTools = createReviewTools(webTools);
+	registry.install(workTools);
+	registry.install(reviewTools);
 
 	const harness = await Harness.open(
 		storage,
@@ -77,7 +80,7 @@ export async function openPigApp(config: AppConfig, logger: Logger): Promise<Pig
 		cancelRepoJobs: (repo, except) =>
 			cancelJobsForRepo(harness, JOB_TASK_NAME, repo, except),
 		workspaceFactory: (options) => createLocalWorkspace(options),
-		toolExtensions: { work: WorkTools, review: ReviewTools },
+		toolExtensions: { work: workTools, review: reviewTools },
 	});
 	registry.install({ name: "pig.jobs", tasks: [jobTask] });
 	harness.resume();

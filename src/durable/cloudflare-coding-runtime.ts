@@ -42,6 +42,7 @@ export interface CloudflareCodingRuntimeOptions {
 	runner: RunnerTransport;
 	remoteUrlForRepo?: (repo: string) => string;
 	configLoader?: RepoConfigLoader;
+	webFetch?: typeof fetch;
 	now?: () => number;
 	onWake?: (wake: Wake) => void;
 	onReport?: (report: Report) => void;
@@ -72,8 +73,14 @@ export async function createCloudflareCodingRuntime(
 	const models = createModelRuntime(config.modelGateway);
 	const remoteUrlForRepo =
 		options.remoteUrlForRepo ?? ((repo: string) => `https://github.com/${repo}.git`);
-	const workTools = createRemoteWorkTools(options.runner);
-	const reviewTools = createRemoteReviewTools(options.runner);
+	const webTools = config.deepseekApiKey
+		? {
+				apiKey: config.deepseekApiKey,
+				fetch: options.webFetch ?? ((input, init) => fetch(input, init)),
+			}
+		: null;
+	const workTools = createRemoteWorkTools(options.runner, webTools);
+	const reviewTools = createRemoteReviewTools(options.runner, webTools);
 	registry.install(workTools);
 	registry.install(reviewTools);
 	const onReport =

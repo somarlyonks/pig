@@ -1,4 +1,4 @@
-import { defineExtension, hook, ToolTask } from "@earendil-works/pi-durable";
+import { defineExtension, hook, ToolTask, type Extension } from "@earendil-works/pi-durable";
 import {
 	createBashTool,
 	createEditTool,
@@ -8,6 +8,7 @@ import {
 
 export { buildShellEnvironment } from "../shell-env.ts";
 import { buildShellEnvironment } from "../shell-env.ts";
+import { createWebTools, type WebToolsOptions } from "./web-tools.ts";
 
 const shellEnvironment = buildShellEnvironment();
 
@@ -18,10 +19,20 @@ const bash = createBashTool({
 	},
 });
 
-export const WorkTools = defineExtension({
-	name: "pig.work-tools",
-	tools: [createReadTool(), createWriteTool(), createEditTool(), bash],
-});
+export function createWorkTools(webTools?: WebToolsOptions | null): Extension {
+	return defineExtension({
+		name: "pig.work-tools",
+		tools: [
+			createReadTool(),
+			createWriteTool(),
+			createEditTool(),
+			bash,
+			...(webTools ? createWebTools(webTools) : []),
+		],
+	});
+}
+
+export const WorkTools = createWorkTools();
 
 export function normalizeToolPath(path: string): string {
 	return path.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -54,9 +65,17 @@ export const reviewWriteGuard = hook(ToolTask, {
 	},
 });
 
-export const ReviewTools = defineExtension({
-	name: "pig.review-tools",
-	tools: [createReadTool(), createWriteTool()],
-	hooks: [reviewWriteGuard],
-});
+export function createReviewTools(webTools?: WebToolsOptions | null): Extension {
+	return defineExtension({
+		name: "pig.review-tools",
+		tools: [
+			createReadTool(),
+			createWriteTool(),
+			...(webTools ? createWebTools(webTools) : []),
+		],
+		hooks: [reviewWriteGuard],
+	});
+}
+
+export const ReviewTools = createReviewTools();
 

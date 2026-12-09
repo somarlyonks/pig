@@ -7,6 +7,7 @@ import {
 import type { Context, JsonValue } from "@earendil-works/chord";
 import { AgentWorkspaceDoc } from "./agent-workspace-doc.ts";
 import type { RunnerTransport } from "./remote-runner.ts";
+import { createWebTools, type WebToolsOptions } from "./web-tools.ts";
 
 type Json = { [key: string]: JsonValue };
 
@@ -197,7 +198,10 @@ function createBashTool(client: RunnerTransport) {
 	});
 }
 
-export function createRemoteWorkTools(client: RunnerTransport): Extension {
+export function createRemoteWorkTools(
+	client: RunnerTransport,
+	webTools?: WebToolsOptions | null,
+): Extension {
 	return defineExtension({
 		name: "pig.remote-work-tools",
 		tools: [
@@ -206,17 +210,22 @@ export function createRemoteWorkTools(client: RunnerTransport): Extension {
 			createWriteTool(client, false),
 			createEditTool(client),
 			createBashTool(client),
+			...(webTools ? createWebTools(webTools) : []),
 		],
 	});
 }
 
-export function createRemoteReviewTools(client: RunnerTransport): Extension {
+export function createRemoteReviewTools(
+	client: RunnerTransport,
+	webTools?: WebToolsOptions | null,
+): Extension {
 	return defineExtension({
 		name: "pig.remote-review-tools",
 		tools: [
 			createReadTool(client),
 			createListTool(client),
 			createWriteTool(client, true),
+			...(webTools ? createWebTools(webTools) : []),
 		],
 	});
 }

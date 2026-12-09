@@ -173,6 +173,7 @@ A work request names its write target explicitly. The target is part of the comm
 **Agent constraints**:
 
 - The agent works in a throwaway checkout. It must not commit, amend, rebase, push, create pull requests, touch `.git/`, or use `.pig/` except for its result file.
+- When `DEEPSEEK_API_KEY` is configured on the host (Node or Cloudflare Worker), `work` and `review` jobs also receive host-side `web_search` and `web_fetch` tools backed by DeepSeek's Search/Fetch APIs (`src/durable/web-tools.ts`). They run in the host/Durable Object process, so `DEEPSEEK_API_KEY` never reaches the agent shell or coding runner.
 - PiG, not the agent, commits and pushes.
 - Workflow file changes (`.github/workflows/**`) are reverted before commit unless `work.allow_workflow_changes` is true and the GitHub App has the Workflows permission. The PR body/comment records any reverted files.
 - The PR title/body and commit message come from the agent's structured result when available; PiG falls back to the issue title and final agent message.
@@ -180,7 +181,7 @@ A work request names its write target explicitly. The target is part of the comm
 
 ## 5. Reviews
 
-- The pull request head is checked out read-only. The review agent can read files and write only `.pig/review.json`; it has no shell.
+- The pull request head is checked out read-only. The review agent can read files and write only `.pig/review.json`; it has no shell. When `DEEPSEEK_API_KEY` is configured on the host, it also receives host-side `web_search` and `web_fetch` tools (for verifying dependency release notes or public docs) while keeping the repository read-only.
 - PiG supplies the unified diff, PR metadata, changed-file stats, and an optional inline-comment focus. The agent can inspect surrounding code by reading files.
 - Findings are structured, with file path, line, side (`RIGHT` for new lines, `LEFT` for removed lines), severity (`blocker`, `issue`, `nit`), and Markdown body.
 - Only findings that map to a real line in the diff are posted inline. Others are listed in the review body with a reason.
@@ -308,7 +309,7 @@ PiG serves two external entry channels from one Cloudflare Worker + Durable Obje
 - Replies are formatted to plain text, split into WeChat-sized chunks, and checkpointed per chunk (`delivered` count + deterministic `clientId`) so retries never duplicate already-sent chunks.
 - When iLink returns session-expired (`errcode: -14`), the relay reports `status: "expired"` to the DO and pauses polling until fresh credentials are stored via `npm run ilink:login`.
 - **Cross-channel GitHub dispatch**: when `PIG_ILINK_GITHUB_ACTOR` (or a single login in `PIG_ALLOWED_ACTORS`) is configured and `REPOS` is bound, `IlinkDurableObject` equips the WeChat assistant with idempotent tools (`github_list_jobs`, `github_dispatch_work`, `github_dispatch_review`, `github_cancel_jobs`) that call `RepoDurableObject` directly inside Cloudflare using deterministic dispatch keys (`ilink:<taskId>:<callId>`). `RepoDurableObject` remains the sole authority for GitHub credentials, allowlists, and repository permissions.
-- **Live web tools**: when `DEEPSEEK_API_KEY` is set on the Worker, `IlinkDurableObject` equips the WeChat assistant with `web_search` and `web_fetch` tools (`src/ilink/web-tools.ts`) calling DeepSeek's official `/v1/tools/search` and `/v1/tools/fetch` APIs directly over HTTPS.
+- **Live web tools**: when `DEEPSEEK_API_KEY` is set on the host, `IlinkDurableObject`, `work` jobs, and `review` jobs all share the host-side `web_search` and `web_fetch` tools (`src/durable/web-tools.ts`, re-exported for iLink by `src/ilink/web-tools.ts`) calling DeepSeek's official `/v1/tools/search` and `/v1/tools/fetch` APIs directly over HTTPS.
 - **Authenticated Dispatch & Read API**: `POST /api/dispatch`, `GET /api/capabilities`, `GET /api/jobs`, and `GET /api/ilink/<account>/turns` remain available behind `PIG_ADMIN_TOKEN`. Dispatch is at-least-once and deduplicated by `dispatchKey` at admission.
 
 ## 9. Limits and non-goals (v1)
