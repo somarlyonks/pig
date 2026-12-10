@@ -30,6 +30,7 @@ import {
 	type JobTaskResult,
 } from "../src/durable/job-task.ts";
 import { WorkTools, ReviewTools } from "../src/durable/tools.ts";
+import { resolveBotCommitAuthor } from "../src/jobs/handlers/work.ts";
 import type { JobRequest } from "../src/jobs/types.ts";
 import { createLocalWorkspace } from "../src/durable/local-workspace.ts";
 import type { Logger } from "../src/logger.ts";
@@ -241,6 +242,11 @@ function fakeOctokit(state: FakeState): Octokit {
 				state.reviews.push(review);
 				return { data: review };
 			},
+		},
+		users: {
+			getByUsername: async (parameters: { username: string }) => ({
+				data: { id: 987654321, login: parameters.username, type: "Bot" },
+			}),
 		},
 	} as unknown as Octokit;
 }
@@ -625,6 +631,8 @@ test("opens a pull request from a work command", async () => {
 
 		const refs = await runGit(["ls-remote", bare], { cwd: root });
 		assert.match(refs.stdout, new RegExp(`refs/heads/${branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+		const commitIdentity = await runGit(["log", "-1", "--format=%an <%ae>", branch], { cwd: bare });
+		assert.equal(commitIdentity.stdout.trim(), "pig[bot] <987654321+pig[bot]@users.noreply.github.com>");
 		assert.equal(app.state.pullRequests.length, 1);
 		assert.equal(app.state.pullRequests[0]?.head, branch);
 		assert.equal(app.state.pullRequests[0]?.base, "main");
@@ -1209,4 +1217,41 @@ new file mode 100644
 		await app.close();
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("resolveBotCommitAuthor uses bot user id and falls back to appId on lookup failure", async () => {
+	const resolved = await resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: {
+			users: {
+				getByUsername: async ({ username }: { username: string }) => {
+					assert.equal(username, "yangs-pig[bot]");
+					return { data: { id: 355239046 } };
+				},
+			},
+		} as unknown as Octokit,
+	});
+	assert.deepEqual(resolved, {
+		name: "yangs-pig[bot]",
+		email: "355239046+yangs-pig[bot]@users.noreply.github.com",
+	});
+
+	const fallback = await resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: {
+			users: {
+				getByUsername: async () => {
+					throw new Error("rate limited");
+				},
+			},
+		} as unknown as Octokit,
+	});
+	assert.deepEqual(fallback, {
+		name: "yangs-pig[bot]",
+		email: "5709075+yangs-pig[bot]@users.noreply.github.com",
+	});
 });

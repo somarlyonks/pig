@@ -32,6 +32,42 @@ interface ResolvedAnchor {
 	title: string | null;
 }
 
+export interface CommitAuthorIdentity {
+	name: string;
+	email: string;
+}
+
+/**
+ * Resolves the GitHub App bot user's numeric ID so GitHub links the commit
+ * author/committer to the `[bot]` account and renders its avatar. The noreply
+ * address requires the bot user's ID (`GET /users/<slug>[bot]`), not the App ID.
+ */
+export async function resolveBotCommitAuthor(
+	context: Pick<CodingJobContext, "octokit" | "appSlug" | "appId" | "logger">,
+): Promise<CommitAuthorIdentity> {
+	const botLogin = `${context.appSlug}[bot]`;
+	let botUserId: number | null = null;
+	if (typeof context.octokit.users?.getByUsername === "function") {
+		try {
+			const { data } = await context.octokit.users.getByUsername({
+				username: botLogin,
+			});
+			if (typeof data.id === "number" && Number.isInteger(data.id) && data.id > 0) {
+				botUserId = data.id;
+			}
+		} catch (error) {
+			context.logger.warn("Could not resolve bot user id for commit author", {
+				botLogin,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+	return {
+		name: botLogin,
+		email: `${botUserId ?? context.appId}+${botLogin}@users.noreply.github.com`,
+	};
+}
+
 const ANCHOR_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_ANCHOR_TITLE = "PiG request";
 
@@ -659,12 +695,14 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 		`PiG: ${source.title}`,
 	);
 	context.signal.throwIfAborted();
+	const commitAuthor =
+		changedPaths.length > 0 ? await resolveBotCommitAuthor(context) : null;
 	const commitSha =
-		changedPaths.length > 0
+		changedPaths.length > 0 && commitAuthor
 			? await context.workspace.commitAll({
 					message: commitMessage,
-					name: "PiG",
-					email: `${context.appId}+${context.appSlug}[bot]@users.noreply.github.com`,
+					name: commitAuthor.name,
+					email: commitAuthor.email,
 				})
 			: null;
 
