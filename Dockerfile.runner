@@ -1,0 +1,53 @@
+FROM node:24-bookworm-slim AS build
+
+ARG NPM_REGISTRY=""
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi \
+	&& npm ci --ignore-scripts
+
+COPY tsconfig.json tsconfig.check.json ./
+COPY src ./src
+RUN npm run build
+RUN npm prune --omit=dev
+
+FROM node:24-bookworm-slim
+
+ARG APT_MIRROR=""
+
+RUN if [ -n "$APT_MIRROR" ]; then \
+		sed -i "s|http://deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+		sed -i "s|http://deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list 2>/dev/null || true; \
+	fi \
+	&& apt-get update \
+	&& apt-get install -y --no-install-recommends \
+		bash \
+		build-essential \
+		ca-certificates \
+		curl \
+		git \
+		jq \
+		ripgrep \
+	&& rm -rf /var/lib/apt/lists/*
+
+RUN corepack enable
+
+WORKDIR /app
+ENV NODE_ENV=production
+ENV USER=node
+ENV LOGNAME=node
+ENV SHELL=/bin/bash
+ENV HOME=/data/home
+ENV PIG_RUNNER_WORKSPACE_ROOT=/data/workspaces
+
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY package.json ./
+
+RUN mkdir -p /data/workspaces /data/home && chown -R node:node /data
+
+USER node
+
+CMD ["node", "dist/runner/main.js"]
