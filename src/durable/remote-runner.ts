@@ -22,6 +22,32 @@ export interface RunnerBashResult {
 	truncated: boolean;
 }
 
+export interface RunnerGrepInput {
+	pattern: string;
+	path?: string;
+	glob?: string;
+	ignoreCase?: boolean;
+	literal?: boolean;
+	limit?: number;
+}
+
+export interface RunnerGrepResult {
+	output: string;
+	matches: number;
+	truncated: boolean;
+}
+
+export interface RunnerFindInput {
+	pattern?: string;
+	path?: string;
+	limit?: number;
+}
+
+export interface RunnerFindResult {
+	files: string[];
+	truncated: boolean;
+}
+
 export class RemoteRunnerError extends Error {
 	readonly status: number;
 
@@ -51,6 +77,8 @@ export interface RunnerTransport {
 		edits: { oldText: string; newText: string }[],
 	): Promise<unknown>;
 	list(workspaceId: string, path: string): Promise<{ entries: RunnerEntry[] }>;
+	grep(workspaceId: string, input: RunnerGrepInput): Promise<RunnerGrepResult>;
+	find(workspaceId: string, input: RunnerFindInput): Promise<RunnerFindResult>;
 	bash(workspaceId: string, command: string, timeout?: number): Promise<RunnerBashResult>;
 	head(workspaceId: string): Promise<{ sha: string }>;
 	resetSoftTo(workspaceId: string, sha: string): Promise<unknown>;
@@ -113,6 +141,14 @@ export class RemoteRunnerClient implements RunnerTransport {
 
 	list(workspaceId: string, path: string): Promise<{ entries: RunnerEntry[] }> {
 		return this.call(`/workspaces/${workspaceId}/list`, { path });
+	}
+
+	grep(workspaceId: string, input: RunnerGrepInput): Promise<RunnerGrepResult> {
+		return this.call(`/workspaces/${workspaceId}/grep`, input);
+	}
+
+	find(workspaceId: string, input: RunnerFindInput): Promise<RunnerFindResult> {
+		return this.call(`/workspaces/${workspaceId}/find`, input);
 	}
 
 	bash(workspaceId: string, command: string, timeout?: number): Promise<RunnerBashResult> {

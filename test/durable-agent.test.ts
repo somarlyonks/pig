@@ -244,33 +244,33 @@ test("attaches shared web_search and web_fetch tools to work and review extensio
 
 	assert.deepEqual(
 		(createWorkTools().tools ?? []).map((tool) => tool.name),
-		["read", "write", "edit", "bash"],
+		["read", "grep", "find", "write", "edit", "bash"],
 	);
 	assert.deepEqual(
 		(createWorkTools({ apiKey: "sk-test" }).tools ?? []).map((tool) => tool.name),
-		["read", "write", "edit", "bash", "web_search", "web_fetch"],
+		["read", "grep", "find", "write", "edit", "bash", "web_search", "web_fetch"],
 	);
 	assert.deepEqual(
 		(createReviewTools().tools ?? []).map((tool) => tool.name),
-		["read", "write"],
+		["read", "grep", "find", "write"],
 	);
 	assert.deepEqual(
 		(createReviewTools({ apiKey: "sk-test" }).tools ?? []).map((tool) => tool.name),
-		["read", "write", "web_search", "web_fetch"],
+		["read", "grep", "find", "write", "web_search", "web_fetch"],
 	);
 	assert.deepEqual(
 		(createRemoteWorkTools(dummyRunner).tools ?? []).map((tool) => tool.name),
-		["read", "list", "write", "edit", "bash"],
+		["read", "list", "grep", "find", "write", "edit", "bash"],
 	);
 	assert.deepEqual(
 		(createRemoteReviewTools(dummyRunner).tools ?? []).map((tool) => tool.name),
-		["read", "list", "write"],
+		["read", "list", "grep", "find", "write"],
 	);
 	assert.deepEqual(
 		(createRemoteReviewTools(dummyRunner, { apiKey: "sk-test" }).tools ?? []).map(
 			(tool) => tool.name,
 		),
-		["read", "list", "write", "web_search", "web_fetch"],
+		["read", "list", "grep", "find", "write", "web_search", "web_fetch"],
 	);
 
 	const fetchedPaths: string[] = [];

@@ -7,6 +7,7 @@ Guidance for agents working in this repository. The product contract is [ARCHITE
 ```bash
 npm ci
 npm run check         # typecheck + Cloudflare typecheck + node:test
+npm run tla           # run TLC on spec/*.tla (requires Java 11+ and tla2tools.jar)
 npm run build         # tsc to dist/
 npm run dev           # node --watch src/main.ts
 npm run cf:typecheck  # typecheck the Worker/Durable Object host
@@ -32,6 +33,9 @@ Tests use `node --test` with Node's TypeScript type stripping. Import source fil
 - `src/github/` — App clients, repository metadata, `.pig.yml` loading.
 - `src/git.ts` — host Git operations, askpass lifecycle, workflow guard, config reset.
 - `src/diff.ts` — pure helpers with unit tests.
+- `src/secrets.ts` — tool-output and streaming secret masking (Workers- and Node-safe).
+- `src/search.ts`, `src/scopes.ts` — Node-only checkout-bounded `grep`/`find` and Linux `systemd-run --user --scope` cgroup wrapping (never imported by `src/cloudflare/`).
+- `spec/`, `scripts/tlc.ts` — TLA+ models (`OutboundRunner`, `IlinkOutbox`, `JobChain`) and TLC runner.
 
 ## Project skills
 

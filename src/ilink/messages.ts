@@ -1,5 +1,6 @@
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import {
+	ILINK_MAX_TEXT_BYTES,
 	IlinkItemType,
 	IlinkMessageType,
 	type IlinkRawItem,
@@ -89,6 +90,9 @@ function messageIdOf(raw: IlinkRawMessage): string | null {
 		return String(raw.message_id);
 	}
 	if (typeof raw.message_id === "string" && raw.message_id !== "") return raw.message_id;
+	for (const item of raw.item_list ?? []) {
+		if (typeof item.msg_id === "string" && item.msg_id.trim() !== "") return item.msg_id.trim();
+	}
 	if (typeof raw.client_id === "string" && raw.client_id !== "") return `client:${raw.client_id}`;
 	if (typeof raw.seq === "number" && raw.from_user_id) return `seq:${raw.from_user_id}:${raw.seq}`;
 	return null;
@@ -200,11 +204,31 @@ export function formatForWechat(markdown: string): string {
 	return output.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-function hardSplit(text: string, maxChars: number): string[] {
+const utf8Encoder = new TextEncoder();
+
+function utf8Bytes(text: string): number {
+	return utf8Encoder.encode(text).byteLength;
+}
+
+function hardSplit(text: string, maxChars: number, maxBytes: number): string[] {
 	const parts: string[] = [];
-	for (let index = 0; index < text.length; index += maxChars) {
-		parts.push(text.slice(index, index + maxChars));
+	let current = "";
+	let currentBytes = 0;
+	for (const char of text) {
+		const charBytes = utf8Bytes(char);
+		if (
+			current !== "" &&
+			(current.length + char.length > maxChars || currentBytes + charBytes > maxBytes)
+		) {
+			parts.push(current);
+			current = char;
+			currentBytes = charBytes;
+		} else {
+			current += char;
+			currentBytes += charBytes;
+		}
 	}
+	if (current !== "") parts.push(current);
 	return parts;
 }
 
@@ -213,32 +237,36 @@ export const WECHAT_MAX_CHUNKS = 8;
 
 /**
  * Splits a reply into WeChat-sized messages on paragraph, then line, then hard
- * boundaries. A reply longer than the chunk budget is cut with a notice instead
- * of flooding the chat.
+ * boundaries, respecting both character and UTF-8 byte limits. A reply longer
+ * than the chunk budget is cut with a notice instead of flooding the chat.
  */
 export function splitForWechat(
 	text: string,
 	maxChars = WECHAT_MAX_CHUNK_CHARS,
 	maxChunks = WECHAT_MAX_CHUNKS,
+	maxBytes = ILINK_MAX_TEXT_BYTES,
 ): string[] {
 	const trimmed = text.trim();
 	if (trimmed === "") return [];
+	const fits = (candidate: string): boolean =>
+		candidate.length <= maxChars && utf8Bytes(candidate) <= maxBytes;
 	const pieces: string[] = [];
 	for (const paragraph of trimmed.split(/\n{2,}/)) {
-		if (paragraph.length <= maxChars) {
+		if (fits(paragraph)) {
 			pieces.push(paragraph);
 			continue;
 		}
 		for (const line of paragraph.split("\n")) {
-			pieces.push(...(line.length <= maxChars ? [line] : hardSplit(line, maxChars)));
+			pieces.push(...(fits(line) ? [line] : hardSplit(line, maxChars, maxBytes)));
 		}
 	}
 	const chunks: string[] = [];
 	let current = "";
 	for (const piece of pieces) {
 		const separator = current === "" ? "" : "\n\n";
-		if (current.length + separator.length + piece.length <= maxChars) {
-			current += separator + piece;
+		const candidate = current + separator + piece;
+		if (fits(candidate)) {
+			current = candidate;
 			continue;
 		}
 		if (current !== "") chunks.push(current);

@@ -1,6 +1,6 @@
 import type { Octokit } from "@octokit/rest";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Context, JsonValue } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai/models";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
@@ -42,6 +42,7 @@ import { runDurableAgent } from "./agent.ts";
 import { resolveIntentForJob, type MentionIntent } from "./intent-step.ts";
 import { JobDoc, RepoDoc, appendEvent, type JobDocValue } from "./docs.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
+import type { JobCrashHooks } from "./crash-hooks.ts";
 import {
 	ackText,
 	backoffForAttempt,
@@ -79,6 +80,7 @@ export interface JobTaskDeps {
 	workspaceFactory: WorkspaceFactory;
 	toolExtensions: { work: Extension; review: Extension };
 	decisionFetch?: typeof globalThis.fetch;
+	crashHooks?: JobCrashHooks;
 }
 
 async function getInstallationToken(
@@ -341,6 +343,7 @@ function buildCodingContext(
 		...base,
 		workspace,
 		settings: prepared.settings,
+		...(deps.crashHooks ? { crashHooks: deps.crashHooks } : {}),
 		agent: async (options) => {
 			if (!prepared.settings.model) {
 				return {

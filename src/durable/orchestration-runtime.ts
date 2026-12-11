@@ -31,6 +31,7 @@ import {
 	listJobsForRepo,
 } from "./inspect.ts";
 import { createModelRuntime } from "./models.ts";
+import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
 import { CODING_NEEDS_HOST_MESSAGE, createOrchestrationTask } from "./orchestration-task.ts";
 import { ORCHESTRATION_TASK_NAME } from "./task-types.ts";
 import type { DispatchPlanInput } from "../dispatch/plan.ts";
@@ -74,7 +75,10 @@ export async function createOrchestrationRuntime(
 ): Promise<OrchestrationRuntime> {
 	const { config, logger } = options;
 	const registry = createRegistry();
-	const models = options.models ?? createModelRuntime(config.modelGateway);
+	const models = wrapModelsWithCacheRetention(
+		options.models ?? createModelRuntime(config.modelGateway),
+		"short",
+	);
 	const onReport =
 		options.onReport ??
 		((report: Report) => {

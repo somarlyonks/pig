@@ -181,7 +181,7 @@ A work request names its write target explicitly. The target is part of the comm
 
 ## 5. Reviews
 
-- The pull request head is checked out read-only. The review agent can read files and write only `.pig/review.json`; it has no shell. When `DEEPSEEK_API_KEY` is configured on the host, it also receives host-side `web_search` and `web_fetch` tools (for verifying dependency release notes or public docs) while keeping the repository read-only.
+- The pull request head is checked out read-only. The review agent can read, search (`grep`/`find`), and list files, and write only `.pig/review.json`; it has no shell. When `DEEPSEEK_API_KEY` is configured on the host, it also receives host-side `web_search` and `web_fetch` tools (for verifying dependency release notes or public docs) while keeping the repository read-only.
 - PiG supplies the unified diff, PR metadata, changed-file stats, and an optional inline-comment focus. The agent can inspect surrounding code by reading files.
 - Findings are structured, with file path, line, side (`RIGHT` for new lines, `LEFT` for removed lines), severity (`blocker`, `issue`, `nit`), and Markdown body.
 - Only findings that map to a real line in the diff are posted inline. Others are listed in the review body with a reason.
@@ -246,7 +246,7 @@ PiG has one durable job model and two hosts.
 - A separate trusted Node service, started with `npm run runner`.
 - Authenticates callers with `PIG_RUNNER_TOKEN`.
 - Creates one checkout per job attempt under a persistent workspace root and reuses it for the same attempt.
-- Implements file read/write/edit/list, shell execution, changed paths, workflow reverts, commit, push, reset, and cleanup.
+- Implements file read/write/edit/list, read-only `grep`/`find`, shell execution (in per-command Linux `systemd-run --user --scope` cgroups when available), changed paths, workflow reverts, commit, push, reset, and cleanup.
 - Uses one of two declared transports. `inbound` listens on a port and PiG calls it. `outbound` opens no port: the runner connects one Hibernating WebSocket per repository (`GET /api/runner/connect?repo=...`) to the Worker, which routes it to the repository's Durable Object; the DO pushes calls over the open socket, and the runner executes the operation and posts the result back via `POST /api/runner/complete`. An outbound runner needs no tunnel and exposes no endpoint.
 - An outbound call is recorded before it is handed over, together with the moment it was handed over. A call already handed out is never dispatched again, because write, commit, and push are not idempotent; an instance that inherits such a call drops it and reports the unknown outcome instead of repeating the work. The re-run phase creates its own call against its own checkout.
 - The runner reports a finished call until PiG accepts the report, for about as long as the attempt is willing to wait. It never re-runs the operation to recover a lost report: the operation already happened, so an unreported result ends the attempt instead.
@@ -268,6 +268,7 @@ The operator picks the model, never the agent.
 - The declared list is authoritative. PiG does not query the endpoint for models, so an undeclared model is not selectable.
 - A malformed declaration fails startup by naming the offending field rather than falling back to another model.
 - The gateway URL and key stay in the process that calls models. They are not passed to agent shells, the runner, or the console.
+- Prompt-cache retention is tuned per conversation lifetime: GitHub jobs and classifications request `"short"` cache retention, while continuing WeChat iLink conversations request `"long"` when the model catalog advertises long cache support (`promptCache.long` without `compat.supportsLongCacheRetention === false`). Prompt-cache usage summaries (`requests`, token counts, cache hits/misses, estimated cost) are recorded on job and iLink turn documents.
 
 ## 7. Safety and isolation
 
@@ -277,7 +278,7 @@ The operator picks the model, never the agent.
 - Bot-authored work stays attributable: the anchor issue and the pull request name the login the job was requested for.
 - PiG never pushes to the default branch and never force-pushes an existing pull request branch. It force-pushes only the work branches it names deterministically (`new` and `patch`).
 - Host Git operations use a short-lived askpass file created around the operation and removed afterwards. Hooks and credential helpers are disabled; the local Git config is reset after agent work; pushes use an explicit repository URL.
-- Agent shell commands receive a minimal environment: system basics, `CI`, and Git no-prompt guards. `PIG_*`, `GITHUB_*`, `GH_*`, model provider keys, and unrelated host secrets are not inherited. The remote runner applies the same environment to its shell tool.
+- Agent shell commands receive a minimal environment: system basics, `CI`, and Git no-prompt guards. `PIG_*`, `GITHUB_*`, `GH_*`, model provider keys, and unrelated host secrets are not inherited. The remote runner applies the same environment to its shell tool. As defense-in-depth, known host, runner, and installation secrets are masked (`[secret]`) from tool outputs (including streaming bash output) before they reach durable logs or model contexts.
 - The Cloudflare runner is authenticated by `PIG_RUNNER_TOKEN`, must be behind HTTPS, and executes agent work in its own per-job checkouts. It receives short-lived GitHub installation tokens only; model and App credentials stay out of runner tool environments.
 - Review agents have no shell and may write only `.pig/review.json`.
 - The in-process agent can still read files the PiG process can read. Run PiG in a container or dedicated host, as a non-root user, with only the data volume mounted.
@@ -306,7 +307,7 @@ PiG serves two external entry channels from one Cloudflare Worker + Durable Obje
 - `POST /api/ilink/<account>/updates` commits message deduplication (`messageId`), sender allowlist checks, latest `context_token`, per-peer task chaining, and cursor compare-and-swap atomically, then returns `200` immediately without waiting for model execution.
 - By default, only the WeChat account that scanned the QR code (`ownerUserId`) may start model turns. Operators may override this with `PIG_ILINK_ALLOW_USERS` (comma-separated IDs or `*`).
 - Each sender has a continuing `pi-durable` conversation; turns for one sender are chained in message order. `/new` resets the conversation context; `/help` responds without invoking a model.
-- Replies are formatted to plain text, split into WeChat-sized chunks, and checkpointed per chunk (`delivered` count + deterministic `clientId`) so retries never duplicate already-sent chunks.
+- Replies are formatted to plain text, split into WeChat-sized chunks (respecting both character and 16 KB UTF-8 byte limits), and checkpointed per chunk (`delivered` count + deterministic `clientId`) so retries never duplicate already-sent chunks. `sendmessage` verifies a returned `message_id` (detecting silent holds), retries rejected `context_token`s with a fresher token or tokenless before treating `-14` as an account-wide session expiry, preserves uint64 message IDs as strings, and enforces a trusted WeChat CDN allowlist with bounded manual redirects on media downloads.
 - When iLink returns session-expired (`errcode: -14`), the relay reports `status: "expired"` to the DO and pauses polling until fresh credentials are stored via `npm run ilink:login`.
 - **Cross-channel GitHub dispatch**: when `PIG_ILINK_GITHUB_ACTOR` (or a single login in `PIG_ALLOWED_ACTORS`) is configured and `REPOS` is bound, `IlinkDurableObject` equips the WeChat assistant with idempotent tools (`github_list_jobs`, `github_dispatch_work`, `github_dispatch_review`, `github_cancel_jobs`) that call `RepoDurableObject` directly inside Cloudflare using deterministic dispatch keys (`ilink:<taskId>:<callId>`). `RepoDurableObject` remains the sole authority for GitHub credentials, allowlists, and repository permissions.
 - **Live web tools**: when `DEEPSEEK_API_KEY` is set on the host, `IlinkDurableObject`, `work` jobs, and `review` jobs all share the host-side `web_search` and `web_fetch` tools (`src/durable/web-tools.ts`, re-exported for iLink by `src/ilink/web-tools.ts`) calling DeepSeek's official `/v1/tools/search` and `/v1/tools/fetch` APIs directly over HTTPS.

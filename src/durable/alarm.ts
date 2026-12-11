@@ -13,7 +13,11 @@ export function nextAlarmForTasks(
 		if (task.state.kind === "blocked") continue;
 		const record = task.record;
 		if (record.state.status === "sleeping") {
-			if (record.state.until > now && !record.abortRequested) {
+			if (record.state.until === undefined) {
+				if (record.abortRequested) {
+					consider(now + recoveryMs);
+				}
+			} else if (record.state.until > now && !record.abortRequested) {
 				consider(record.state.until);
 			} else {
 				consider(now + recoveryMs);

@@ -22,22 +22,32 @@ import {
 import { createJobTask } from "./job-task.ts";
 import { createLocalWorkspace } from "./local-workspace.ts";
 import { createModelRuntime } from "./models.ts";
+import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
 import type { PigApp } from "./runtime-types.ts";
 import { JOB_TASK_NAME } from "./task-types.ts";
 import { createReviewTools, createWorkTools } from "./tools.ts";
+import { SecretMasker, collectSecretsFromEnv } from "../secrets.ts";
 
 export async function openPigApp(config: AppConfig, logger: Logger): Promise<PigApp> {
 	const clients = createGitHubClients(config, logger);
 	const configLoader = new RepoConfigLoader(30, logger);
-	const models = createModelRuntime(config.modelGateway);
+	const models = wrapModelsWithCacheRetention(createModelRuntime(config.modelGateway), "short");
 	const storage = await openNodeSqliteStorage(
 		config.databasePath,
 		config.tablePrefix === "" ? {} : { prefix: config.tablePrefix },
 	);
 	const registry = createRegistry();
+	const secrets = new SecretMasker(collectSecretsFromEnv(process.env));
+	secrets.addMany([
+		config.webhookSecret,
+		config.adminToken,
+		config.deepseekApiKey,
+		config.modelGateway?.apiKey,
+		...config.privateKey.split(/\r?\n/).filter((line) => !line.startsWith("-----")),
+	]);
 	const webTools = config.deepseekApiKey ? { apiKey: config.deepseekApiKey } : null;
-	const workTools = createWorkTools(webTools);
-	const reviewTools = createReviewTools(webTools);
+	const workTools = createWorkTools({ webTools, secrets });
+	const reviewTools = createReviewTools({ webTools, secrets });
 	registry.install(workTools);
 	registry.install(reviewTools);
 

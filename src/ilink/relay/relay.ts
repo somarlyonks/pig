@@ -19,7 +19,7 @@ import { WorkerClientError, type IlinkWorkerClient } from "./worker-client.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_TEXT_LENGTH = 4_000;
-const TYPING_TICKET_TTL_MS = 12 * 60 * 60_000;
+const TYPING_TICKET_TTL_MS = 10 * 60_000;
 const MIN_LONG_POLL_MS = 5_000;
 const MAX_LONG_POLL_MS = 120_000;
 const DEFAULT_MAX_IDLE_REFRESH_MS = 10 * 60_000;
@@ -165,6 +165,8 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 	const maxBackoffMs = options.maxBackoffMs ?? 30_000;
 	const stop = new AbortController();
 	const typingTickets = new Map<string, { ticket: string; at: number }>();
+	const latestContextTokens = new Map<string, string>();
+	let announcedToken: string | null = null;
 	const status: RelayStatus = {
 		status: "starting",
 		transport: "unknown",
@@ -253,6 +255,8 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 			const tokenChanged = state?.credentials?.botToken !== next.credentials?.botToken;
 			if (tokenChanged) {
 				typingTickets.clear();
+				latestContextTokens.clear();
+				announcedToken = null;
 				if (next.credentials) {
 					logger.info("Using iLink credentials from the durable host", {
 						botId: next.credentials.botId,
@@ -351,6 +355,9 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 				continue;
 			}
 			const message = normalized.message;
+			if (message.contextToken) {
+				latestContextTokens.set(message.fromUserId, message.contextToken);
+			}
 			if (current.mediaEnabled) {
 				const media = await bridgeInboundMedia(raw, message.messageId);
 				if (media.length > 0) message.media = media;
@@ -403,6 +410,21 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 					continue;
 				}
 				idleDelayMs = idleRefreshMs;
+				if (announcedToken !== credentials.botToken) {
+					announcedToken = credentials.botToken;
+					try {
+						await clientFor(credentials).notifyStart(stop.signal);
+					} catch (error) {
+						if (stop.signal.aborted) break;
+						if (error instanceof IlinkApiError && error.sessionExpired) {
+							await markExpired(error.message);
+							continue;
+						}
+						logger.debug("iLink notifystart failed; continuing to poll", {
+							error: errorText(error),
+						});
+					}
+				}
 				await pollOnce(credentials, current);
 				backoffMs = 0;
 				status.lastError = null;
@@ -444,6 +466,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 					contextToken: item.delivery.contextToken,
 					text: item.delivery.text,
 					clientId: item.delivery.clientId,
+					latestContextToken: () => latestContextTokens.get(item.delivery.peerId) ?? null,
 				});
 				status.outboxDelivered += 1;
 				return;
@@ -611,6 +634,12 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		close: async () => {
 			stop.abort();
 			await Promise.all([poll, outbox]);
+			const credentials = activeCredentials();
+			if (credentials && announcedToken === credentials.botToken) {
+				await clientFor(credentials)
+					.notifyStop()
+					.catch(() => {});
+			}
 			if (server) {
 				await new Promise<void>((resolve) => server.close(() => resolve()));
 			}

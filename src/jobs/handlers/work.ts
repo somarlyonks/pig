@@ -730,6 +730,7 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 		branch,
 		force: target !== "head",
 	});
+	await context.crashHooks?.afterPushBeforeCheckpoint?.({ branch, commitSha });
 
 	const pushed: WorkCheckpoint = {
 		status: "pushed",

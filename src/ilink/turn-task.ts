@@ -1,5 +1,5 @@
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Context, JsonValue } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { ImageContent, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import {
@@ -17,7 +17,9 @@ import {
 	type UserInput,
 } from "@earendil-works/pi-durable";
 import { assistantText } from "../durable/agent.ts";
+import type { IlinkCrashHooks } from "../durable/crash-hooks.ts";
 import { ModelResolutionError, resolveModel } from "../durable/models.ts";
+import { summarizePromptCache, type PromptCacheMetrics } from "../durable/prompt-cache.ts";
 import type { Logger } from "../logger.ts";
 import { IlinkPeerDoc, IlinkTurnDoc, turnDocKey, type IlinkTurnValue } from "./docs.ts";
 import type { IlinkMediaStore } from "./http.ts";
@@ -65,6 +67,7 @@ export interface IlinkTurnDeps {
 	maxDeliveryAttempts: number;
 	retryDelayMs: (attempt: number) => number;
 	onStateChange?: () => void;
+	crashHooks?: IlinkCrashHooks;
 }
 
 export type IlinkTurnTask = Task<IlinkTurnInput, IlinkTurnCheckpoint, IlinkTurnResult, object>;
@@ -282,12 +285,17 @@ async function buildUserInput(
 	return parts;
 }
 
+interface TurnAnswer {
+	text: string;
+	cacheMetrics?: PromptCacheMetrics;
+}
+
 async function modelAnswer(
 	deps: IlinkTurnDeps,
 	task: Running<"answer">,
 	runtime: Runtime,
 	context: Context,
-): Promise<string | null> {
+): Promise<TurnAnswer | null> {
 	const input = task.input;
 	let model: { ref: ModelRef; thinking: ModelThinkingLevel | null; supportsImage: boolean };
 	try {
@@ -300,11 +308,13 @@ async function modelAnswer(
 	} catch (error) {
 		if (error instanceof ModelResolutionError) {
 			deps.logger.error("No model is available for WeChat replies", { error: error.message });
-			return "PiG 暂时无法回复：没有可用的模型，请联系管理员配置。";
+			return { text: "PiG 暂时无法回复：没有可用的模型，请联系管理员配置。" };
 		}
 		throw error;
 	}
 	const conversation = await peerConversation(deps, runtime, input.peerId, model, context);
+	const beforePage = await conversation.entries({}, 1, undefined, context);
+	const beforeEntryId = beforePage.items[0]?.id ?? 0;
 	const content = await buildUserInput(deps, input, model.supportsImage);
 	const submission = await conversation.submit(
 		{
@@ -323,20 +333,29 @@ async function modelAnswer(
 		deps.logger,
 	);
 	if (outcome.kind === "aborted") return null;
-	if (outcome.kind === "timeout") return "这次思考太久了，已经停止。可以换个说法再试一次。";
+	if (outcome.kind === "timeout") {
+		return { text: "这次思考太久了，已经停止。可以换个说法再试一次。" };
+	}
 	if (outcome.settled.status !== "done") {
 		deps.logger.warn("WeChat conversation run did not answer", {
 			peerId: input.peerId,
 			reason: outcome.settled.reason,
 		});
-		return "抱歉，这次没能生成回复，请稍后再试。";
+		return { text: "抱歉，这次没能生成回复，请稍后再试。" };
 	}
-	const page = await conversation.entries({}, 50, undefined, context);
+	const page = await conversation.entries({}, 100, undefined, context);
 	const answerEntry =
 		outcome.settled.answer !== undefined
 			? page.items.find((entry) => entry.id === outcome.settled.answer)
 			: undefined;
-	return assistantText(answerEntry ? [answerEntry] : page.items) || "（没有生成文字回复）";
+	const turnEntries = page.items.filter((entry) => entry.id > beforeEntryId);
+	const cacheMetrics = summarizePromptCache(
+		turnEntries.length > 0 ? turnEntries : answerEntry ? [answerEntry] : page.items,
+	);
+	return {
+		text: assistantText(answerEntry ? [answerEntry] : page.items) || "（没有生成文字回复）",
+		...(cacheMetrics.requests > 0 ? { cacheMetrics } : {}),
+	};
 }
 
 async function produceAnswer(
@@ -344,9 +363,9 @@ async function produceAnswer(
 	task: Running<"answer">,
 	runtime: Runtime,
 	context: Context,
-): Promise<string | null> {
+): Promise<TurnAnswer | null> {
 	const command = chatCommand(task.input.text);
-	if (command === "help") return ILINK_HELP_TEXT;
+	if (command === "help") return { text: ILINK_HELP_TEXT };
 	if (command === "new") {
 		const harness = deps.harness();
 		const peer = await harness.snapshot(IlinkPeerDoc, task.input.peerId, context);
@@ -354,7 +373,7 @@ async function produceAnswer(
 			const conversation = await harness.conversation(peer.conversationId as ConversationId, context);
 			await conversation?.reset(undefined, context);
 		}
-		return "好的，已开始新的对话。";
+		return { text: "好的，已开始新的对话。" };
 	}
 	const peer = await deps.harness().snapshot(IlinkPeerDoc, task.input.peerId, context);
 	await setTyping(deps, task.input.peerId, peer?.contextToken ?? null, true);
@@ -389,7 +408,7 @@ async function answerPhase(
 		doc.attempt = state.attempt;
 	});
 
-	let answer: string | null;
+	let answer: TurnAnswer | null;
 	try {
 		answer = await produceAnswer(deps, task, runtime, context);
 	} catch (error) {
@@ -414,14 +433,15 @@ async function answerPhase(
 			deps.onStateChange?.();
 			return;
 		}
-		answer = "抱歉，PiG 处理这条消息时出错了，请稍后再试。";
+		answer = { text: "抱歉，PiG 处理这条消息时出错了，请稍后再试。" };
 	}
 	if (answer === null || runtime.signal.aborted) return;
 
 	const finalAnswer = answer;
 	await runtime.commit(async (tx) => {
 		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
-		doc.answer = finalAnswer;
+		doc.answer = finalAnswer.text;
+		if (finalAnswer.cacheMetrics) doc.cacheMetrics = finalAnswer.cacheMetrics;
 		doc.status = "delivering";
 		doc.attempt = 1;
 		doc.error = null;
@@ -490,11 +510,17 @@ async function deliverPhase(
 		}
 		for (let index = doc?.delivered ?? 0; index < chunks.length; index += 1) {
 			if (runtime.signal.aborted) return;
+			const clientId = `pig-${task.id}-${index}`;
 			await deps.sender.sendText({
 				peerId: task.input.peerId,
 				contextToken,
 				text: chunks[index] ?? "",
-				clientId: `pig-${task.id}-${index}`,
+				clientId,
+			});
+			await deps.crashHooks?.afterChunkSentBeforeCommit?.({
+				taskId: Number(task.id),
+				chunkIndex: index,
+				clientId,
 			});
 			await commitTurn(runtime, context, task.id, (turn) => {
 				turn.delivered = index + 1;

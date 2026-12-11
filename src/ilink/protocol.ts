@@ -8,12 +8,23 @@
 
 export const ILINK_DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 export const ILINK_DEFAULT_CDN_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
-export const ILINK_DEFAULT_CHANNEL_VERSION = "2.0.1";
+export const ILINK_PROTOCOL_VERSION = [3, 0, 0] as const;
+export const ILINK_DEFAULT_CHANNEL_VERSION = `${ILINK_PROTOCOL_VERSION.join(".")}/pig`;
+export const ILINK_DEFAULT_BOT_AGENT = "PiG/0.1.0";
+export const ILINK_CLIENT_VERSION = String(
+	(ILINK_PROTOCOL_VERSION[0] << 16) |
+		(ILINK_PROTOCOL_VERSION[1] << 8) |
+		ILINK_PROTOCOL_VERSION[2],
+);
 export const ILINK_SESSION_EXPIRED_CODE = -14;
+export const ILINK_NOT_TAKEN_CODE = -2;
+export const ILINK_MAX_TEXT_BYTES = 16_000;
 
 const DEFAULT_LONG_POLL_MS = 35_000;
 const LONG_POLL_GRACE_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 15_000;
+const LIGHT_TIMEOUT_MS = 10_000;
+const STOP_NOTIFY_TIMEOUT_MS = 3_000;
 
 export const IlinkMessageType = { user: 1, bot: 2 } as const;
 export const IlinkMessageState = { fresh: 0, generating: 1, finished: 2 } as const;
@@ -22,16 +33,19 @@ export const IlinkItemType = { text: 1, image: 2, voice: 3, file: 4, video: 5 } 
 export interface IlinkRawMedia {
 	encrypt_query_param?: string;
 	aes_key?: string;
+	encrypt_type?: number;
+	full_url?: string;
 }
 
 export interface IlinkRawItem {
 	type?: number;
+	msg_id?: string;
 	text_item?: { text?: string };
-	voice_item?: { text?: string; playtime?: number; media?: IlinkRawMedia };
+	voice_item?: { text?: string; playtime?: number; encode_type?: number; media?: IlinkRawMedia };
 	file_item?: { file_name?: string; len?: string | number; media?: IlinkRawMedia };
 	image_item?: { media?: IlinkRawMedia; aeskey?: string };
 	video_item?: { media?: IlinkRawMedia };
-	ref_msg?: { title?: string; message_item?: IlinkRawItem };
+	ref_msg?: { title?: string; svr_id?: string; message_item?: IlinkRawItem };
 }
 
 export interface IlinkRawMessage {
@@ -77,9 +91,15 @@ export interface IlinkUpdates {
 
 export interface IlinkTextMessage {
 	toUserId: string;
-	contextToken: string;
+	contextToken?: string | null;
 	text: string;
 	clientId: string;
+	/** Optional lookup for a newer context_token if the provided one is rejected. */
+	latestContextToken?: () => string | null;
+}
+
+export interface IlinkSentText {
+	messageId: string;
 }
 
 export class IlinkApiError extends Error {
@@ -102,7 +122,20 @@ export interface IlinkClientOptions {
 	baseUrl?: string;
 	botToken?: string;
 	channelVersion?: string;
+	botAgent?: string;
 	fetch?: typeof fetch;
+}
+
+/**
+ * Quotes bare integer uint64 ID fields (`message_id`, `msg_id`, `svr_id`) before
+ * `JSON.parse` so 64-bit WeChat IDs never lose precision in JS numbers.
+ */
+export function parseIlinkJson(text: string): unknown {
+	return JSON.parse(text.replace(/"(message_id|msg_id|svr_id)"(\s*:\s*)(-?\d+)/g, '"$1"$2"$3"'));
+}
+
+function utf8ByteLength(text: string): number {
+	return new TextEncoder().encode(text).byteLength;
 }
 
 function randomUinHeader(): string {
@@ -134,12 +167,14 @@ export class IlinkClient {
 	private readonly baseUrl: string;
 	private readonly botToken: string | null;
 	private readonly channelVersion: string;
+	private readonly botAgent: string;
 	private readonly fetchImpl: typeof fetch;
 
 	constructor(options: IlinkClientOptions = {}) {
 		this.baseUrl = (options.baseUrl ?? ILINK_DEFAULT_BASE_URL).replace(/\/$/, "");
 		this.botToken = options.botToken ?? null;
 		this.channelVersion = options.channelVersion ?? ILINK_DEFAULT_CHANNEL_VERSION;
+		this.botAgent = options.botAgent ?? ILINK_DEFAULT_BOT_AGENT;
 		this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
 	}
 
@@ -156,7 +191,8 @@ export class IlinkClient {
 
 	private headers(body: string | null): Record<string, string> {
 		const headers: Record<string, string> = {
-			"iLink-App-ClientVersion": "1",
+			"iLink-App-Id": "bot",
+			"iLink-App-ClientVersion": ILINK_CLIENT_VERSION,
 		};
 		if (body !== null) {
 			headers["content-type"] = "application/json";
@@ -179,7 +215,13 @@ export class IlinkClient {
 		const body =
 			payload === null
 				? null
-				: JSON.stringify({ ...payload, base_info: { channel_version: this.channelVersion } });
+				: JSON.stringify({
+						...payload,
+						base_info: {
+							channel_version: this.channelVersion,
+							bot_agent: this.botAgent,
+						},
+					});
 		const timeout = AbortSignal.timeout(timeoutMs);
 		const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
 			method,
@@ -191,7 +233,7 @@ export class IlinkClient {
 		let parsed: unknown = {};
 		if (text.trim() !== "") {
 			try {
-				parsed = JSON.parse(text);
+				parsed = parseIlinkJson(text);
 			} catch {
 				throw new IlinkApiError(`iLink ${path} returned non-JSON (${response.status})`, {
 					code: null,
@@ -306,24 +348,80 @@ export class IlinkClient {
 		};
 	}
 
-	async sendText(message: IlinkTextMessage): Promise<void> {
+	async notifyStart(signal?: AbortSignal): Promise<void> {
 		this.requireToken();
-		await this.request(
-			"POST",
-			"/ilink/bot/sendmessage",
-			{
-				msg: {
-					from_user_id: "",
-					to_user_id: message.toUserId,
-					client_id: message.clientId,
-					message_type: IlinkMessageType.bot,
-					message_state: IlinkMessageState.finished,
-					context_token: message.contextToken,
-					item_list: [{ type: IlinkItemType.text, text_item: { text: message.text } }],
+		await this.request("POST", "/ilink/bot/msg/notifystart", {}, LIGHT_TIMEOUT_MS, signal);
+	}
+
+	async notifyStop(signal?: AbortSignal): Promise<void> {
+		this.requireToken();
+		await this.request("POST", "/ilink/bot/msg/notifystop", {}, STOP_NOTIFY_TIMEOUT_MS, signal);
+	}
+
+	async sendText(message: IlinkTextMessage): Promise<IlinkSentText> {
+		this.requireToken();
+		const bytes = utf8ByteLength(message.text);
+		if (bytes > ILINK_MAX_TEXT_BYTES) {
+			throw new IlinkApiError(
+				`iLink text exceeds ${ILINK_MAX_TEXT_BYTES} UTF-8 bytes (${bytes} bytes)`,
+				{ code: ILINK_NOT_TAKEN_CODE, status: 400 },
+			);
+		}
+		const post = (token: string | null): Promise<Record<string, unknown>> =>
+			this.request(
+				"POST",
+				"/ilink/bot/sendmessage",
+				{
+					msg: {
+						from_user_id: "",
+						to_user_id: message.toUserId,
+						client_id: message.clientId,
+						message_type: IlinkMessageType.bot,
+						message_state: IlinkMessageState.finished,
+						...(token ? { context_token: token } : {}),
+						item_list: [{ type: IlinkItemType.text, text_item: { text: message.text } }],
+					},
 				},
-			},
-			REQUEST_TIMEOUT_MS,
-		);
+				REQUEST_TIMEOUT_MS,
+			);
+
+		const isTokenRejection = (error: unknown): error is IlinkApiError =>
+			error instanceof IlinkApiError &&
+			(error.code === ILINK_NOT_TAKEN_CODE || error.code === ILINK_SESSION_EXPIRED_CODE);
+
+		const initialToken = message.contextToken?.trim() || null;
+		let body: Record<string, unknown>;
+		try {
+			body = await post(initialToken);
+		} catch (error) {
+			if (!initialToken || !isTokenRejection(error)) throw error;
+			const fresher = message.latestContextToken?.()?.trim() || null;
+			if (fresher && fresher !== initialToken) {
+				try {
+					body = await post(fresher);
+				} catch (fresherError) {
+					if (!isTokenRejection(fresherError)) throw fresherError;
+					// Retry once without context_token so a stale per-user token is not
+					// mistaken for an account-wide -14 session expiry.
+					body = await post(null);
+				}
+			} else {
+				body = await post(null);
+			}
+		}
+
+		const messageId =
+			stringField(body.message_id) ??
+			(typeof body.message_id === "number" && Number.isFinite(body.message_id)
+				? String(body.message_id)
+				: null);
+		if (!messageId) {
+			throw new IlinkApiError(
+				"iLink /ilink/bot/sendmessage returned ret 0 without a message_id (message held or dropped by WeChat)",
+				{ code: null, status: 200 },
+			);
+		}
+		return { messageId };
 	}
 
 	async getTypingTicket(userId: string, contextToken: string): Promise<string | null> {
