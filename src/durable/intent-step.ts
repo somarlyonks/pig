@@ -210,7 +210,11 @@ export async function resolveIntentForJob(options: {
 					intent = { kind: "reply", text: defaultReplyNotice(options.appSlug) };
 				} else {
 					const replyText = await generateIntentReply(
-						{ models: options.models, now: options.now },
+						{
+							models: options.models,
+							now: options.now,
+							...(options.signal ? { signal: options.signal } : {}),
+						},
 						{ model, text: options.request.text, context },
 					);
 					intent = {
@@ -245,7 +249,11 @@ export async function resolveIntentForJob(options: {
 	}
 
 	const intent = await resolveIntent(
-		{ models: options.models, now: options.now },
+		{
+			models: options.models,
+			now: options.now,
+			...(options.signal ? { signal: options.signal } : {}),
+		},
 		{
 			model,
 			text: options.request.text,

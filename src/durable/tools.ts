@@ -66,7 +66,14 @@ function wrapStreamingMask<T extends ToolRegistration>(tool: T, masker?: SecretM
 					api.output(safe, skipped);
 				}
 			};
-			const flush = () => {
+			const flush = (final: boolean) => {
+				if (final) {
+					const decodedTail = decoder.decode();
+					if (decodedTail !== "") {
+						const safe = stream.write(decodedTail);
+						if (safe !== "") api.output(safe);
+					}
+				}
 				const rest = stream.flush();
 				if (rest !== "") api.output(rest);
 			};
@@ -75,7 +82,7 @@ function wrapStreamingMask<T extends ToolRegistration>(tool: T, masker?: SecretM
 					if (property === "output") return output;
 					if (property === "retainedOutput") {
 						return () => {
-							flush();
+							flush(false);
 							return target.retainedOutput();
 						};
 					}
@@ -86,7 +93,7 @@ function wrapStreamingMask<T extends ToolRegistration>(tool: T, masker?: SecretM
 			try {
 				return await tool.execute(args, wrappedApi, context);
 			} finally {
-				flush();
+				flush(true);
 			}
 		},
 	}) as T;

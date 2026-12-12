@@ -51,6 +51,7 @@ function findBinary(name: string): string | null {
 
 let cachedRg: string | null | undefined;
 let cachedFd: string | null | undefined;
+let cachedGit: string | null | undefined;
 
 function rgPath(): string | null {
 	if (cachedRg === undefined) cachedRg = findBinary("rg");
@@ -58,8 +59,13 @@ function rgPath(): string | null {
 }
 
 function fdPath(): string | null {
-	if (cachedFd === undefined) cachedFd = findBinary("fd");
+	if (cachedFd === undefined) cachedFd = findBinary("fd") ?? findBinary("fdfind");
 	return cachedFd;
+}
+
+function gitPath(): string | null {
+	if (cachedGit === undefined) cachedGit = findBinary("git");
+	return cachedGit;
 }
 
 function resolveSearchRoot(repoDir: string, subpath?: string): { rootReal: string; target: string } {
@@ -274,35 +280,90 @@ export async function grepRepository(repoDir: string, options: GrepOptions): Pro
 	};
 }
 
+export function buildFdArgs(options: {
+	relTarget: string;
+	pattern?: string;
+	limit: number;
+}): string[] {
+	const args = [
+		"--type",
+		"f",
+		"--color=never",
+		"--exclude",
+		".git",
+		"--max-results",
+		String(options.limit + 1),
+		"--search-path",
+		options.relTarget,
+	];
+	if (options.pattern) {
+		if (options.pattern.includes("/")) {
+			args.push("--full-path");
+		}
+		args.push("--glob", options.pattern);
+	}
+	return args;
+}
+
+async function listGitFiles(
+	rootReal: string,
+	relTarget: string,
+): Promise<string[] | null> {
+	const git = gitPath();
+	if (!git || !existsSync(join(rootReal, ".git"))) return null;
+	try {
+		const { stdout } = await execFileAsync(
+			git,
+			[
+				"ls-files",
+				"--cached",
+				"--others",
+				"--exclude-standard",
+				"-z",
+				"--",
+				relTarget,
+			],
+			{
+				cwd: rootReal,
+				timeout: SEARCH_TIMEOUT_MS,
+				maxBuffer: 4 * 1024 * 1024,
+			},
+		);
+		const files: string[] = [];
+		for (const raw of stdout.split("\0")) {
+			const rel = raw.trim();
+			if (!rel || rel === ".git" || rel.startsWith(".git/")) continue;
+			try {
+				const stats = lstatSync(join(rootReal, rel));
+				if (stats.isFile() && !stats.isSymbolicLink()) {
+					files.push(rel.replace(/\\/g, "/"));
+				}
+			} catch {
+				// Deleted tracked file or unreadable path.
+			}
+		}
+		return files.sort((a, b) => a.localeCompare(b));
+	} catch {
+		return null;
+	}
+}
+
 /**
  * Read-only, `.gitignore`-aware repository file finder bounded to `repoDir`.
- * Uses `fd` when available and falls back to a safe pure-Node walker.
+ * Uses `fd`/`fdfind` when available, then `git ls-files --exclude-standard`
+ * inside Git checkouts, falling back to a safe pure-Node walker otherwise.
  */
 export async function findRepositoryFiles(repoDir: string, options: FindOptions = {}): Promise<FindResult> {
 	const limit = clampLimit(options.limit, DEFAULT_FIND_LIMIT);
 	const { rootReal, target } = resolveSearchRoot(repoDir, options.path);
+	const relTarget = relative(rootReal, target) || ".";
 	const fd = fdPath();
 	if (fd) {
-		const args = [
-			"--type",
-			"f",
-			"--color=never",
-			"--exclude",
-			".git",
-			"--max-results",
-			String(limit + 1),
-		];
-		if (options.pattern) {
-			args.push("--glob", options.pattern);
-		} else {
-			args.push(".");
-		}
-		const relTarget = relative(rootReal, target) || ".";
-		if (options.pattern) {
-			args.push(relTarget);
-		} else {
-			args.push(relTarget);
-		}
+		const args = buildFdArgs({
+			relTarget,
+			...(options.pattern ? { pattern: options.pattern } : {}),
+			limit,
+		});
 		try {
 			const { stdout } = await execFileAsync(fd, args, {
 				cwd: rootReal,
@@ -317,8 +378,16 @@ export async function findRepositoryFiles(repoDir: string, options: FindOptions 
 			const truncated = found.length > limit;
 			return { files: found.slice(0, limit), truncated };
 		} catch {
-			// Fall through to pure-Node walker.
+			// Fall through to git / pure-Node walker.
 		}
+	}
+
+	const gitFiles = await listGitFiles(rootReal, relTarget);
+	if (gitFiles !== null) {
+		const filtered = options.pattern
+			? gitFiles.filter((file) => matchesGlob(file, options.pattern!))
+			: gitFiles;
+		return { files: filtered.slice(0, limit), truncated: filtered.length > limit };
 	}
 
 	const all: string[] = [];

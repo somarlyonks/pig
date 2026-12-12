@@ -110,21 +110,35 @@ export function parseIntent(record: Record<string, unknown> | null, fallbackText
 	}
 }
 
+const DEFAULT_INTENT_TIMEOUT_MS = 30_000;
+
 export interface IntentOptions {
 	models: Models;
 	now: () => number;
+	signal?: AbortSignal;
+	timeoutMs?: number;
+}
+
+function combineIntentSignal(signal?: AbortSignal, timeoutMs = DEFAULT_INTENT_TIMEOUT_MS): AbortSignal {
+	const timeout = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 export async function resolveIntent(
 	options: IntentOptions,
 	input: { model: Model<Api>; text: string; context: IntentContext },
 ): Promise<ResolvedIntent> {
-	const message = await options.models.complete(input.model, {
-		systemPrompt: SYSTEM_PROMPT,
-		messages: [
-			{ role: "user", content: userPrompt(input.text, input.context), timestamp: options.now() },
-		],
-	});
+	const signal = combineIntentSignal(options.signal, options.timeoutMs);
+	const message = await options.models.complete(
+		input.model,
+		{
+			systemPrompt: SYSTEM_PROMPT,
+			messages: [
+				{ role: "user", content: userPrompt(input.text, input.context), timestamp: options.now() },
+			],
+		},
+		{ signal },
+	);
 	const text = (message.content ?? [])
 		.filter((part) => part.type === "text")
 		.map((part) => (part as { text: string }).text)
@@ -136,12 +150,17 @@ export async function generateIntentReply(
 	options: IntentOptions,
 	input: { model: Model<Api>; text: string; context: IntentContext },
 ): Promise<string> {
-	const message = await options.models.complete(input.model, {
-		systemPrompt: REPLY_SYSTEM_PROMPT.replaceAll("<bot>", input.context.appSlug),
-		messages: [
-			{ role: "user", content: userPrompt(input.text, input.context), timestamp: options.now() },
-		],
-	});
+	const signal = combineIntentSignal(options.signal, options.timeoutMs);
+	const message = await options.models.complete(
+		input.model,
+		{
+			systemPrompt: REPLY_SYSTEM_PROMPT.replaceAll("<bot>", input.context.appSlug),
+			messages: [
+				{ role: "user", content: userPrompt(input.text, input.context), timestamp: options.now() },
+			],
+		},
+		{ signal },
+	);
 	return (message.content ?? [])
 		.filter((part) => part.type === "text")
 		.map((part) => (part as { text: string }).text)

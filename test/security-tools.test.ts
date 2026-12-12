@@ -17,7 +17,9 @@ import {
 	SecretMasker,
 	collectSecretsFromEnv,
 } from "../src/secrets.ts";
-import { findRepositoryFiles, grepRepository } from "../src/search.ts";
+import { buildFdArgs, findRepositoryFiles, grepRepository } from "../src/search.ts";
+import { runGit } from "../src/git.ts";
+import { generateIntentReply, resolveIntent } from "../src/agent/intent.ts";
 import {
 	buildBashSpawnSpec,
 	buildScopedSpawnEnv,
@@ -256,4 +258,95 @@ test("scopes builds systemd-run wrapper on Linux and falls back cleanly elsewher
 			.XDG_RUNTIME_DIR,
 		undefined,
 	);
+});
+
+test("buildFdArgs uses --search-path without duplicate paths and findRepositoryFiles respects .gitignore", async () => {
+	assert.deepEqual(buildFdArgs({ relTarget: ".", limit: 50 }), [
+		"--type",
+		"f",
+		"--color=never",
+		"--exclude",
+		".git",
+		"--max-results",
+		"51",
+		"--search-path",
+		".",
+	]);
+	assert.deepEqual(buildFdArgs({ relTarget: "src", pattern: "sub/*.ts", limit: 10 }), [
+		"--type",
+		"f",
+		"--color=never",
+		"--exclude",
+		".git",
+		"--max-results",
+		"11",
+		"--search-path",
+		"src",
+		"--full-path",
+		"--glob",
+		"sub/*.ts",
+	]);
+
+	const repo = mkdtempSync(join(tmpdir(), "pig-find-gitignore-"));
+	try {
+		await runGit(["init", "-b", "main"], { cwd: repo });
+		mkdirSync(join(repo, "src"), { recursive: true });
+		mkdirSync(join(repo, "dist"), { recursive: true });
+		writeFileSync(join(repo, ".gitignore"), "dist/\n*.sqlite\n", "utf8");
+		writeFileSync(join(repo, "src", "index.ts"), "export const ok = true;\n", "utf8");
+		writeFileSync(join(repo, "dist", "index.js"), "console.log('ignored');\n", "utf8");
+		writeFileSync(join(repo, "state.sqlite"), "ignored\n", "utf8");
+
+		const all = await findRepositoryFiles(repo, {});
+		assert.deepEqual(all.files, [".gitignore", "src/index.ts"]);
+		assert.equal(all.truncated, false);
+
+		const sub = await findRepositoryFiles(repo, { path: "src" });
+		assert.deepEqual(sub.files, ["src/index.ts"]);
+	} finally {
+		rmSync(repo, { recursive: true, force: true });
+	}
+});
+
+test("resolveIntent and generateIntentReply pass an AbortSignal to models.complete", async () => {
+	const seenSignals: Array<AbortSignal | undefined> = [];
+	const models = {
+		complete: async (_model: unknown, _context: unknown, options?: { signal?: AbortSignal }) => {
+			seenSignals.push(options?.signal);
+			return {
+				role: "assistant",
+				content: [{ type: "text", text: '{"intent":"help"}' }],
+				stopReason: "stop",
+			};
+		},
+	} as unknown as Parameters<typeof resolveIntent>[0]["models"];
+
+	const controller = new AbortController();
+	const intentContext = {
+		repo: "acme/app",
+		source: { type: "issue" as const, number: 1, title: "Hello" },
+		author: "alice",
+		appSlug: "pig",
+	};
+
+	const resolved = await resolveIntent(
+		{ models, now: () => 0, signal: controller.signal, timeoutMs: 5_000 },
+		{ model: {} as never, text: "help", context: intentContext },
+	);
+	assert.equal(resolved.kind, "help");
+	assert.ok(seenSignals[0] instanceof AbortSignal);
+	assert.equal(seenSignals[0]?.aborted, false);
+
+	controller.abort();
+	assert.equal(seenSignals[0]?.aborted, true);
+
+	const controller2 = new AbortController();
+	await generateIntentReply(
+		{ models, now: () => 0, signal: controller2.signal, timeoutMs: 5_000 },
+		{ model: {} as never, text: "thanks", context: intentContext },
+	);
+	assert.ok(seenSignals[1] instanceof AbortSignal);
+	assert.equal(seenSignals[1]?.aborted, false);
+	controller2.abort();
+	assert.equal(seenSignals[1]?.aborted, true);
 });
