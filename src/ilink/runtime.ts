@@ -12,6 +12,11 @@ import {
 	type Wake,
 } from "@earendil-works/pi-durable";
 import { nextAlarmForTasks } from "../durable/alarm.ts";
+import type { IlinkCrashHooks } from "../durable/crash-hooks.ts";
+import {
+	wrapModelsWithCacheRetention,
+	type PromptCacheMetrics,
+} from "../durable/prompt-cache.ts";
 import type { Logger } from "../logger.ts";
 import {
 	ACCOUNT_DOC_KEY,
@@ -79,6 +84,7 @@ export interface IlinkRuntimeOptions {
 	onReport?: (report: Report) => void;
 	recoveryMs?: number;
 	retryDelayMs?: (attempt: number) => number;
+	crashHooks?: IlinkCrashHooks;
 }
 
 export interface IlinkUpdateBatch {
@@ -128,6 +134,7 @@ export interface IlinkTurnSummary {
 	chunks: number;
 	delivered: number;
 	error: string | null;
+	cacheMetrics?: PromptCacheMetrics | null;
 	receivedAt: number;
 	updatedAt: number;
 }
@@ -244,12 +251,13 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		(timer as { unref?: () => void }).unref?.();
 	};
 	let harness: Harness | null = null;
+	const models = wrapModelsWithCacheRetention(options.models, "long-when-supported");
 	const turnTask: IlinkTurnTask = createIlinkTurnTask({
 		harness: () => {
 			if (!harness) throw new Error("iLink harness is not open");
 			return harness;
 		},
-		models: options.models,
+		models,
 		sender: options.sender,
 		...(options.media ? { media: options.media } : {}),
 		agent: {
@@ -265,6 +273,7 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		maxDeliveryAttempts: config.maxDeliveryAttempts,
 		retryDelayMs: options.retryDelayMs ?? backoffForTurn,
 		...(outbox ? { onStateChange: notifyOutbox } : {}),
+		...(options.crashHooks ? { crashHooks: options.crashHooks } : {}),
 	});
 	registry.install({ name: "pig.ilink", tasks: [turnTask] });
 
@@ -276,7 +285,7 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 	const opened = await Harness.open(
 		options.storage,
 		{
-			models: options.models,
+			models,
 			registry,
 			settings: {
 				extensions: [],
@@ -470,6 +479,7 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 				chunks: doc?.chunks ?? 0,
 				delivered: doc?.delivered ?? 0,
 				error: doc?.error ?? null,
+				...(doc?.cacheMetrics ? { cacheMetrics: doc.cacheMetrics } : {}),
 				receivedAt: input.receivedAt,
 				updatedAt: doc?.updatedAt ?? 0,
 			});
@@ -493,13 +503,17 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 			if (item.state.kind === "blocked" || item.record.state.status === "terminal") continue;
 			liveTurns += 1;
 			if (item.state.kind === "sleeping") {
-				earliestSleep =
-					earliestSleep === null ? item.state.until : Math.min(earliestSleep, item.state.until);
+				if (item.state.until !== undefined) {
+					earliestSleep =
+						earliestSleep === null ? item.state.until : Math.min(earliestSleep, item.state.until);
+				}
 			} else if (item.record.state.status === "sleeping" && !item.record.abortRequested) {
-				earliestSleep =
-					earliestSleep === null
-						? item.record.state.until
-						: Math.min(earliestSleep, item.record.state.until);
+				if (item.record.state.until !== undefined) {
+					earliestSleep =
+						earliestSleep === null
+							? item.record.state.until
+							: Math.min(earliestSleep, item.record.state.until);
+				}
 			} else if (item.state.kind !== "waiting" && item.record.state.status !== "waiting") {
 				anyRunnable = true;
 			}

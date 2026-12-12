@@ -1,5 +1,6 @@
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDocFamily } from "@earendil-works/pi-durable";
+import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
 
 export type IlinkAccountStatus = "unconfigured" | "active" | "expired";
 
@@ -54,6 +55,7 @@ export interface IlinkTurnValue {
 	delivered: number;
 	attempt: number;
 	error: string | null;
+	cacheMetrics: PromptCacheMetrics | null;
 	updatedAt: number;
 }
 
@@ -125,6 +127,7 @@ export const IlinkTurnDoc = defineDocFamily<IlinkTurnValue, null>({
 		delivered: 0,
 		attempt: 1,
 		error: null,
+		cacheMetrics: null,
 		updatedAt: 0,
 	}),
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 50,

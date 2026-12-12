@@ -2,6 +2,7 @@ node_modules/
 dist/
 data/
 .env
+.env.runner
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
@@ -11,3 +12,4 @@ dist-cloudflare/
 dist-console/
 .wrangler/
 .dev.vars
+.tla/

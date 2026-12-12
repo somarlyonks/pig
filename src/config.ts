@@ -14,6 +14,10 @@ export interface AppConfig {
 	workspaceRoot: string;
 	model: string | undefined;
 	thinking: string | undefined;
+	/** Optional decision model (e.g. `gateway/subq/subq-snap-1.3`) for natural-language mention routing. */
+	decisionModel?: string | undefined;
+	/** Optional DeepSeek API key enabling host-side `web_search` and `web_fetch` tools in work and review jobs. */
+	deepseekApiKey?: string | undefined;
 	/** OpenAI-compatible endpoint declared by PIG_MODEL_GATEWAY, if any. */
 	modelGateway: ModelGatewayConfig | null;
 	tablePrefix: string;
@@ -98,6 +102,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 		workspaceRoot,
 		model: env.PIG_MODEL?.trim() || undefined,
 		thinking: env.PIG_THINKING?.trim() || undefined,
+		decisionModel: env.PIG_DECISION_MODEL?.trim() || undefined,
+		deepseekApiKey: env.DEEPSEEK_API_KEY?.trim() || undefined,
 		modelGateway: parseModelGateway(env.PIG_MODEL_GATEWAY),
 		tablePrefix,
 		jobTimeoutMs: jobTimeoutMinutes * 60 * 1000,

@@ -3,7 +3,7 @@ import type { JobRequest } from "../jobs/types.ts";
 import type { ProgressComment } from "./progress.ts";
 
 export function shouldAck(request: JobRequest): boolean {
-	if (request.kind === "control") return false;
+	if (request.kind === "control" || request.kind === "intent") return false;
 	if (request.kind === "review" && request.auto) return false;
 	return true;
 }

@@ -1,6 +1,8 @@
 import type { Octokit } from "@octokit/rest";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import type { JobWorkspace } from "../durable/workspace.ts";
+import type { JobCrashHooks } from "../durable/crash-hooks.ts";
+import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { RepositoryInfo } from "../github/repo.ts";
 import type { Logger } from "../logger.ts";
@@ -39,6 +41,7 @@ export interface AgentRunResult {
 	retryable: boolean;
 	/** Why the run ended when it did not finish, e.g. `turn_limit`. */
 	reason?: string;
+	cacheMetrics?: PromptCacheMetrics;
 }
 
 export interface AgentSettings {
@@ -77,6 +80,7 @@ export interface JobDetail {
 	reply: string | null;
 	/** The handler's structured result, available once the job completed. */
 	result: Record<string, unknown>;
+	cacheMetrics?: PromptCacheMetrics | null;
 }
 
 export interface OrchestrationContext {
@@ -103,6 +107,7 @@ export interface CodingJobContext extends OrchestrationContext {
 	workspace: JobWorkspace;
 	settings: AgentSettings;
 	agent: (options: AgentRunOptions) => Promise<AgentRunResult>;
+	crashHooks?: JobCrashHooks;
 }
 
 export interface JobOutcome {

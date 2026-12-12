@@ -14,6 +14,7 @@ export interface CloudflareEnv {
 	PIG_TABLE_PREFIX?: string;
 	PIG_MODEL?: string;
 	PIG_THINKING?: string;
+	PIG_DECISION_MODEL?: string;
 	PIG_MODEL_GATEWAY?: string;
 	PIG_RUNNER_URL?: string;
 	PIG_RUNNER_TOKEN?: string;

@@ -29,10 +29,12 @@ import {
 } from "./inspect.ts";
 import { createJobTask } from "./job-task.ts";
 import { createModelRuntime } from "./models.ts";
+import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
 import type { RunnerTransport } from "./remote-runner.ts";
 import { createRemoteReviewTools, createRemoteWorkTools } from "./remote-tools.ts";
 import { RemoteJobWorkspace } from "./remote-workspace.ts";
 import { JOB_TASK_NAME } from "./task-types.ts";
+import { SecretMasker, collectSecretsFromEnv } from "../secrets.ts";
 
 export interface CloudflareCodingRuntimeOptions {
 	storage: Storage;
@@ -42,6 +44,7 @@ export interface CloudflareCodingRuntimeOptions {
 	runner: RunnerTransport;
 	remoteUrlForRepo?: (repo: string) => string;
 	configLoader?: RepoConfigLoader;
+	webFetch?: typeof fetch;
 	now?: () => number;
 	onWake?: (wake: Wake) => void;
 	onReport?: (report: Report) => void;
@@ -69,11 +72,25 @@ export async function createCloudflareCodingRuntime(
 ): Promise<CloudflareCodingRuntime> {
 	const { config, logger } = options;
 	const registry = createRegistry();
-	const models = createModelRuntime(config.modelGateway);
+	const models = wrapModelsWithCacheRetention(createModelRuntime(config.modelGateway), "short");
 	const remoteUrlForRepo =
 		options.remoteUrlForRepo ?? ((repo: string) => `https://github.com/${repo}.git`);
-	const workTools = createRemoteWorkTools(options.runner);
-	const reviewTools = createRemoteReviewTools(options.runner);
+	const secrets = new SecretMasker(collectSecretsFromEnv(process.env));
+	secrets.addMany([
+		config.webhookSecret,
+		config.adminToken,
+		config.deepseekApiKey,
+		config.modelGateway?.apiKey,
+		...config.privateKey.split(/\r?\n/).filter((line) => !line.startsWith("-----")),
+	]);
+	const webTools = config.deepseekApiKey
+		? {
+				apiKey: config.deepseekApiKey,
+				fetch: options.webFetch ?? ((input, init) => fetch(input, init)),
+			}
+		: null;
+	const workTools = createRemoteWorkTools(options.runner, { webTools, secrets });
+	const reviewTools = createRemoteReviewTools(options.runner, { webTools, secrets });
 	registry.install(workTools);
 	registry.install(reviewTools);
 	const onReport =

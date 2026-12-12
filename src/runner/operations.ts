@@ -15,10 +15,35 @@ import {
 	withGitAskpass,
 } from "../git.ts";
 import { buildShellEnvironment } from "../shell-env.ts";
+import {
+	findRepositoryFiles,
+	grepRepository,
+	type FindResult,
+	type GrepResult,
+} from "../search.ts";
+import {
+	buildBashSpawnSpec,
+	buildScopedSpawnEnv,
+	detectSystemdScopeSupport,
+} from "../scopes.ts";
+import { SecretMasker, collectSecretsFromEnv } from "../secrets.ts";
 
 export interface RunnerConfig {
 	workspaceRoot: string;
 	remoteUrlForRepo?: (repo: string) => string;
+	secrets?: SecretMasker;
+}
+
+const configMaskers = new WeakMap<RunnerConfig, SecretMasker>();
+
+function maskerFor(config: RunnerConfig): SecretMasker {
+	if (config.secrets) return config.secrets;
+	let masker = configMaskers.get(config);
+	if (!masker) {
+		masker = new SecretMasker(collectSecretsFromEnv(process.env));
+		configMaskers.set(config, masker);
+	}
+	return masker;
 }
 
 interface WorkspaceMarker {
@@ -116,6 +141,7 @@ export async function createWorkspace(
 	const repo = requireString(body, "repo");
 	const ref = requireString(body, "ref");
 	const token = requireString(body, "token");
+	maskerFor(config).add(token);
 	const attempt = requireNumber(body, "attempt");
 	const localBranch = optionalString(body, "localBranch");
 	const detached = body.detached === true;
@@ -173,21 +199,30 @@ export interface BashResult {
 	truncated: boolean;
 }
 
-function runBash(repoDir: string, command: string, timeoutSeconds: number): Promise<BashResult> {
+async function runBash(
+	config: RunnerConfig,
+	repoDir: string,
+	command: string,
+	timeoutSeconds: number,
+): Promise<BashResult> {
+	const scope = await detectSystemdScopeSupport(config.workspaceRoot);
+	const spec = buildBashSpawnSpec(command, scope);
+	const spawnEnv = buildScopedSpawnEnv(shellEnv(), scope);
+	const maskedStream = maskerFor(config).stream();
 	return new Promise((resolvePromise) => {
 		const limit = 200 * 1024;
 		let output = "";
 		let truncated = false;
 		let killed = false;
-		const child = spawn("/bin/bash", ["-lc", command], {
+		const child = spawn(spec.command, [...spec.args], {
 			cwd: repoDir,
-			env: shellEnv(),
+			env: spawnEnv,
 			detached: process.platform !== "win32",
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		const append = (chunk: Buffer) => {
 			if (truncated) return;
-			output += chunk.toString("utf8");
+			output += maskedStream.write(chunk.toString("utf8"));
 			if (Buffer.byteLength(output, "utf8") > limit) {
 				output = output.slice(0, limit);
 				truncated = true;
@@ -207,6 +242,9 @@ function runBash(repoDir: string, command: string, timeoutSeconds: number): Prom
 		const timer = setTimeout(kill, Math.max(1, timeoutSeconds) * 1000);
 		child.on("close", (code) => {
 			clearTimeout(timer);
+			if (!truncated) {
+				output += maskedStream.flush();
+			}
 			resolvePromise({
 				output,
 				exitCode: killed ? 124 : (code ?? 1),
@@ -215,7 +253,12 @@ function runBash(repoDir: string, command: string, timeoutSeconds: number): Prom
 		});
 		child.on("error", (error) => {
 			clearTimeout(timer);
-			resolvePromise({ output: `${output}\n${error.message}`, exitCode: 1, truncated });
+			const tail = truncated ? "" : maskedStream.flush();
+			resolvePromise({
+				output: maskerFor(config).mask(`${output}${tail}\n${error.message}`),
+				exitCode: 1,
+				truncated,
+			});
 		});
 	});
 }
@@ -246,10 +289,9 @@ export async function executeOperation(
 		case "read": {
 			const path = requireString(body, "path");
 			try {
-				const content = readFileSync(resolveInside(repoDir, path), "utf8");
-				return {
-					content: content.length > 512 * 1024 ? content.slice(0, 512 * 1024) : content,
-				};
+				const raw = readFileSync(resolveInside(repoDir, path), "utf8");
+				const bounded = raw.length > 512 * 1024 ? raw.slice(0, 512 * 1024) : raw;
+				return { content: maskerFor(config).mask(bounded) };
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") {
 					return { content: null };
@@ -313,10 +355,46 @@ export async function executeOperation(
 				.sort((left, right) => left.name.localeCompare(right.name));
 			return { entries };
 		}
+		case "grep": {
+			const pattern = requireString(body, "pattern");
+			const path = optionalString(body, "path") ?? undefined;
+			const glob = optionalString(body, "glob") ?? undefined;
+			const ignoreCase = body.ignoreCase === true;
+			const literal = body.literal === true;
+			const limit = body.limit === undefined ? undefined : requireNumber(body, "limit");
+			try {
+				const result: GrepResult = await grepRepository(repoDir, {
+					pattern,
+					...(path !== undefined ? { path } : {}),
+					...(glob !== undefined ? { glob } : {}),
+					...(ignoreCase ? { ignoreCase } : {}),
+					...(literal ? { literal } : {}),
+					...(limit !== undefined ? { limit } : {}),
+				});
+				return { ...result, output: maskerFor(config).mask(result.output) };
+			} catch (error) {
+				throw new RunnerError(400, error instanceof Error ? error.message : String(error));
+			}
+		}
+		case "find": {
+			const pattern = optionalString(body, "pattern") ?? undefined;
+			const path = optionalString(body, "path") ?? undefined;
+			const limit = body.limit === undefined ? undefined : requireNumber(body, "limit");
+			try {
+				const result: FindResult = await findRepositoryFiles(repoDir, {
+					...(pattern !== undefined ? { pattern } : {}),
+					...(path !== undefined ? { path } : {}),
+					...(limit !== undefined ? { limit } : {}),
+				});
+				return result;
+			} catch (error) {
+				throw new RunnerError(400, error instanceof Error ? error.message : String(error));
+			}
+		}
 		case "bash": {
 			const command = requireString(body, "command");
 			const timeout = requireNumber(body, "timeout", 120);
-			return await runBash(repoDir, command, timeout);
+			return await runBash(config, repoDir, command, timeout);
 		}
 		case "head": {
 			return { sha: await headCommit(repoDir) };
@@ -348,6 +426,7 @@ export async function executeOperation(
 			}
 			const remoteUrl = marker.remoteUrl;
 			const token = requireString(body, "token");
+			maskerFor(config).add(token);
 			const branch = requireString(body, "branch");
 			const force = body.force === true;
 			await withGitAskpass(async (askpassPath) => {

@@ -1,4 +1,4 @@
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { JobRequest } from "../jobs/types.ts";
 
 export const JOB_TASK_NAME = "pig.job";
@@ -18,6 +18,8 @@ export interface JobTaskCheckpoint {
 	phase: "run";
 	previousTaskId: number | null;
 	attempt: number;
+	/** Set once an unchained intent task has attached to the repository job chain. */
+	chained?: boolean;
 }
 
 export interface JobTaskResult {

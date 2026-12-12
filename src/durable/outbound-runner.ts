@@ -2,11 +2,16 @@ import type {
 	CreateWorkspaceInput,
 	RunnerBashResult,
 	RunnerEntry,
+	RunnerFindInput,
+	RunnerFindResult,
+	RunnerGrepInput,
+	RunnerGrepResult,
 	RunnerTransport,
 	RunnerWorkspace,
 } from "./remote-runner.ts";
 import type { CommitOptions, PushOptions } from "./workspace.ts";
-import type { JsonValue } from "@earendil-works/chord";
+import type { RunnerCrashHooks } from "./crash-hooks.ts";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc } from "@earendil-works/pi-durable";
 
 export interface RunnerCall {
@@ -87,6 +92,7 @@ export interface RunnerBridgeOptions {
 	timeoutMs?: number;
 	/** Called after a new call is persisted so push transports (e.g. WebSocket) can dispatch immediately. */
 	onCallPersisted?(): void;
+	crashHooks?: RunnerCrashHooks;
 }
 
 const DEFAULT_TIMEOUT_MS = 180_000;
@@ -151,7 +157,11 @@ export class RunnerBridge {
 	}
 
 	async poll(): Promise<RunnerCall | null> {
-		return this.options.claim();
+		const call = await this.options.claim();
+		if (call) {
+			await this.options.crashHooks?.afterClaimBeforeReturn?.(call);
+		}
+		return call;
 	}
 
 	/**
@@ -224,6 +234,14 @@ export class OutboundRunnerClient implements RunnerTransport {
 
 	list(workspaceId: string, path: string): Promise<{ entries: RunnerEntry[] }> {
 		return this.call("list", { path }, workspaceId);
+	}
+
+	grep(workspaceId: string, input: RunnerGrepInput): Promise<RunnerGrepResult> {
+		return this.call("grep", input as unknown as Record<string, unknown>, workspaceId);
+	}
+
+	find(workspaceId: string, input: RunnerFindInput): Promise<RunnerFindResult> {
+		return this.call("find", input as unknown as Record<string, unknown>, workspaceId);
 	}
 
 	bash(workspaceId: string, command: string, timeout?: number): Promise<RunnerBashResult> {

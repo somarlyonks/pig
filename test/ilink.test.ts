@@ -25,18 +25,23 @@ import {
 	type IlinkInboundMessage,
 } from "../src/ilink/messages.ts";
 import {
+	ILINK_CLIENT_VERSION,
 	ILINK_DEFAULT_BASE_URL,
+	ILINK_NOT_TAKEN_CODE,
 	ILINK_SESSION_EXPIRED_CODE,
 	IlinkApiError,
 	IlinkClient,
 	IlinkItemType,
 	IlinkMessageType,
+	parseIlinkJson,
 } from "../src/ilink/protocol.ts";
 import { runIlinkLogin } from "../src/ilink/relay/login.ts";
 import {
 	decryptIlinkMedia,
 	detectMediaFormat,
+	downloadAndDecryptMedia,
 	encryptIlinkMedia,
+	isTrustedIlinkMediaUrl,
 	parseIlinkAesKey,
 	randomMediaKey,
 } from "../src/ilink/relay/media-crypto.ts";
@@ -195,6 +200,9 @@ test("IlinkClient handles QR login, getUpdates, sendText, typing, and session ex
 		}
 		if (url.includes("/ilink/bot/getconfig")) {
 			return Response.json({ ret: 0, typing_ticket: "ticket-9" });
+		}
+		if (url.includes("/ilink/bot/sendmessage")) {
+			return Response.json({ ret: 0, message_id: "7532662779407740041" });
 		}
 		return Response.json({ ret: 0 });
 	};
@@ -713,6 +721,11 @@ test("end-to-end: QR login -> relay poll -> durable host -> model -> relay send 
 				text: msg.item_list[0]?.text_item.text ?? "",
 			});
 			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ ret: 0, message_id: `sent-${sentToWechat.length}` }));
+			return;
+		}
+		if (url.pathname === "/ilink/bot/msg/notifystart" || url.pathname === "/ilink/bot/msg/notifystop") {
+			res.writeHead(200, { "content-type": "application/json" });
 			res.end(JSON.stringify({ ret: 0 }));
 			return;
 		}
@@ -1041,6 +1054,11 @@ test("zero-port outbound relay polls outbox and bridges decrypted inbound media 
 				text: msg.item_list[0]?.text_item.text ?? "",
 			});
 			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ ret: 0, message_id: `outbox-sent-${sentToWechat.length}` }));
+			return;
+		}
+		if (url.pathname === "/ilink/bot/msg/notifystart" || url.pathname === "/ilink/bot/msg/notifystop") {
+			res.writeHead(200, { "content-type": "application/json" });
 			res.end(JSON.stringify({ ret: 0 }));
 			return;
 		}
@@ -1327,6 +1345,11 @@ test("idle outbound relay sends zero outbox/state/cursor DO calls and wakes on d
 			const msg = body.msg as { item_list: Array<{ text_item: { text: string } }> };
 			sentToWechat.push(msg.item_list[0]?.text_item.text ?? "");
 			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ ret: 0, message_id: `wake-sent-${sentToWechat.length}` }));
+			return;
+		}
+		if (url.pathname === "/ilink/bot/msg/notifystart" || url.pathname === "/ilink/bot/msg/notifystop") {
+			res.writeHead(200, { "content-type": "application/json" });
 			res.end(JSON.stringify({ ret: 0 }));
 			return;
 		}
@@ -1516,4 +1539,152 @@ test("outbox/poll returns immediately when idle or when all turns are sleeping i
 	} finally {
 		await runtime.shutdown();
 	}
+});
+
+test("parseIlinkJson preserves uint64 message_id, msg_id, and svr_id precision", () => {
+	const raw =
+		'{"ret":0,"msgs":[{"message_id":7532662779407740041,"item_list":[{"msg_id":7532662779407740042,"ref_msg":{"svr_id":7532662779407740043}}]}]}';
+	const parsed = parseIlinkJson(raw) as {
+		msgs: Array<{
+			message_id: string;
+			item_list: Array<{ msg_id: string; ref_msg: { svr_id: string } }>;
+		}>;
+	};
+	assert.equal(parsed.msgs[0]?.message_id, "7532662779407740041");
+	assert.equal(parsed.msgs[0]?.item_list[0]?.msg_id, "7532662779407740042");
+	assert.equal(parsed.msgs[0]?.item_list[0]?.ref_msg.svr_id, "7532662779407740043");
+});
+
+test("IlinkClient retries rejected context_token, detects silent drops, and sends v3 headers", async () => {
+	const attempts: Array<{ headers: Headers; body: Record<string, unknown>; url: string }> = [];
+	let scenario: "fallback-tokenless" | "fallback-fresher" | "silent-drop" | "account-expired" =
+		"fallback-tokenless";
+
+	const mockFetch: typeof fetch = async (input, init) => {
+		const url = typeof input === "string" ? input : input.toString();
+		const headers = new Headers(init?.headers);
+		const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+		attempts.push({ headers, body, url });
+		if (url.includes("/ilink/bot/msg/notify")) {
+			return Response.json({ ret: 0 });
+		}
+		const msg = body.msg as { context_token?: string } | undefined;
+		if (scenario === "fallback-tokenless") {
+			if (msg?.context_token) {
+				return Response.json({ errcode: ILINK_SESSION_EXPIRED_CODE, errmsg: "stale context" });
+			}
+			return new Response('{"ret":0,"message_id":7532662779407740099}', {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		if (scenario === "fallback-fresher") {
+			if (msg?.context_token === "old-ctx") {
+				return Response.json({ ret: ILINK_NOT_TAKEN_CODE, errmsg: "rejected" });
+			}
+			if (msg?.context_token === "new-ctx") {
+				return Response.json({ ret: 0, message_id: "999" });
+			}
+			return Response.json({ ret: ILINK_NOT_TAKEN_CODE });
+		}
+		if (scenario === "silent-drop") {
+			return Response.json({ ret: 0 });
+		}
+		return Response.json({ errcode: ILINK_SESSION_EXPIRED_CODE, errmsg: "bot logged out" });
+	};
+
+	const client = IlinkClient.withCredentials(
+		{ botToken: "tok-v3", baseUrl: ILINK_DEFAULT_BASE_URL },
+		{ fetch: mockFetch },
+	);
+
+	await client.notifyStart();
+	assert.equal(attempts[0]?.headers.get("ilink-app-id"), "bot");
+	assert.equal(attempts[0]?.headers.get("ilink-app-clientversion"), ILINK_CLIENT_VERSION);
+	assert.equal(
+		((attempts[0]?.body.base_info as Record<string, unknown>)?.bot_agent as string | undefined)?.startsWith(
+			"PiG/",
+		),
+		true,
+	);
+
+	const sent1 = await client.sendText({
+		toUserId: "alice@im.wechat",
+		contextToken: "stale-ctx",
+		text: "hello",
+		clientId: "c-1",
+	});
+	assert.equal(sent1.messageId, "7532662779407740099");
+
+	scenario = "fallback-fresher";
+	const sent2 = await client.sendText({
+		toUserId: "alice@im.wechat",
+		contextToken: "old-ctx",
+		text: "hello again",
+		clientId: "c-2",
+		latestContextToken: () => "new-ctx",
+	});
+	assert.equal(sent2.messageId, "999");
+
+	scenario = "silent-drop";
+	await assert.rejects(
+		() =>
+			client.sendText({
+				toUserId: "alice@im.wechat",
+				contextToken: "ctx",
+				text: "dropped?",
+				clientId: "c-3",
+			}),
+		/without a message_id/,
+	);
+
+	scenario = "account-expired";
+	await assert.rejects(
+		() =>
+			client.sendText({
+				toUserId: "alice@im.wechat",
+				contextToken: "ctx",
+				text: "expired?",
+				clientId: "c-4",
+			}),
+		(error: unknown) => error instanceof IlinkApiError && error.sessionExpired,
+	);
+
+	await client.notifyStop();
+});
+
+test("splitForWechat respects UTF-8 byte limits and media download blocks untrusted CDN redirects", async () => {
+	const emojis = "🎉".repeat(60); // 60 chars = 240 UTF-8 bytes
+	const chunks = splitForWechat(emojis, 1_000, 8, 100);
+	assert.equal(chunks.length, 3);
+	for (const chunk of chunks) {
+		assert.ok(new TextEncoder().encode(chunk).byteLength <= 100);
+	}
+
+	assert.equal(isTrustedIlinkMediaUrl("https://novac2c.cdn.weixin.qq.com/c2c/download?x=1"), true);
+	assert.equal(isTrustedIlinkMediaUrl("https://mmbiz.qpic.cn/sz_mmbiz_jpg/abc"), true);
+	assert.equal(isTrustedIlinkMediaUrl("http://169.254.169.254/latest/meta-data"), false);
+	assert.equal(isTrustedIlinkMediaUrl("https://evil.example.com/file"), false);
+
+	await assert.rejects(
+		() =>
+			downloadAndDecryptMedia(
+				{
+					kind: "image",
+					encryptQueryParam: "abc",
+					fullUrl: null,
+					aesKey: null,
+					fileName: null,
+					contentType: "image/jpeg",
+				},
+				{
+					fetch: async () =>
+						new Response(null, {
+							status: 302,
+							headers: { location: "http://169.254.169.254/secret" },
+						}),
+				},
+			),
+		/Untrusted iLink CDN media URL/,
+	);
 });

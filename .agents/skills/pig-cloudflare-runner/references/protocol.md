@@ -37,6 +37,8 @@ Reuses when marker `attempt`, `ref`, `localBranch` match and `.git` exists. Othe
 | `/workspaces/:id/write` | `{path, content}` | `{ok: true}`; creates parent dirs |
 | `/workspaces/:id/edit` | `{path, edits:[{oldText,newText}]}` | `{ok:true}`; each oldText must occur exactly once |
 | `/workspaces/:id/list` | `{path?}` | `{entries:[{name,kind}]}`; `.` = checkout root |
+| `/workspaces/:id/grep` | `{pattern, path?, glob?, ignoreCase?, literal?, limit?}` | `{output, matches, truncated}`; read-only, bounded, `.git`-excluded |
+| `/workspaces/:id/find` | `{pattern?, path?, limit?}` | `{files, truncated}`; read-only, bounded, `.git`-excluded |
 | `/workspaces/:id/bash` | `{command, timeout?}` | `{output, exitCode, truncated}` |
 | `/workspaces/:id/head` | `{}` | `{sha}` |
 | `/workspaces/:id/changed` | `{}` | `{paths}` |
@@ -52,7 +54,7 @@ Reuses when marker `attempt`, `ref`, `localBranch` match and `.git` exists. Othe
 
 `AgentWorkspaceDoc` (conversation scope) stores `{workspaceId}`. Each tool reads it with `api.snapshot(AgentWorkspaceDoc, api.conversationId, context)`.
 
-- Work tools: `read`, `list`, `write`, `edit`, `bash`.
-- Review tools: `read`, `list`, `write`; `write` only `.pig/review.json`.
+- Work tools: `read`, `list`, `grep`, `find`, `write`, `edit`, `bash`.
+- Review tools: `read`, `list`, `grep`, `find`, `write`; `write` only `.pig/review.json`.
 - Bash runs in the checkout with `buildShellEnvironment()`; no GitHub/model/App secrets.
 - Tool results are text; bash nonzero is an error result with output and exit code.

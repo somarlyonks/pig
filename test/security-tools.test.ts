@@ -1,0 +1,354 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import {
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
+import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import {
+	SECRET_MASK,
+	SecretMasker,
+	collectSecretsFromEnv,
+} from "../src/secrets.ts";
+import { buildFdArgs, findRepositoryFiles, grepRepository } from "../src/search.ts";
+import { runGit } from "../src/git.ts";
+import { generateIntentReply, resolveIntent } from "../src/agent/intent.ts";
+import {
+	buildBashSpawnSpec,
+	buildScopedSpawnEnv,
+	detectSystemdScopeSupport,
+	sliceNameForRoot,
+} from "../src/scopes.ts";
+import { createReviewTools, createWorkTools } from "../src/durable/tools.ts";
+import { executeOperation } from "../src/runner/operations.ts";
+
+test("SecretMasker collects env secrets, masks values, and masks secrets split across stream chunks", () => {
+	const collected = collectSecretsFromEnv({
+		PIG_RUNNER_TOKEN: "runner-secret-token-987654",
+		DEEPSEEK_API_KEY: "sk-deepseek-live-abcdef1234",
+		PIG_APP_ID: "1234567890",
+		PIG_RUNNER_URL: "https://runner.example.com",
+		PIG_APP_SLUG: "pig-github-app",
+	});
+	assert.ok(collected.includes("runner-secret-token-987654"));
+	assert.ok(collected.includes("sk-deepseek-live-abcdef1234"));
+	assert.ok(!collected.includes("1234567890"));
+	assert.ok(!collected.includes("https://runner.example.com"));
+
+	const masker = new SecretMasker(collected);
+	assert.equal(
+		masker.mask("Authorization: Bearer runner-secret-token-987654 ok"),
+		`Authorization: Bearer ${SECRET_MASK} ok`,
+	);
+
+	// Image data blocks are left untouched while text blocks are masked.
+	const masked = masker.maskValue([
+		{ type: "text", text: "leaked sk-deepseek-live-abcdef1234" },
+		{ type: "image", data: "sk-deepseek-live-abcdef1234", mimeType: "image/png" },
+	]);
+	assert.equal(masked[0]?.text, `leaked ${SECRET_MASK}`);
+	assert.equal((masked[1] as { data?: string }).data, "sk-deepseek-live-abcdef1234");
+
+	// Streaming secret split across chunk boundaries is masked.
+	const stream = masker.stream();
+	const out1 = stream.write("token=runner-sec");
+	const out2 = stream.write("ret-token-987654!\n");
+	const out3 = stream.flush();
+	assert.equal(out1 + out2 + out3, `token=${SECRET_MASK}!\n`);
+});
+
+test("grepRepository and findRepositoryFiles search safely and block path traversal/symlink escape", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-search-"));
+	const outside = mkdtempSync(join(tmpdir(), "pig-outside-"));
+	try {
+		mkdirSync(join(root, ".git"), { recursive: true });
+		mkdirSync(join(root, "src"), { recursive: true });
+		writeFileSync(join(root, ".git", "config"), "needle in git metadata\n", "utf8");
+		writeFileSync(join(root, "src", "alpha.ts"), "export const needle = 1;\nconst other = 2;\n", "utf8");
+		writeFileSync(join(root, "src", "beta.md"), "Needle in markdown\n", "utf8");
+		writeFileSync(join(outside, "secret.txt"), "outside needle\n", "utf8");
+		symlinkSync(outside, join(root, "escape-link"));
+
+		const grep = await grepRepository(root, { pattern: "needle", glob: "*.ts" });
+		assert.equal(grep.matches, 1);
+		assert.match(grep.output, /src\/alpha\.ts:1:export const needle = 1;/);
+		assert.ok(!grep.output.includes(".git/config"));
+
+		const caseInsensitive = await grepRepository(root, {
+			pattern: "NEEDLE",
+			ignoreCase: true,
+		});
+		assert.equal(caseInsensitive.matches, 2);
+
+		const found = await findRepositoryFiles(root, { pattern: "*.ts" });
+		assert.deepEqual(found.files, ["src/alpha.ts"]);
+
+		await assert.rejects(() => grepRepository(root, { pattern: "needle", path: "../" }), /Unsafe/);
+		await assert.rejects(
+			() => grepRepository(root, { pattern: "needle", path: "escape-link" }),
+			/escapes repository/,
+		);
+		await assert.rejects(() => findRepositoryFiles(root, { path: "../" }), /Unsafe/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+		rmSync(outside, { recursive: true, force: true });
+	}
+});
+
+test("local review tools expose grep/find without bash, and work tools mask secrets via hook", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pig-local-tools-"));
+	try {
+		writeFileSync(join(dir, "app.ts"), "const token = 'super-secret-value-9999';\n", "utf8");
+		const secrets = new SecretMasker(["super-secret-value-9999"]);
+		const workTools = createWorkTools({ secrets });
+		const reviewTools = createReviewTools({ secrets });
+
+		const reviewNames = (reviewTools.tools ?? []).map((t) => t.name);
+		assert.ok(reviewNames.includes("grep"));
+		assert.ok(reviewNames.includes("find"));
+		assert.ok(!reviewNames.includes("bash"));
+
+		const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("grep", { pattern: "token" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+		const models = createModels();
+		models.setProvider(faux.provider);
+
+		const registry = createRegistry();
+		registry.install(workTools);
+		const harness = await Harness.open(
+			new MemoryStorage(),
+			{
+				models,
+				registry,
+				settings: { extensions: [] },
+				env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? dir }),
+			},
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			const conv = await harness.createConversation(
+				{
+					ownership: { kind: "ownerless" },
+					agent: {
+						model: { provider: faux.provider.id, modelId: "faux-1" },
+						cwd: dir,
+						extensions: [workTools],
+					},
+				},
+				BACKGROUND_CONTEXT,
+			);
+			const sub = await conv.submit({ type: "input", content: "search" }, BACKGROUND_CONTEXT);
+			await sub.wait(BACKGROUND_CONTEXT);
+			const entries = await conv.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+			const serialized = JSON.stringify(entries.items);
+			assert.ok(serialized.includes(SECRET_MASK));
+			assert.ok(!serialized.includes("super-secret-value-9999"));
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("runner operations support grep/find and mask secrets in bash and read outputs", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-runner-ops-"));
+	try {
+		const workspaceId = "ws-1";
+		const repoDir = join(root, workspaceId, "repo");
+		mkdirSync(join(repoDir, ".git"), { recursive: true });
+		mkdirSync(join(repoDir, "src"), { recursive: true });
+		writeFileSync(join(repoDir, "src", "file.ts"), "const key = 'ghs_installationSecretToken123';\n", "utf8");
+
+		const secrets = new SecretMasker(["ghs_installationSecretToken123"]);
+		const config = { workspaceRoot: root, secrets };
+
+		const read = (await executeOperation(config, workspaceId, "read", {
+			path: "src/file.ts",
+		})) as { content: string };
+		assert.ok(read.content.includes(SECRET_MASK));
+		assert.ok(!read.content.includes("ghs_installationSecretToken123"));
+
+		const grep = (await executeOperation(config, workspaceId, "grep", {
+			pattern: "const key",
+		})) as { output: string; matches: number };
+		assert.equal(grep.matches, 1);
+		assert.ok(grep.output.includes(SECRET_MASK));
+		assert.ok(!grep.output.includes("ghs_installationSecretToken123"));
+
+		const find = (await executeOperation(config, workspaceId, "find", {
+			pattern: "*.ts",
+		})) as { files: string[] };
+		assert.deepEqual(find.files, ["src/file.ts"]);
+
+		const bash = (await executeOperation(config, workspaceId, "bash", {
+			command: "printf 'leak=%s' 'ghs_installationSecretToken123'",
+		})) as { output: string; exitCode: number };
+		assert.equal(bash.exitCode, 0);
+		assert.ok(bash.output.includes(`leak=${SECRET_MASK}`));
+		assert.ok(!bash.output.includes("ghs_installationSecretToken123"));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("scopes builds systemd-run wrapper on Linux and falls back cleanly elsewhere", async () => {
+	assert.equal(await detectSystemdScopeSupport("/tmp/pig", { platform: "darwin" }), null);
+	assert.equal(await detectSystemdScopeSupport("/tmp/pig", { platform: "win32" }), null);
+
+	const fallback = buildBashSpawnSpec("echo hi", null);
+	assert.deepEqual(fallback, { command: "/bin/bash", args: ["-lc", "echo hi"] });
+
+	const slice = sliceNameForRoot("/var/lib/pig");
+	assert.match(slice, /^app-pig-[0-9a-f]{8}\.slice$/);
+
+	const scope = {
+		systemdRun: "/usr/bin/systemd-run",
+		envBin: "/usr/bin/env",
+		bash: "/bin/bash",
+		slice,
+	};
+	const scoped = buildBashSpawnSpec("echo hi", scope);
+	assert.equal(scoped.command, "/usr/bin/systemd-run");
+	assert.deepEqual(scoped.args, [
+		"--user",
+		"--scope",
+		"--quiet",
+		"--collect",
+		`--slice=${slice}`,
+		"--description=PiG agent bash command",
+		"--",
+		"/usr/bin/env",
+		"-u",
+		"XDG_RUNTIME_DIR",
+		"-u",
+		"DBUS_SESSION_BUS_ADDRESS",
+		"/bin/bash",
+		"-lc",
+		"echo hi",
+	]);
+
+	// Forward only systemd bus vars to systemd-run itself, never host secrets.
+	const scopedEnv = buildScopedSpawnEnv(
+		{ PATH: "/usr/bin", CI: "1" },
+		scope,
+		{
+			XDG_RUNTIME_DIR: "/run/user/1001",
+			DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1001/bus",
+			PIG_RUNNER_TOKEN: "must-not-leak",
+		},
+	);
+	assert.equal(scopedEnv.XDG_RUNTIME_DIR, "/run/user/1001");
+	assert.equal(scopedEnv.DBUS_SESSION_BUS_ADDRESS, "unix:path=/run/user/1001/bus");
+	assert.equal(scopedEnv.PIG_RUNNER_TOKEN, undefined);
+	assert.equal(
+		buildScopedSpawnEnv({ PATH: "/usr/bin" }, null, { XDG_RUNTIME_DIR: "/run/user/1001" })
+			.XDG_RUNTIME_DIR,
+		undefined,
+	);
+});
+
+test("buildFdArgs uses --search-path without duplicate paths and findRepositoryFiles respects .gitignore", async () => {
+	assert.deepEqual(buildFdArgs({ relTarget: ".", limit: 50 }), [
+		"--hidden",
+		"--type",
+		"f",
+		"--color=never",
+		"--exclude",
+		".git",
+		"--max-results",
+		"51",
+		"--search-path",
+		".",
+	]);
+	assert.deepEqual(buildFdArgs({ relTarget: "src", pattern: "sub/*.ts", limit: 10 }), [
+		"--hidden",
+		"--type",
+		"f",
+		"--color=never",
+		"--exclude",
+		".git",
+		"--max-results",
+		"11",
+		"--search-path",
+		"src",
+		"--full-path",
+		"--glob",
+		"sub/*.ts",
+	]);
+
+	const repo = mkdtempSync(join(tmpdir(), "pig-find-gitignore-"));
+	try {
+		await runGit(["init", "-b", "main"], { cwd: repo });
+		mkdirSync(join(repo, "src"), { recursive: true });
+		mkdirSync(join(repo, "dist"), { recursive: true });
+		writeFileSync(join(repo, ".gitignore"), "dist/\n*.sqlite\n", "utf8");
+		writeFileSync(join(repo, "src", "index.ts"), "export const ok = true;\n", "utf8");
+		writeFileSync(join(repo, "dist", "index.js"), "console.log('ignored');\n", "utf8");
+		writeFileSync(join(repo, "state.sqlite"), "ignored\n", "utf8");
+
+		const all = await findRepositoryFiles(repo, {});
+		assert.deepEqual(all.files, [".gitignore", "src/index.ts"]);
+		assert.equal(all.truncated, false);
+
+		const sub = await findRepositoryFiles(repo, { path: "src" });
+		assert.deepEqual(sub.files, ["src/index.ts"]);
+	} finally {
+		rmSync(repo, { recursive: true, force: true });
+	}
+});
+
+test("resolveIntent and generateIntentReply pass an AbortSignal to models.complete", async () => {
+	const seenSignals: Array<AbortSignal | undefined> = [];
+	const models = {
+		complete: async (_model: unknown, _context: unknown, options?: { signal?: AbortSignal }) => {
+			seenSignals.push(options?.signal);
+			return {
+				role: "assistant",
+				content: [{ type: "text", text: '{"intent":"help"}' }],
+				stopReason: "stop",
+			};
+		},
+	} as unknown as Parameters<typeof resolveIntent>[0]["models"];
+
+	const controller = new AbortController();
+	const intentContext = {
+		repo: "acme/app",
+		source: { type: "issue" as const, number: 1, title: "Hello" },
+		author: "alice",
+		appSlug: "pig",
+	};
+
+	const resolved = await resolveIntent(
+		{ models, now: () => 0, signal: controller.signal, timeoutMs: 5_000 },
+		{ model: {} as never, text: "help", context: intentContext },
+	);
+	assert.equal(resolved.kind, "help");
+	assert.ok(seenSignals[0] instanceof AbortSignal);
+	assert.equal(seenSignals[0]?.aborted, false);
+
+	controller.abort();
+	assert.equal(seenSignals[0]?.aborted, true);
+
+	const controller2 = new AbortController();
+	await generateIntentReply(
+		{ models, now: () => 0, signal: controller2.signal, timeoutMs: 5_000 },
+		{ model: {} as never, text: "thanks", context: intentContext },
+	);
+	assert.ok(seenSignals[1] instanceof AbortSignal);
+	assert.equal(seenSignals[1]?.aborted, false);
+	controller2.abort();
+	assert.equal(seenSignals[1]?.aborted, true);
+});

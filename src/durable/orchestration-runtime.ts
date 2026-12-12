@@ -31,6 +31,7 @@ import {
 	listJobsForRepo,
 } from "./inspect.ts";
 import { createModelRuntime } from "./models.ts";
+import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
 import { CODING_NEEDS_HOST_MESSAGE, createOrchestrationTask } from "./orchestration-task.ts";
 import { ORCHESTRATION_TASK_NAME } from "./task-types.ts";
 import type { DispatchPlanInput } from "../dispatch/plan.ts";
@@ -44,6 +45,7 @@ export interface OrchestrationRuntimeOptions {
 	logger: Logger;
 	configLoader?: RepoConfigLoader;
 	models?: Models;
+	decisionFetch?: typeof globalThis.fetch;
 	now?: () => number;
 	onWake?: (wake: Wake) => void;
 	onReport?: (report: Report) => void;
@@ -73,7 +75,10 @@ export async function createOrchestrationRuntime(
 ): Promise<OrchestrationRuntime> {
 	const { config, logger } = options;
 	const registry = createRegistry();
-	const models = options.models ?? createModelRuntime(config.modelGateway);
+	const models = wrapModelsWithCacheRetention(
+		options.models ?? createModelRuntime(config.modelGateway),
+		"short",
+	);
 	const onReport =
 		options.onReport ??
 		((report: Report) => {
@@ -107,6 +112,7 @@ export async function createOrchestrationRuntime(
 			listJobsForRepo(harness, ORCHESTRATION_TASK_NAME, repo, limit),
 		cancelRepoJobs: (repo, except) =>
 			cancelJobsForRepo(harness, ORCHESTRATION_TASK_NAME, repo, except),
+		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
 	});
 	registry.install({ name: "pig.orchestration", tasks: [task] });
 	harness.resume();

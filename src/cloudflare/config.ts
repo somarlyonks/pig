@@ -32,6 +32,8 @@ export function cloudflareConfig(env: CloudflareEnv): AppConfig {
 		workspaceRoot: "/tmp/pig",
 		model: env.PIG_MODEL?.trim() || undefined,
 		thinking: env.PIG_THINKING?.trim() || undefined,
+		decisionModel: env.PIG_DECISION_MODEL?.trim() || undefined,
+		deepseekApiKey: env.DEEPSEEK_API_KEY?.trim() || undefined,
 		modelGateway: parseModelGateway(env.PIG_MODEL_GATEWAY),
 		tablePrefix,
 		jobTimeoutMs: 30 * 60_000,

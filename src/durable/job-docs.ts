@@ -1,4 +1,4 @@
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import type { Harness, TaskId } from "@earendil-works/pi-durable";
 import { JobDoc, type JobDocValue } from "./docs.ts";
 
@@ -18,6 +18,7 @@ export function emptyJobDoc(): JobDocValue {
 		error: null,
 		reply: null,
 		resolvedIntent: null,
+		cacheMetrics: null,
 		events: [],
 		updatedAt: 0,
 	};

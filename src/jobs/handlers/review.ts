@@ -549,6 +549,10 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 		});
 		reviewUrl = review.data.html_url;
 	}
+	await context.crashHooks?.afterReviewBeforeCheckpoint?.({
+		reviewUrl,
+		headSha: pullRequest.head.sha,
+	});
 
 	const summary = `Reviewed pull request #${pullRequest.number}: ${normalized.inline.length} inline finding${normalized.inline.length === 1 ? "" : "s"}, ${normalized.demoted.length} not posted inline.`;
 	await context.setCheckpoint({

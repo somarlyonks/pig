@@ -1,5 +1,5 @@
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Context, JsonValue } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import {
 	AssistantEntry,
 	type Conversation,
@@ -16,6 +16,7 @@ import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { AgentRunOptions, AgentRunResult } from "../jobs/context.ts";
 import type { Logger } from "../logger.ts";
 import { JobDoc } from "./docs.ts";
+import { summarizePromptCache } from "./prompt-cache.ts";
 
 export interface DurableAgentConfig {
 	harness: Harness;
@@ -228,16 +229,30 @@ export async function runDurableAgent(
 
 	options.onLog?.("Pi run finished");
 	try {
-		const page = await conversation.entries({}, 50, undefined, context);
+		const page = await conversation.entries({}, 200, undefined, context);
 		const answer =
 			settled.answer !== undefined
 				? page.items.find((entry) => entry.id === settled.answer)
 				: undefined;
+		const cacheMetrics = summarizePromptCache(page.items);
+		if (cacheMetrics.requests > 0) {
+			await config.harness
+				.commit(async (tx) => {
+					const doc = await tx.doc(JobDoc, config.jobId, null);
+					doc.cacheMetrics = cacheMetrics;
+					doc.updatedAt = Date.now();
+					return undefined;
+				}, context)
+				.catch((error) => {
+					config.logger.debug("Could not persist prompt cache metrics", { error });
+				});
+		}
 		return {
 			status: "done",
 			finalText: assistantText(answer ? [answer] : page.items),
 			error: null,
 			retryable: false,
+			...(cacheMetrics.requests > 0 ? { cacheMetrics } : {}),
 		};
 	} catch (error) {
 		return {

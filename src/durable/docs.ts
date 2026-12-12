@@ -1,5 +1,6 @@
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDocFamily } from "@earendil-works/pi-durable";
+import type { PromptCacheMetrics } from "./prompt-cache.ts";
 
 export type DurableJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -16,6 +17,8 @@ export interface JobDocValue {
 	reply: string | null;
 	/** The intent a natural-language mention resolved to, so a retry reuses it. */
 	resolvedIntent: JsonValue | null;
+	/** Prompt-cache usage summary for the latest agent attempt, if any. */
+	cacheMetrics: PromptCacheMetrics | null;
 	events: string[];
 	updatedAt: number;
 }
@@ -56,6 +59,7 @@ export const JobDoc = defineDocFamily<JobDocValue, null>({
 		error: null,
 		reply: null,
 		resolvedIntent: null,
+		cacheMetrics: null,
 		events: [],
 		updatedAt: 0,
 	}),

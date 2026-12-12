@@ -169,6 +169,7 @@ export async function getJobDetail(
 		progressCommentId: doc?.progressCommentId ?? null,
 		reply: doc?.reply ?? null,
 		result: taskResult(record),
+		...(doc?.cacheMetrics ? { cacheMetrics: doc.cacheMetrics } : {}),
 	};
 }
 
