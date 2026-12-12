@@ -187,6 +187,7 @@ export async function grepRepository(repoDir: string, options: GrepOptions): Pro
 	const rg = rgPath();
 	if (rg) {
 		const args = [
+			"--hidden",
 			"--no-heading",
 			"--line-number",
 			"--color=never",
@@ -286,6 +287,7 @@ export function buildFdArgs(options: {
 	limit: number;
 }): string[] {
 	const args = [
+		"--hidden",
 		"--type",
 		"f",
 		"--color=never",

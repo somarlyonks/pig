@@ -262,6 +262,7 @@ test("scopes builds systemd-run wrapper on Linux and falls back cleanly elsewher
 
 test("buildFdArgs uses --search-path without duplicate paths and findRepositoryFiles respects .gitignore", async () => {
 	assert.deepEqual(buildFdArgs({ relTarget: ".", limit: 50 }), [
+		"--hidden",
 		"--type",
 		"f",
 		"--color=never",
@@ -273,6 +274,7 @@ test("buildFdArgs uses --search-path without duplicate paths and findRepositoryF
 		".",
 	]);
 	assert.deepEqual(buildFdArgs({ relTarget: "src", pattern: "sub/*.ts", limit: 10 }), [
+		"--hidden",
 		"--type",
 		"f",
 		"--color=never",
