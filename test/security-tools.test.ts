@@ -20,6 +20,7 @@ import {
 import { findRepositoryFiles, grepRepository } from "../src/search.ts";
 import {
 	buildBashSpawnSpec,
+	buildScopedSpawnEnv,
 	detectSystemdScopeSupport,
 	sliceNameForRoot,
 } from "../src/scopes.ts";
@@ -211,11 +212,13 @@ test("scopes builds systemd-run wrapper on Linux and falls back cleanly elsewher
 	const slice = sliceNameForRoot("/var/lib/pig");
 	assert.match(slice, /^app-pig-[0-9a-f]{8}\.slice$/);
 
-	const scoped = buildBashSpawnSpec("echo hi", {
+	const scope = {
 		systemdRun: "/usr/bin/systemd-run",
+		envBin: "/usr/bin/env",
 		bash: "/bin/bash",
 		slice,
-	});
+	};
+	const scoped = buildBashSpawnSpec("echo hi", scope);
 	assert.equal(scoped.command, "/usr/bin/systemd-run");
 	assert.deepEqual(scoped.args, [
 		"--user",
@@ -225,8 +228,32 @@ test("scopes builds systemd-run wrapper on Linux and falls back cleanly elsewher
 		`--slice=${slice}`,
 		"--description=PiG agent bash command",
 		"--",
+		"/usr/bin/env",
+		"-u",
+		"XDG_RUNTIME_DIR",
+		"-u",
+		"DBUS_SESSION_BUS_ADDRESS",
 		"/bin/bash",
 		"-lc",
 		"echo hi",
 	]);
+
+	// Forward only systemd bus vars to systemd-run itself, never host secrets.
+	const scopedEnv = buildScopedSpawnEnv(
+		{ PATH: "/usr/bin", CI: "1" },
+		scope,
+		{
+			XDG_RUNTIME_DIR: "/run/user/1001",
+			DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1001/bus",
+			PIG_RUNNER_TOKEN: "must-not-leak",
+		},
+	);
+	assert.equal(scopedEnv.XDG_RUNTIME_DIR, "/run/user/1001");
+	assert.equal(scopedEnv.DBUS_SESSION_BUS_ADDRESS, "unix:path=/run/user/1001/bus");
+	assert.equal(scopedEnv.PIG_RUNNER_TOKEN, undefined);
+	assert.equal(
+		buildScopedSpawnEnv({ PATH: "/usr/bin" }, null, { XDG_RUNTIME_DIR: "/run/user/1001" })
+			.XDG_RUNTIME_DIR,
+		undefined,
+	);
 });

@@ -21,7 +21,11 @@ import {
 	type FindResult,
 	type GrepResult,
 } from "../search.ts";
-import { buildBashSpawnSpec, detectSystemdScopeSupport } from "../scopes.ts";
+import {
+	buildBashSpawnSpec,
+	buildScopedSpawnEnv,
+	detectSystemdScopeSupport,
+} from "../scopes.ts";
 import { SecretMasker, collectSecretsFromEnv } from "../secrets.ts";
 
 export interface RunnerConfig {
@@ -203,6 +207,7 @@ async function runBash(
 ): Promise<BashResult> {
 	const scope = await detectSystemdScopeSupport(config.workspaceRoot);
 	const spec = buildBashSpawnSpec(command, scope);
+	const spawnEnv = buildScopedSpawnEnv(shellEnv(), scope);
 	const maskedStream = maskerFor(config).stream();
 	return new Promise((resolvePromise) => {
 		const limit = 200 * 1024;
@@ -211,7 +216,7 @@ async function runBash(
 		let killed = false;
 		const child = spawn(spec.command, [...spec.args], {
 			cwd: repoDir,
-			env: shellEnv(),
+			env: spawnEnv,
 			detached: process.platform !== "win32",
 			stdio: ["ignore", "pipe", "pipe"],
 		});
