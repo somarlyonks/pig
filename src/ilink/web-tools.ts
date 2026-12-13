@@ -1,11 +1,13 @@
 import type { Extension } from "@earendil-works/pi-durable";
 import {
 	DEEPSEEK_TOOLS_BASE_URL,
+	EXA_API_BASE_URL,
 	createWebToolsExtension,
+	resolveWebToolsOptions,
 	type WebToolsOptions,
 } from "../durable/web-tools.ts";
 
-export { DEEPSEEK_TOOLS_BASE_URL };
+export { DEEPSEEK_TOOLS_BASE_URL, EXA_API_BASE_URL, resolveWebToolsOptions };
 export type IlinkWebToolsOptions = WebToolsOptions;
 
 /**
