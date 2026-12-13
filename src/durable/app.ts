@@ -26,6 +26,7 @@ import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
 import type { PigApp } from "./runtime-types.ts";
 import { JOB_TASK_NAME } from "./task-types.ts";
 import { createReviewTools, createWorkTools } from "./tools.ts";
+import { resolveWebToolsOptions } from "./web-tools.ts";
 import { SecretMasker, collectSecretsFromEnv } from "../secrets.ts";
 
 export async function openPigApp(config: AppConfig, logger: Logger): Promise<PigApp> {
@@ -42,10 +43,11 @@ export async function openPigApp(config: AppConfig, logger: Logger): Promise<Pig
 		config.webhookSecret,
 		config.adminToken,
 		config.deepseekApiKey,
+		config.exaApiKey,
 		config.modelGateway?.apiKey,
 		...config.privateKey.split(/\r?\n/).filter((line) => !line.startsWith("-----")),
 	]);
-	const webTools = config.deepseekApiKey ? { apiKey: config.deepseekApiKey } : null;
+	const webTools = resolveWebToolsOptions(config);
 	const workTools = createWorkTools({ webTools, secrets });
 	const reviewTools = createReviewTools({ webTools, secrets });
 	registry.install(workTools);

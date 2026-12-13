@@ -32,6 +32,7 @@ import { createModelRuntime } from "./models.ts";
 import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
 import type { RunnerTransport } from "./remote-runner.ts";
 import { createRemoteReviewTools, createRemoteWorkTools } from "./remote-tools.ts";
+import { resolveWebToolsOptions } from "./web-tools.ts";
 import { RemoteJobWorkspace } from "./remote-workspace.ts";
 import { JOB_TASK_NAME } from "./task-types.ts";
 import { SecretMasker, collectSecretsFromEnv } from "../secrets.ts";
@@ -80,15 +81,13 @@ export async function createCloudflareCodingRuntime(
 		config.webhookSecret,
 		config.adminToken,
 		config.deepseekApiKey,
+		config.exaApiKey,
 		config.modelGateway?.apiKey,
 		...config.privateKey.split(/\r?\n/).filter((line) => !line.startsWith("-----")),
 	]);
-	const webTools = config.deepseekApiKey
-		? {
-				apiKey: config.deepseekApiKey,
-				fetch: options.webFetch ?? ((input, init) => fetch(input, init)),
-			}
-		: null;
+	const webTools = resolveWebToolsOptions(config, {
+		fetch: options.webFetch ?? ((input, init) => fetch(input, init)),
+	});
 	const workTools = createRemoteWorkTools(options.runner, { webTools, secrets });
 	const reviewTools = createRemoteReviewTools(options.runner, { webTools, secrets });
 	registry.install(workTools);

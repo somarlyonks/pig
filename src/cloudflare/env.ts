@@ -34,6 +34,7 @@ export interface CloudflareEnv {
 	ANTHROPIC_API_KEY?: string;
 	OPENAI_API_KEY?: string;
 	DEEPSEEK_API_KEY?: string;
+	EXA_API_KEY?: string;
 	GEMINI_API_KEY?: string;
 	OPENROUTER_API_KEY?: string;
 }

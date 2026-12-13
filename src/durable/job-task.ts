@@ -364,7 +364,7 @@ function buildCodingContext(
 					maxTurns: options.maxTurns ?? (options.tools === "review" ? 40 : 120),
 					instructions: jobInstructions(
 						options.tools,
-						Boolean(deps.config.deepseekApiKey),
+						Boolean(deps.config.deepseekApiKey || deps.config.exaApiKey),
 					),
 					toolExtensions: deps.toolExtensions,
 					initConversation: (tx, conversationId) =>
