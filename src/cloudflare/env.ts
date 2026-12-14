@@ -31,6 +31,7 @@ export interface CloudflareEnv {
 	PIG_ILINK_MAX_TURNS?: string;
 	PIG_ILINK_TURN_TIMEOUT_SECONDS?: string;
 	PIG_ILINK_MAX_DELIVERY_ATTEMPTS?: string;
+	PIG_ILINK_COALESCE_MS?: string;
 	ANTHROPIC_API_KEY?: string;
 	OPENAI_API_KEY?: string;
 	DEEPSEEK_API_KEY?: string;

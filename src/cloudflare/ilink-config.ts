@@ -29,6 +29,23 @@ function positiveInteger(raw: string | undefined, fallback: number, name: string
 	return parsed;
 }
 
+function boundedNonNegativeInteger(
+	raw: string | undefined,
+	fallback: number,
+	max: number,
+	name: string,
+): number {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const parsed = Number(raw);
+	if (!Number.isInteger(parsed) || parsed < 0 || parsed > max) {
+		throw new Error(`${name} must be an integer between 0 and ${max}`);
+	}
+	return parsed;
+}
+
+export const DEFAULT_ILINK_COALESCE_MS = 1_500;
+export const MAX_ILINK_COALESCE_MS = 30_000;
+
 export function parseAllowedUsers(raw: string | undefined): IlinkAllowedUsers {
 	const trimmed = raw?.trim();
 	if (!trimmed) return null;
@@ -106,6 +123,12 @@ export function cloudflareIlinkConfig(env: CloudflareEnv): CloudflareIlinkConfig
 				env.PIG_ILINK_MAX_DELIVERY_ATTEMPTS,
 				5,
 				"PIG_ILINK_MAX_DELIVERY_ATTEMPTS",
+			),
+			coalesceMs: boundedNonNegativeInteger(
+				env.PIG_ILINK_COALESCE_MS,
+				DEFAULT_ILINK_COALESCE_MS,
+				MAX_ILINK_COALESCE_MS,
+				"PIG_ILINK_COALESCE_MS",
 			),
 		},
 	};
