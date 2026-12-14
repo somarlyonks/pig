@@ -8,6 +8,7 @@ import {
 	type Report,
 	type SessionEnd,
 	type Storage,
+	type TaskId,
 	type TaskRecord,
 	type Wake,
 } from "@earendil-works/pi-durable";
@@ -27,6 +28,7 @@ import {
 	messageDocKey,
 	turnDocKey,
 	type IlinkAccountStatus,
+	type IlinkTurnMessage,
 	type IlinkTurnStatus,
 } from "./docs.ts";
 import { createIlinkGitHubTools, type IlinkGitHubBridge } from "./github-tools.ts";
@@ -36,7 +38,10 @@ import type { IlinkSender, OutboxBridge } from "./sender.ts";
 import {
 	ILINK_TURN_TASK_NAME,
 	backoffForTurn,
+	chatCommand,
+	combineBatchMessages,
 	createIlinkTurnTask,
+	resolveBatchMessages,
 	type IlinkTurnInput,
 	type IlinkTurnTask,
 } from "./turn-task.ts";
@@ -61,6 +66,14 @@ export interface IlinkRuntimeConfig {
 	maxTurns: number;
 	turnTimeoutMs: number;
 	maxDeliveryAttempts: number;
+	/** Optional debounce window (ms) before a queued turn claims its batch; 0 disables delay while still coalescing same-batch and queued bursts. */
+	coalesceMs?: number;
+	/** Hard upper bound (ms) on how long sliding debounce may extend a single turn's wait. */
+	maxCoalesceMs?: number;
+	/** Maximum number of inbound messages coalesced into one turn. */
+	maxBatchMessages?: number;
+	/** Maximum combined text length coalesced into one turn. */
+	maxBatchTextChars?: number;
 }
 
 export interface IlinkRuntimeOptions {
@@ -128,6 +141,7 @@ export interface IlinkTurnSummary {
 	id: string;
 	peerId: string;
 	messageId: string;
+	messageCount: number;
 	text: string;
 	status: IlinkTurnStatus;
 	attempt: number;
@@ -226,9 +240,36 @@ function formatTurnText(
 	return `${text}\n${lines.join("\n")}`;
 }
 
+const DEFAULT_MAX_BATCH_MESSAGES = 20;
+const DEFAULT_MAX_BATCH_TEXT_CHARS = 24_000;
+const MAX_BATCH_MEDIA = 16;
+
+function canAppendToBatch(
+	existing: readonly IlinkTurnMessage[],
+	next: IlinkTurnMessage,
+	maxMessages: number,
+	maxTextChars: number,
+): boolean {
+	if (existing.length >= maxMessages) return false;
+	let textChars = next.text.length;
+	let mediaCount = next.media?.length ?? 0;
+	for (const item of existing) {
+		textChars += item.text.length + 2;
+		mediaCount += item.media?.length ?? 0;
+	}
+	return textChars <= maxTextChars && mediaCount <= MAX_BATCH_MEDIA;
+}
+
 export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<IlinkRuntime> {
 	const { config, logger } = options;
 	const now = options.now ?? (() => Date.now());
+	const coalesceMs = Math.max(0, config.coalesceMs ?? 0);
+	const maxCoalesceMs =
+		coalesceMs > 0
+			? Math.max(coalesceMs, config.maxCoalesceMs ?? Math.min(15_000, coalesceMs * 4))
+			: 0;
+	const maxBatchMessages = Math.max(1, config.maxBatchMessages ?? DEFAULT_MAX_BATCH_MESSAGES);
+	const maxBatchTextChars = Math.max(1, config.maxBatchTextChars ?? DEFAULT_MAX_BATCH_TEXT_CHARS);
 	const outbox = options.outbox ?? null;
 	const transport = outbox ? "outbound" : "inbound";
 	const mediaEnabled = options.mediaEnabled ?? Boolean(options.media);
@@ -314,10 +355,36 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		const at = now();
 		const result = await opened.commit(async (tx) => {
 			const account = await tx.doc(IlinkAccountDoc, ACCOUNT_DOC_KEY, null);
+			// Read every existing pending task record before any `tx.createTask()` write,
+			// since pi-durable transactions reject table reads after table writes.
+			const existingPendingTasks = new Map<
+				number,
+				TaskRecord<unknown, unknown, unknown> | undefined
+			>();
+			const seenPeers = new Set<string>();
+			for (const message of batch.messages) {
+				if (seenPeers.has(message.fromUserId)) continue;
+				seenPeers.add(message.fromUserId);
+				if (!isAllowedPeer(message.fromUserId, config.allowedUsers, account.ownerUserId)) {
+					continue;
+				}
+				const peer = await tx.doc(IlinkPeerDoc, message.fromUserId, null);
+				const pendingId = peer.pendingTaskId;
+				if (
+					pendingId !== null &&
+					pendingId !== undefined &&
+					!existingPendingTasks.has(pendingId)
+				) {
+					existingPendingTasks.set(pendingId, await tx.task(pendingId as TaskId));
+				}
+			}
+
+			const createdInputs = new Map<number, IlinkTurnInput>();
 			let admitted = 0;
 			let duplicates = 0;
 			let ignored = 0;
-			const ignoredSenders = new Set<string>();			for (const message of batch.messages) {
+			const ignoredSenders = new Set<string>();
+			for (const message of batch.messages) {
 				const record = await tx.doc(IlinkMessageDoc, messageDocKey(message.messageId), null);
 				if (record.processed) {
 					duplicates += 1;
@@ -336,10 +403,56 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 					peer.contextToken = message.contextToken;
 					peer.contextAt = message.createdAt;
 				}
+				peer.lastMessageAt = message.createdAt;
+
+				const formattedText = formatTurnText(message.text, message.media, config.mediaPublicUrl);
+				const entry: IlinkTurnMessage = {
+					messageId: message.messageId,
+					text: formattedText,
+					receivedAt: message.createdAt,
+					...(message.media && message.media.length > 0 ? { media: message.media } : {}),
+				};
+				const isCommand = chatCommand(formattedText) !== null;
+
+				const pendingId = peer.pendingTaskId;
+				if (pendingId !== null && pendingId !== undefined) {
+					const createdInput = createdInputs.get(pendingId);
+					const existingTask = existingPendingTasks.get(pendingId);
+					const pendingTurn = await tx.doc(IlinkTurnDoc, turnDocKey(pendingId), null);
+					const pendingInput =
+						createdInput ?? (existingTask?.input as IlinkTurnInput | undefined);
+					const isOpen =
+						pendingTurn.status === "queued" &&
+						(createdInput !== undefined ||
+							(existingTask !== undefined &&
+								existingTask.state.status !== "terminal" &&
+								!existingTask.abortRequested));
+					if (isOpen && !isCommand && pendingInput) {
+						const existingMessages = resolveBatchMessages(pendingInput, pendingTurn);
+						if (canAppendToBatch(existingMessages, entry, maxBatchMessages, maxBatchTextChars)) {
+							pendingTurn.messages = [...existingMessages, entry];
+							if (coalesceMs > 0) {
+								const firstAt = pendingTurn.firstAdmittedAt ?? at;
+								pendingTurn.firstAdmittedAt = firstAt;
+								pendingTurn.coalesceUntil = Math.min(firstAt + maxCoalesceMs, at + coalesceMs);
+							}
+							pendingTurn.updatedAt = at;
+							record.taskId = pendingId;
+							admitted += 1;
+							continue;
+						}
+					}
+					if (isOpen) {
+						pendingTurn.coalesceUntil = null;
+						pendingTurn.updatedAt = at;
+					}
+					peer.pendingTaskId = null;
+				}
+
 				const input: IlinkTurnInput = {
 					peerId: message.fromUserId,
 					messageId: message.messageId,
-					text: formatTurnText(message.text, message.media, config.mediaPublicUrl),
+					text: formattedText,
 					receivedAt: message.createdAt,
 					previousTaskId: peer.tailTaskId,
 					...(message.media && message.media.length > 0 ? { media: message.media } : {}),
@@ -348,11 +461,15 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 					ownership: { kind: "conversation" },
 					conversationId: rootId,
 				});
+				createdInputs.set(taskId, input);
 				peer.tailTaskId = taskId;
+				peer.pendingTaskId = isCommand ? null : taskId;
 				peer.turns += 1;
-				peer.lastMessageAt = message.createdAt;
 				const turn = await tx.doc(IlinkTurnDoc, turnDocKey(taskId), null);
 				turn.status = "queued";
+				turn.messages = [entry];
+				turn.firstAdmittedAt = at;
+				turn.coalesceUntil = !isCommand && coalesceMs > 0 ? at + coalesceMs : null;
 				turn.updatedAt = at;
 				record.taskId = taskId;
 				admitted += 1;
@@ -469,11 +586,14 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		for (const record of page.items) {
 			const input = record.input as IlinkTurnInput;
 			const doc = await opened.snapshot(IlinkTurnDoc, turnDocKey(record.id), BACKGROUND_CONTEXT);
+			const messages = resolveBatchMessages(input, doc);
+			const combined = combineBatchMessages(messages);
 			turns.push({
 				id: String(record.id),
 				peerId: input.peerId,
 				messageId: input.messageId,
-				text: input.text.slice(0, 200),
+				messageCount: messages.length,
+				text: combined.text.slice(0, 200),
 				status: turnStatusFromRecord(record) ?? doc?.status ?? "queued",
 				attempt: doc?.attempt ?? 1,
 				chunks: doc?.chunks ?? 0,

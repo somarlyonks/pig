@@ -9,6 +9,11 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { DispatchPlanInput } from "../src/dispatch/plan.ts";
+import type { CloudflareEnv } from "../src/cloudflare/env.ts";
+import {
+	DEFAULT_ILINK_COALESCE_MS,
+	cloudflareIlinkConfig,
+} from "../src/cloudflare/ilink-config.ts";
 import type { IlinkGitHubBridge } from "../src/ilink/github-tools.ts";
 import {
 	ILINK_ROUTE_PREFIX,
@@ -1686,5 +1691,480 @@ test("splitForWechat respects UTF-8 byte limits and media download blocks untrus
 				},
 			),
 		/Untrusted iLink CDN media URL/,
+	);
+});
+
+test("coalesces consecutive normal messages per peer, combines media, and keeps commands ordered", async () => {
+	const img1 = Buffer.from("fake-png-1");
+	const img2 = Buffer.from("fake-png-2");
+	const mediaObjects = new Map<string, { body: ArrayBuffer; contentType: string }>([
+		[
+			"default/img-1.png",
+			{ body: img1.buffer.slice(img1.byteOffset, img1.byteOffset + img1.byteLength), contentType: "image/png" },
+		],
+		[
+			"default/img-2.png",
+			{ body: img2.buffer.slice(img2.byteOffset, img2.byteOffset + img2.byteLength), contentType: "image/png" },
+		],
+	]);
+	const mediaStore: IlinkMediaStore = {
+		async put(key, data, contentType) {
+			mediaObjects.set(key, { body: data.slice(0), contentType });
+		},
+		async get(key) {
+			return mediaObjects.get(key) ?? null;
+		},
+	};
+
+	const seenInputs: unknown[] = [];
+	const faux = fauxProvider({ models: [{ id: "faux-vision", input: ["text", "image"] }] });
+	faux.setResponses([
+		(context) => {
+			seenInputs.push(context.messages[context.messages.length - 1]?.content);
+			return fauxAssistantMessage("回复-1");
+		},
+		(context) => {
+			seenInputs.push(context.messages[context.messages.length - 1]?.content);
+			return fauxAssistantMessage("回复-2");
+		},
+		(context) => {
+			seenInputs.push(context.messages[context.messages.length - 1]?.content);
+			return fauxAssistantMessage("回复-3");
+		},
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const sender = new RecordingSender();
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender,
+		media: mediaStore,
+		config: {
+			modelSpec: "faux/faux-vision",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 2,
+		},
+		logger: silentLogger(),
+	});
+
+	try {
+		const admitted = await runtime.admitUpdates({
+			cursor: "",
+			nextCursor: "c1",
+			messages: [
+				makeMessage({ messageId: "a1", fromUserId: "alice@im.wechat", text: "第一句", createdAt: 100 }),
+				makeMessage({ messageId: "b1", fromUserId: "bob@im.wechat", text: "Bob一", createdAt: 101 }),
+				makeMessage({
+					messageId: "a2",
+					fromUserId: "alice@im.wechat",
+					text: "[图片]",
+					createdAt: 102,
+					media: [{ key: "default/img-1.png", kind: "image", fileName: null, contentType: "image/png", size: img1.length }],
+				}),
+				makeMessage({
+					messageId: "a3",
+					fromUserId: "alice@im.wechat",
+					text: "第三句",
+					createdAt: 103,
+					media: [{ key: "default/img-2.png", kind: "image", fileName: null, contentType: "image/png", size: img2.length }],
+				}),
+				makeMessage({ messageId: "b2", fromUserId: "bob@im.wechat", text: "Bob二", createdAt: 104 }),
+				makeMessage({ messageId: "a4", fromUserId: "alice@im.wechat", text: "/new", createdAt: 105 }),
+				makeMessage({ messageId: "a5", fromUserId: "alice@im.wechat", text: "新对话1", createdAt: 106 }),
+				makeMessage({ messageId: "a6", fromUserId: "alice@im.wechat", text: "新对话2", createdAt: 107 }),
+			],
+		});
+		assert.deepEqual(admitted, {
+			admitted: 8,
+			duplicates: 0,
+			ignored: 0,
+			cursorAccepted: true,
+			cursor: "c1",
+		});
+
+		// Replaying coalesced message IDs must still deduplicate individually.
+		const replay = await runtime.admitUpdates({
+			cursor: "c1",
+			nextCursor: "c1",
+			messages: [
+				makeMessage({ messageId: "a2", fromUserId: "alice@im.wechat", text: "[图片]", createdAt: 102 }),
+				makeMessage({ messageId: "a3", fromUserId: "alice@im.wechat", text: "第三句", createdAt: 103 }),
+			],
+		});
+		assert.equal(replay.admitted, 0);
+		assert.equal(replay.duplicates, 2);
+
+		await waitUntil(() => sender.texts.length === 4);
+		assert.equal(seenInputs.length, 3);
+
+		// Alice's 3 messages arrived in order: combined turn -> /new -> combined post-reset turn.
+		const aliceTexts = sender.texts.filter((t) => t.peerId === "alice@im.wechat").map((t) => t.text);
+		assert.equal(aliceTexts.length, 3);
+		assert.equal(aliceTexts[1], "好的，已开始新的对话。");
+		assert.notEqual(aliceTexts[0], aliceTexts[2]);
+
+		// Bob received one reply for his two coalesced messages.
+		const bobTexts = sender.texts.filter((t) => t.peerId === "bob@im.wechat").map((t) => t.text);
+		assert.equal(bobTexts.length, 1);
+
+		// Verify combined vision input included text from all 3 messages AND both inline images.
+		const visionInput = seenInputs.find((content) => Array.isArray(content)) as
+			| Array<{ type: string; text?: string; data?: string }>
+			| undefined;
+		assert(visionInput);
+		assert.match(visionInput[0]?.text ?? "", /^第一句\n\n\[图片\]/);
+		assert.match(visionInput[0]?.text ?? "", /\n\n第三句/);
+		const imageParts = visionInput.filter((part) => part.type === "image");
+		assert.equal(imageParts.length, 2);
+		assert.deepEqual(Buffer.from(imageParts[0]?.data ?? "", "base64"), img1);
+		assert.deepEqual(Buffer.from(imageParts[1]?.data ?? "", "base64"), img2);
+
+		// Verify Bob's combined text and Alice's post-reset combined text.
+		const textInputs = seenInputs.filter((content): content is string => typeof content === "string");
+		assert(textInputs.includes("Bob一\n\nBob二"));
+		assert(textInputs.includes("新对话1\n\n新对话2"));
+
+		const turns = await runtime.listTurns(10);
+		assert.equal(turns.length, 4);
+		assert.deepEqual(
+			turns.map((t) => t.messageCount).sort((a, b) => a - b),
+			[1, 2, 2, 3],
+		);
+	} finally {
+		await runtime.shutdown();
+	}
+});
+
+test("coalesces messages arriving across separate batches while an earlier turn is running", async () => {
+	let markFirstStarted!: () => void;
+	const waitFirstStarted = new Promise<void>((resolve) => {
+		markFirstStarted = resolve;
+	});
+	let unlockFirst!: () => void;
+	const firstGate = new Promise<void>((resolve) => {
+		unlockFirst = resolve;
+	});
+
+	const prompts: string[] = [];
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	faux.setResponses([
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			markFirstStarted();
+			return fauxAssistantMessage("第一轮完成");
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("合并后的第二轮回复");
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("第三轮回复");
+		},
+	]);
+
+	// Delay the first sendText so turn 1 remains active in-flight while m2..m5 arrive.
+	const sender = new RecordingSender();
+	const originalSendText = sender.sendText.bind(sender);
+	let blockedFirst = false;
+	sender.sendText = async (delivery) => {
+		if (!blockedFirst) {
+			blockedFirst = true;
+			await firstGate;
+		}
+		await originalSendText(delivery);
+	};
+
+	const models = createModels();
+	models.setProvider(faux.provider);
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender,
+		config: {
+			modelSpec: "faux/faux-1",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 2,
+		},
+		logger: silentLogger(),
+	});
+
+	try {
+		await runtime.admitUpdates({
+			cursor: "",
+			nextCursor: "c1",
+			messages: [makeMessage({ messageId: "q1", text: "先做第一个", createdAt: 100 })],
+		});
+		await waitFirstStarted;
+
+		// While turn 1 is still delivering (non-terminal), admit m2, m3, /help, and m5 separately.
+		await runtime.admitUpdates({
+			cursor: "c1",
+			nextCursor: "c2",
+			messages: [makeMessage({ messageId: "q2", text: "补充 A", contextToken: "ctx-2", createdAt: 200 })],
+		});
+		await runtime.admitUpdates({
+			cursor: "c2",
+			nextCursor: "c3",
+			messages: [makeMessage({ messageId: "q3", text: "补充 B", contextToken: "ctx-3", createdAt: 300 })],
+		});
+		await runtime.admitUpdates({
+			cursor: "c3",
+			nextCursor: "c4",
+			messages: [makeMessage({ messageId: "q4", text: "/help", contextToken: "ctx-4", createdAt: 400 })],
+		});
+		await runtime.admitUpdates({
+			cursor: "c4",
+			nextCursor: "c5",
+			messages: [makeMessage({ messageId: "q5", text: "还有 C", contextToken: "ctx-5", createdAt: 500 })],
+		});
+
+		unlockFirst();
+
+		await waitUntil(() => sender.texts.length === 4);
+		assert.deepEqual(prompts, ["先做第一个", "补充 A\n\n补充 B", "还有 C"]);
+		assert.deepEqual(
+			sender.texts.map((t) => t.text),
+			["第一轮完成", "合并后的第二轮回复", ILINK_HELP_TEXT, "第三轮回复"],
+		);
+	} finally {
+		unlockFirst();
+		await runtime.shutdown();
+	}
+});
+
+test("durable coalesceMs debounce window batches rapid idle bursts, exposes nextWakeAt, enforces caps, and recovers across reopen", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pig-ilink-coalesce-"));
+	const dbPath = join(dir, "ilink.sqlite");
+	const prompts: string[] = [];
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	faux.setResponses([
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("防抖合并回复");
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("溢出第一批");
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("溢出第二批");
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("重启恢复回复");
+		},
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const sender = new RecordingSender();
+
+	try {
+		// 1. Outbound outbox/poll returns nextWakeAt immediately while debouncing; second message joins the same turn.
+		const outbox = new OutboxBridge({ textTimeoutMs: 5_000, typingTimeoutMs: 2_000 });
+		let runtime = await createIlinkRuntime({
+			storage: await openNodeSqliteStorage(dbPath, { prefix: "ilink_" }),
+			models,
+			sender: new OutboundRelaySender(outbox),
+			outbox,
+			config: {
+				modelSpec: "faux/faux-1",
+				thinking: null,
+				instructions: DEFAULT_ILINK_INSTRUCTIONS,
+				allowedUsers: "*",
+				maxTurns: 4,
+				turnTimeoutMs: 10_000,
+				maxDeliveryAttempts: 2,
+				coalesceMs: 120,
+				maxCoalesceMs: 240,
+				maxBatchMessages: 2,
+			},
+			logger: silentLogger(),
+			retryDelayMs: () => 20,
+		});
+		try {
+			await runtime.admitUpdates({
+				cursor: "",
+				nextCursor: "c1",
+				messages: [makeMessage({ messageId: "d1", text: "第一段", createdAt: 1_000 })],
+			});
+
+			const pollStart = Date.now();
+			const pollRes = await handleIlinkDoRequest(
+				ilinkDoRequest("outbox/poll", { method: "POST", body: JSON.stringify({ waitMs: 5_000 }) }),
+				runtime,
+			);
+			assert.equal(pollRes.status, 200);
+			assert.ok(Date.now() - pollStart < 1_000);
+			const pollBody = (await pollRes.json()) as {
+				item: unknown;
+				activeTurns: number;
+				nextWakeAt: number | null;
+			};
+			assert.equal(pollBody.item, null);
+			assert.equal(pollBody.activeTurns, 1);
+			assert.equal(typeof pollBody.nextWakeAt, "number");
+
+			// Second message arrives before coalesceMs expires -> absorbed into the same turn!
+			await runtime.admitUpdates({
+				cursor: "c1",
+				nextCursor: "c2",
+				messages: [makeMessage({ messageId: "d2", text: "第二段", createdAt: 1_020 })],
+			});
+
+			// Wait for coalesce window to elapse, then drain typing + text via outbox/poll.
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			const delivered: string[] = [];
+			while (delivered.length < 1) {
+				const res = await handleIlinkDoRequest(
+					ilinkDoRequest("outbox/poll", { method: "POST", body: JSON.stringify({ waitMs: 3_000 }) }),
+					runtime,
+				);
+				const body = (await res.json()) as {
+					item: { id: string; kind: "text" | "typing"; delivery?: { text: string } } | null;
+					nextWakeAt: number | null;
+				};
+				if (!body.item) {
+					await new Promise((resolve) => setTimeout(resolve, 30));
+					continue;
+				}
+				if (body.item.kind === "text" && body.item.delivery) {
+					delivered.push(body.item.delivery.text);
+				}
+				await handleIlinkDoRequest(
+					ilinkDoRequest("outbox/ack", { method: "POST", body: JSON.stringify({ id: body.item.id }) }),
+					runtime,
+				);
+			}
+			assert.deepEqual(delivered, ["防抖合并回复"]);
+			assert.deepEqual(prompts, ["第一段\n\n第二段"]);
+		} finally {
+			await runtime.shutdown();
+		}
+
+		// 2. Reopen with direct RecordingSender: test maxBatchMessages=2 overflow splitting 3 messages into 2 turns.
+		runtime = await createIlinkRuntime({
+			storage: await openNodeSqliteStorage(dbPath, { prefix: "ilink_" }),
+			models,
+			sender,
+			config: {
+				modelSpec: "faux/faux-1",
+				thinking: null,
+				instructions: DEFAULT_ILINK_INSTRUCTIONS,
+				allowedUsers: "*",
+				maxTurns: 4,
+				turnTimeoutMs: 10_000,
+				maxDeliveryAttempts: 2,
+				coalesceMs: 120,
+				maxCoalesceMs: 240,
+				maxBatchMessages: 2,
+			},
+			logger: silentLogger(),
+		});
+		try {
+			await runtime.admitUpdates({
+				cursor: "c2",
+				nextCursor: "c3",
+				messages: [
+					makeMessage({ messageId: "o1", text: "溢1", createdAt: 2_000 }),
+					makeMessage({ messageId: "o2", text: "溢2", createdAt: 2_001 }),
+					makeMessage({ messageId: "o3", text: "溢3", createdAt: 2_002 }),
+				],
+			});
+			await waitUntil(() => sender.texts.length === 2);
+			assert.deepEqual(prompts.slice(1), ["溢1\n\n溢2", "溢3"]);
+			assert.deepEqual(
+				sender.texts.map((t) => t.text),
+				["溢出第一批", "溢出第二批"],
+			);
+
+			// 3. Admit a message that enters debounce sleep, then shut down before it fires and reopen.
+			await runtime.admitUpdates({
+				cursor: "c3",
+				nextCursor: "c4",
+				messages: [makeMessage({ messageId: "r1", text: "重启前1", createdAt: 3_000 })],
+			});
+			await runtime.admitUpdates({
+				cursor: "c4",
+				nextCursor: "c5",
+				messages: [makeMessage({ messageId: "r2", text: "重启前2", createdAt: 3_001 })],
+			});
+		} finally {
+			await runtime.shutdown();
+		}
+
+		// Reopen: the debounced coalesced batch must resume and deliver once with both messages.
+		runtime = await createIlinkRuntime({
+			storage: await openNodeSqliteStorage(dbPath, { prefix: "ilink_" }),
+			models,
+			sender,
+			config: {
+				modelSpec: "faux/faux-1",
+				thinking: null,
+				instructions: DEFAULT_ILINK_INSTRUCTIONS,
+				allowedUsers: "*",
+				maxTurns: 4,
+				turnTimeoutMs: 10_000,
+				maxDeliveryAttempts: 2,
+				coalesceMs: 120,
+			},
+			logger: silentLogger(),
+		});
+		try {
+			await waitUntil(() => sender.texts.length === 3);
+			assert.equal(prompts[3], "重启前1\n\n重启前2");
+			assert.equal(sender.texts[2]?.text, "重启恢复回复");
+		} finally {
+			await runtime.shutdown();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("cloudflareIlinkConfig parses PIG_ILINK_COALESCE_MS with default, zero, and bounds validation", () => {
+	const baseEnv = {
+		PIG_ILINK_SECRET: "secret",
+	} as unknown as CloudflareEnv;
+
+	assert.equal(cloudflareIlinkConfig(baseEnv).runtime.coalesceMs, DEFAULT_ILINK_COALESCE_MS);
+	assert.equal(
+		cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "0" }).runtime.coalesceMs,
+		0,
+	);
+	assert.equal(
+		cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "2500" }).runtime.coalesceMs,
+		2_500,
+	);
+	assert.throws(
+		() => cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "-1" }),
+		/PIG_ILINK_COALESCE_MS/,
+	);
+	assert.throws(
+		() => cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "60000" }),
+		/PIG_ILINK_COALESCE_MS/,
+	);
+	assert.throws(
+		() => cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "abc" }),
+		/PIG_ILINK_COALESCE_MS/,
 	);
 });
