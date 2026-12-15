@@ -12,6 +12,7 @@ import type { DispatchPlanInput } from "../src/dispatch/plan.ts";
 import type { CloudflareEnv } from "../src/cloudflare/env.ts";
 import {
 	DEFAULT_ILINK_COALESCE_MS,
+	DEFAULT_ILINK_MEDIA_COALESCE_MS,
 	cloudflareIlinkConfig,
 } from "../src/cloudflare/ilink-config.ts";
 import type { IlinkGitHubBridge } from "../src/ilink/github-tools.ts";
@@ -2141,19 +2142,32 @@ test("durable coalesceMs debounce window batches rapid idle bursts, exposes next
 	}
 });
 
-test("cloudflareIlinkConfig parses PIG_ILINK_COALESCE_MS with default, zero, and bounds validation", () => {
+test("cloudflareIlinkConfig parses PIG_ILINK_COALESCE_MS and PIG_ILINK_MEDIA_COALESCE_MS", () => {
 	const baseEnv = {
 		PIG_ILINK_SECRET: "secret",
 	} as unknown as CloudflareEnv;
 
 	assert.equal(cloudflareIlinkConfig(baseEnv).runtime.coalesceMs, DEFAULT_ILINK_COALESCE_MS);
 	assert.equal(
+		cloudflareIlinkConfig(baseEnv).runtime.mediaCoalesceMs,
+		DEFAULT_ILINK_MEDIA_COALESCE_MS,
+	);
+	assert.equal(
 		cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "0" }).runtime.coalesceMs,
+		0,
+	);
+	assert.equal(
+		cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "0" }).runtime.mediaCoalesceMs,
 		0,
 	);
 	assert.equal(
 		cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "2500" }).runtime.coalesceMs,
 		2_500,
+	);
+	assert.equal(
+		cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_MEDIA_COALESCE_MS: "12000" }).runtime
+			.mediaCoalesceMs,
+		12_000,
 	);
 	assert.throws(
 		() => cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "-1" }),
@@ -2167,4 +2181,144 @@ test("cloudflareIlinkConfig parses PIG_ILINK_COALESCE_MS with default, zero, and
 		() => cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "abc" }),
 		/PIG_ILINK_COALESCE_MS/,
 	);
+	assert.throws(
+		() => cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_MEDIA_COALESCE_MS: "-5" }),
+		/PIG_ILINK_MEDIA_COALESCE_MS/,
+	);
+});
+
+test("media-only messages wait longer for follow-up text/voice and wake early when text or command arrives", async () => {
+	const img = Buffer.from("fake-screenshot-png");
+	const mediaStore: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			if (key !== "default/shot.png") return null;
+			return {
+				body: img.buffer.slice(img.byteOffset, img.byteOffset + img.byteLength),
+				contentType: "image/png",
+			};
+		},
+	};
+	const seenInputs: unknown[] = [];
+	const faux = fauxProvider({ models: [{ id: "faux-vision", input: ["text", "image"] }] });
+	faux.setResponses([
+		(context) => {
+			seenInputs.push(context.messages[context.messages.length - 1]?.content);
+			return fauxAssistantMessage("看图回答：报错在第三行");
+		},
+		(context) => {
+			seenInputs.push(context.messages[context.messages.length - 1]?.content);
+			return fauxAssistantMessage("单独图片已收到");
+		},
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const sender = new RecordingSender();
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender,
+		media: mediaStore,
+		config: {
+			modelSpec: "faux/faux-vision",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 2,
+			coalesceMs: 100,
+			mediaCoalesceMs: 2_000,
+		},
+		logger: silentLogger(),
+	});
+
+	try {
+		// 1. Send image first, wait longer than coalesceMs (100ms) but shorter than mediaCoalesceMs (2000ms).
+		const startedAt = Date.now();
+		await runtime.admitUpdates({
+			cursor: "",
+			nextCursor: "c1",
+			messages: [
+				makeMessage({
+					messageId: "img-1",
+					text: "[图片]",
+					kinds: ["image"],
+					createdAt: 1_000,
+					media: [
+						{
+							key: "default/shot.png",
+							kind: "image",
+							fileName: null,
+							contentType: "image/png",
+							size: img.length,
+						},
+					],
+				}),
+			],
+		});
+		await new Promise((resolve) => setTimeout(resolve, 240));
+		assert.equal(sender.texts.length, 0);
+
+		// Follow-up text arrives: wakes sleeping turn early via signal and switches to short 100ms window!
+		await runtime.admitUpdates({
+			cursor: "c1",
+			nextCursor: "c2",
+			messages: [
+				makeMessage({
+					messageId: "txt-1",
+					text: "帮我看看哪里报错",
+					kinds: ["text"],
+					createdAt: 1_240,
+				}),
+			],
+		});
+		await waitUntil(() => sender.texts.length === 1);
+		// Must finish well before the original 2000ms mediaCoalesceMs deadline.
+		assert.ok(Date.now() - startedAt < 1_200);
+		assert.equal(sender.texts[0]?.text, "看图回答：报错在第三行");
+		assert.equal(seenInputs.length, 1);
+		assert(Array.isArray(seenInputs[0]));
+		const parts = seenInputs[0] as Array<{ type: string; text?: string; data?: string }>;
+		assert.match(parts[0]?.text ?? "", /\[图片\][\s\S]*\n\n帮我看看哪里报错$/);
+		assert.equal(parts[1]?.type, "image");
+		assert.deepEqual(Buffer.from(parts[1]?.data ?? "", "base64"), img);
+
+		// 2. Image followed quickly by /new wakes immediately instead of waiting out 2000ms.
+		const cmdStart = Date.now();
+		await runtime.admitUpdates({
+			cursor: "c2",
+			nextCursor: "c3",
+			messages: [
+				makeMessage({
+					messageId: "img-2",
+					text: "[图片]",
+					kinds: ["image"],
+					createdAt: 2_000,
+					media: [
+						{
+							key: "default/shot.png",
+							kind: "image",
+							fileName: null,
+							contentType: "image/png",
+							size: img.length,
+						},
+					],
+				}),
+			],
+		});
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		await runtime.admitUpdates({
+			cursor: "c3",
+			nextCursor: "c4",
+			messages: [makeMessage({ messageId: "cmd-1", text: "/new", kinds: ["text"], createdAt: 2_050 })],
+		});
+		await waitUntil(() => sender.texts.length === 3);
+		assert.ok(Date.now() - cmdStart < 1_000);
+		assert.equal(sender.texts[1]?.text, "单独图片已收到");
+		assert.equal(sender.texts[2]?.text, "好的，已开始新的对话。");
+	} finally {
+		await runtime.shutdown();
+	}
 });

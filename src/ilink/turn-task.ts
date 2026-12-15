@@ -22,6 +22,7 @@ import { ModelResolutionError, resolveModel } from "../durable/models.ts";
 import { summarizePromptCache, type PromptCacheMetrics } from "../durable/prompt-cache.ts";
 import type { Logger } from "../logger.ts";
 import {
+	IlinkCoalesceSignal,
 	IlinkPeerDoc,
 	IlinkTurnDoc,
 	turnDocKey,
@@ -127,6 +128,7 @@ export function resolveBatchMessages(
 				text: item.text,
 				receivedAt: item.receivedAt,
 				...(media ? { media } : {}),
+				...(item.mediaOnly ? { mediaOnly: true } : {}),
 			};
 		});
 	}
@@ -471,11 +473,14 @@ async function answerPhase(
 			typeof doc.coalesceUntil === "number" &&
 			doc.coalesceUntil > nowMs
 		) {
+			const seq = (doc.coalesceSeq ?? 0) + 1;
+			doc.coalesceSeq = seq;
 			sleepUntil = doc.coalesceUntil;
 			doc.updatedAt = nowMs;
 			return {
 				status: "sleeping",
 				until: doc.coalesceUntil,
+				signals: [IlinkCoalesceSignal.key(`w:${seq}`)],
 				checkpoint: { ...state, previousTaskId: null },
 			};
 		}
