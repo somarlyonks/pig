@@ -1,7 +1,14 @@
 import type { JsonValue } from "@earendil-works/chord/json";
-import { defineDocFamily } from "@earendil-works/pi-durable";
+import { defineDocFamily, defineSignal } from "@earendil-works/pi-durable";
 import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
 import type { IlinkMediaRef } from "./messages.ts";
+
+/** Wakes a turn sleeping in its coalesce window when text/command shortens or seals its deadline. */
+export const IlinkCoalesceSignal = defineSignal({
+	name: "pig.ilink.coalesce",
+	version: 1,
+	schema: { type: "boolean" as const },
+});
 
 export type IlinkAccountStatus = "unconfigured" | "active" | "expired";
 
@@ -35,6 +42,8 @@ export interface IlinkTurnMessage {
 	text: string;
 	receivedAt: number;
 	media?: IlinkMediaRef[];
+	/** True when the message only carried image/file/video items with no text or voice. */
+	mediaOnly?: boolean;
 }
 
 /** One WeChat user talking to the bot: their conversation and reply token. */
@@ -68,6 +77,8 @@ export interface IlinkTurnValue {
 	firstAdmittedAt?: number | null;
 	/** Host timestamp until which a queued turn sleeps to coalesce rapid-fire bursts. */
 	coalesceUntil?: number | null;
+	/** Monotonic signal key generation for the turn's current coalesce sleep. */
+	coalesceSeq?: number;
 	answer: string | null;
 	chunks: number;
 	delivered: number;
@@ -144,6 +155,7 @@ export const IlinkTurnDoc = defineDocFamily<IlinkTurnValue, null>({
 		messages: [],
 		firstAdmittedAt: null,
 		coalesceUntil: null,
+		coalesceSeq: 0,
 		answer: null,
 		chunks: 0,
 		delivered: 0,

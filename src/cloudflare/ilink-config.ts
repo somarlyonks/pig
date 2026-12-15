@@ -44,6 +44,7 @@ function boundedNonNegativeInteger(
 }
 
 export const DEFAULT_ILINK_COALESCE_MS = 1_500;
+export const DEFAULT_ILINK_MEDIA_COALESCE_MS = 8_000;
 export const MAX_ILINK_COALESCE_MS = 30_000;
 
 export function parseAllowedUsers(raw: string | undefined): IlinkAllowedUsers {
@@ -90,6 +91,18 @@ export function cloudflareIlinkConfig(env: CloudflareEnv): CloudflareIlinkConfig
 		120,
 		"PIG_ILINK_TURN_TIMEOUT_SECONDS",
 	);
+	const coalesceMs = boundedNonNegativeInteger(
+		env.PIG_ILINK_COALESCE_MS,
+		DEFAULT_ILINK_COALESCE_MS,
+		MAX_ILINK_COALESCE_MS,
+		"PIG_ILINK_COALESCE_MS",
+	);
+	const mediaCoalesceMs = boundedNonNegativeInteger(
+		env.PIG_ILINK_MEDIA_COALESCE_MS,
+		coalesceMs === 0 ? 0 : Math.max(coalesceMs, DEFAULT_ILINK_MEDIA_COALESCE_MS),
+		MAX_ILINK_COALESCE_MS,
+		"PIG_ILINK_MEDIA_COALESCE_MS",
+	);
 	const githubActor = resolveGitHubActor(env);
 	const deepseekApiKey = env.DEEPSEEK_API_KEY?.trim() || null;
 	const exaApiKey = env.EXA_API_KEY?.trim() || null;
@@ -124,12 +137,8 @@ export function cloudflareIlinkConfig(env: CloudflareEnv): CloudflareIlinkConfig
 				5,
 				"PIG_ILINK_MAX_DELIVERY_ATTEMPTS",
 			),
-			coalesceMs: boundedNonNegativeInteger(
-				env.PIG_ILINK_COALESCE_MS,
-				DEFAULT_ILINK_COALESCE_MS,
-				MAX_ILINK_COALESCE_MS,
-				"PIG_ILINK_COALESCE_MS",
-			),
+			coalesceMs,
+			mediaCoalesceMs,
 		},
 	};
 }
