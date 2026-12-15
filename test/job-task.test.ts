@@ -105,6 +105,8 @@ interface FakeState {
 		user: { login: string };
 		labels: { name: string }[];
 	}[];
+	reactions: { issue_number: number; content: string }[];
+	deletedReactions: { issue_number: number; reaction_id: number }[];
 }
 
 function fakeOctokit(state: FakeState): Octokit {
@@ -248,6 +250,22 @@ function fakeOctokit(state: FakeState): Octokit {
 				data: { id: 987654321, login: parameters.username, type: "Bot" },
 			}),
 		},
+		reactions: {
+			createForIssue: async (parameters: { issue_number: number; content: string }) => {
+				state.reactions.push({
+					issue_number: parameters.issue_number,
+					content: parameters.content,
+				});
+				return { data: { id: state.reactions.length, content: parameters.content } };
+			},
+			deleteForIssue: async (parameters: { issue_number: number; reaction_id: number }) => {
+				state.deletedReactions.push({
+					issue_number: parameters.issue_number,
+					reaction_id: parameters.reaction_id,
+				});
+				return { data: {} };
+			},
+		},
 	} as unknown as Octokit;
 }
 
@@ -340,6 +358,8 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 		reviews: [],
 		reviewRequests: [],
 		pulls: [],
+		reactions: [],
+		deletedReactions: [],
 		createdIssues: [],
 		commentIssues: new Map(),
 	};
@@ -1175,7 +1195,7 @@ test("SubQ work intent late-chains behind an active repo job and reuses cached i
 	}
 });
 
-test("an explicit review request reviews again at the same commit", async () => {
+test("automatic review adds eyes reaction and neither auto nor manual reviews repeat the same head commit", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pig-rereview-"));
 	const { bare, headSha } = await prepareRemote(root, true);
 	const diff = `diff --git a/src/app.ts b/src/app.ts
@@ -1189,7 +1209,9 @@ new file mode 100644
 		remoteUrl: bare,
 		responses: [
 			fauxAssistantMessage('{"summary":"First look","verdict":"comment","findings":[]}'),
-			fauxAssistantMessage('{"summary":"Second look","verdict":"comment","findings":[]}'),
+			fauxAssistantMessage('{"summary":"Focused look","verdict":"comment","findings":[]}'),
+			fauxAssistantMessage('{"summary":"Fresh look after dismiss","verdict":"comment","findings":[]}'),
+			fauxAssistantMessage('{"summary":"Second commit look","verdict":"comment","findings":[]}'),
 		],
 	});
 	app.state.diff = diff;
@@ -1205,14 +1227,71 @@ new file mode 100644
 		base: { ref: "main" },
 	};
 	try {
-		const first = await app.run(reviewRequest());
+		// 1. Automatic review starts -> adds 👀 reaction, posts review for headSha, and removes 👀 on finish.
+		const baseReview = reviewRequest();
+		assert.equal(baseReview.kind, "review");
+		const autoReq: JobRequest = {
+			...baseReview,
+			auto: true,
+			headSha,
+		};
+		const first = await app.run(autoReq);
 		const firstRecord = await app.harness.waitForTask(first, BACKGROUND_CONTEXT);
 		assert.equal(firstRecord.state.outcome?.status, "completed");
+		assert.equal(app.state.reviews.length, 1);
+		assert.deepEqual(app.state.reactions, [{ issue_number: 5, content: "eyes" }]);
+		assert.deepEqual(app.state.deletedReactions, [{ issue_number: 5, reaction_id: 1 }]);
+
+		// 2. Bare manual review at the SAME headSha skips without re-running the agent or posting a second review.
 		const second = await app.run(reviewRequest());
-		const record = await app.harness.waitForTask(second, BACKGROUND_CONTEXT);
-		assert.equal(record.state.outcome?.status, "completed");
-		// Asking again must produce a second review, not "already reviewed".
+		const secondRecord = await app.harness.waitForTask(second, BACKGROUND_CONTEXT);
+		assert.equal(secondRecord.state.outcome?.status, "completed");
+		assert.equal(app.state.reviews.length, 1);
+		assert.equal(app.state.reactions.length, 1);
+		const comments = [...app.state.comments.values()];
+		assert.ok(
+			comments.some(
+				(body) =>
+					body.includes(headSha.slice(0, 10)) &&
+					body.includes("https://github.com/acme/app/pull/5#review"),
+			),
+		);
+
+		// 3. Another automatic review at the same headSha also skips without adding another reaction.
+		const third = await app.run(autoReq);
+		const thirdRecord = await app.harness.waitForTask(third, BACKGROUND_CONTEXT);
+		assert.equal(thirdRecord.state.outcome?.status, "completed");
+		assert.equal(app.state.reviews.length, 1);
+		assert.equal(app.state.reactions.length, 1);
+
+		// 4. An explicit review with a custom focus at the same headSha still runs a targeted review.
+		const focused = await app.run({ ...baseReview, focus: "check concurrency" });
+		const focusedRecord = await app.harness.waitForTask(focused, BACKGROUND_CONTEXT);
+		assert.equal(focusedRecord.state.outcome?.status, "completed");
 		assert.equal(app.state.reviews.length, 2);
+
+		// 5. If all earlier reviews on headSha were dismissed (or pending), a bare manual review runs fresh.
+		for (const review of app.state.reviews) {
+			review.state = "DISMISSED";
+		}
+		app.state.reviews.push({
+			html_url: "https://github.com/acme/app/pull/5#pending",
+			commit_id: headSha,
+			state: "PENDING",
+			user: { login: "pig[bot]" },
+		});
+		const afterDismiss = await app.run(reviewRequest());
+		const afterDismissRecord = await app.harness.waitForTask(afterDismiss, BACKGROUND_CONTEXT);
+		assert.equal(afterDismissRecord.state.outcome?.status, "completed");
+		assert.equal(app.state.reviews.length, 4);
+
+		// 6. Once a new commit arrives (different headSha), bare manual review runs normally and posts a fresh review.
+		app.state.pullRequest.head.sha = "2222222222222222222222222222222222222222";
+		const fourth = await app.run(reviewRequest());
+		const fourthRecord = await app.harness.waitForTask(fourth, BACKGROUND_CONTEXT);
+		assert.equal(fourthRecord.state.outcome?.status, "completed");
+		assert.equal(app.state.reviews.length, 5);
+		assert.equal(app.state.reactions.length, 1);
 	} finally {
 		await app.close();
 		rmSync(root, { recursive: true, force: true });

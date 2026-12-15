@@ -127,7 +127,7 @@ Retries resume from the checkpoint rather than rebuilding completed work.
 ### Progress reporting
 
 - Work and manual review jobs post one progress comment, then edit it instead of adding comments. A console command whose result is informational posts no GitHub comment and is answered in the console.
-- Automatic reviews are silent until the review is posted.
+- Automatic reviews add an 👀 (`eyes`) reaction to the pull request while running and remove it when finished, skipped, or failed; they stay otherwise silent until the review is posted.
 - Failures update the progress comment with the actionable error; automatic reviews fail silently to avoid noise on every push.
 - Job status, request, events, and progress-comment ID are available to the operator over an authenticated admin endpoint.
 
@@ -189,7 +189,7 @@ A work request names its write target explicitly. The target is part of the comm
 - If GitHub rejects inline comments, PiG retries as a single review body. A review is never partially lost.
 - Default verdict is `COMMENT`. `REQUEST_CHANGES` is only emitted according to `review.request_changes_on` (`blocker`, `any`, or `never`). `APPROVE` is only possible when `review.allow_approve` is true and there are no findings.
 - Reviews are posted against the live head commit. Automatic reviews whose recorded SHA no longer matches are skipped, not posted against stale code.
-- An automatic review that already covers the head commit is not repeated. An explicit request always reviews, because a person asking again at the same commit wants a fresh look rather than a duplicate check.
+- A review that already covers the pull request's current head commit is not repeated (for both automatic and bare explicit requests), unless the earlier review was dismissed or the explicit request supplies a custom focus or inline review-thread context; skipped explicit requests reply with the existing review link instead of running the agent again.
 
 ## 6. Repository configuration
 
