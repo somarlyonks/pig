@@ -163,7 +163,7 @@ function normalizeOptions(
 	input?: WebToolsOptions | LocalToolsOptions | null,
 ): LocalToolsOptions {
 	if (!input) return {};
-	if ("apiKey" in input) return { webTools: input };
+	if ("apiKey" in input || "exaApiKey" in input) return { webTools: input };
 	return input;
 }
 

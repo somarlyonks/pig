@@ -21,7 +21,14 @@ import type { IlinkCrashHooks } from "../durable/crash-hooks.ts";
 import { ModelResolutionError, resolveModel } from "../durable/models.ts";
 import { summarizePromptCache, type PromptCacheMetrics } from "../durable/prompt-cache.ts";
 import type { Logger } from "../logger.ts";
-import { IlinkPeerDoc, IlinkTurnDoc, turnDocKey, type IlinkTurnValue } from "./docs.ts";
+import {
+	IlinkCoalesceSignal,
+	IlinkPeerDoc,
+	IlinkTurnDoc,
+	turnDocKey,
+	type IlinkTurnMessage,
+	type IlinkTurnValue,
+} from "./docs.ts";
 import type { IlinkMediaStore } from "./http.ts";
 import { formatForWechat, splitForWechat, type IlinkMediaRef } from "./messages.ts";
 import { IlinkDeliveryError, type IlinkSender } from "./sender.ts";
@@ -96,6 +103,56 @@ export function chatCommand(text: string): ChatCommand | null {
 
 export function backoffForTurn(attempt: number): number {
 	return Math.min(120_000, 5_000 * 2 ** Math.max(0, attempt - 1));
+}
+
+function cloneMediaRefs(media: readonly IlinkMediaRef[] | undefined): IlinkMediaRef[] | undefined {
+	if (!media || media.length === 0) return undefined;
+	return media.map((ref) => ({
+		key: ref.key,
+		kind: ref.kind,
+		fileName: ref.fileName,
+		contentType: ref.contentType,
+		size: ref.size,
+	}));
+}
+
+export function resolveBatchMessages(
+	input: IlinkTurnInput,
+	doc: IlinkTurnValue | null | undefined,
+): IlinkTurnMessage[] {
+	if (doc?.messages && doc.messages.length > 0) {
+		return doc.messages.map((item) => {
+			const media = cloneMediaRefs(item.media);
+			return {
+				messageId: item.messageId,
+				text: item.text,
+				receivedAt: item.receivedAt,
+				...(media ? { media } : {}),
+				...(item.mediaOnly ? { mediaOnly: true } : {}),
+			};
+		});
+	}
+	const media = cloneMediaRefs(input.media);
+	return [
+		{
+			messageId: input.messageId,
+			text: input.text,
+			receivedAt: input.receivedAt,
+			...(media ? { media } : {}),
+		},
+	];
+}
+
+export interface CombinedBatchInput {
+	text: string;
+	media: IlinkMediaRef[];
+}
+
+export function combineBatchMessages(messages: readonly IlinkTurnMessage[]): CombinedBatchInput {
+	return {
+		text: messages.map((message) => message.text).join("\n\n"),
+		media: messages.flatMap((message) => message.media ?? []),
+	};
 }
 
 function hashText(text: string): string {
@@ -254,14 +311,14 @@ function bytesToBase64(buffer: ArrayBuffer): string {
 
 async function buildUserInput(
 	deps: IlinkTurnDeps,
-	input: IlinkTurnInput,
+	batch: CombinedBatchInput,
 	supportsImage: boolean,
 ): Promise<UserInput> {
-	if (!supportsImage || !deps.media || !input.media || input.media.length === 0) {
-		return input.text;
+	if (!supportsImage || !deps.media || batch.media.length === 0) {
+		return batch.text;
 	}
 	const images: ImageContent[] = [];
-	for (const ref of input.media) {
+	for (const ref of batch.media) {
 		if (ref.kind !== "image" || images.length >= MAX_INLINE_IMAGES) continue;
 		try {
 			const object = await deps.media.get(ref.key);
@@ -280,8 +337,8 @@ async function buildUserInput(
 			});
 		}
 	}
-	if (images.length === 0) return input.text;
-	const parts: (TextContent | ImageContent)[] = [{ type: "text", text: input.text }, ...images];
+	if (images.length === 0) return batch.text;
+	const parts: (TextContent | ImageContent)[] = [{ type: "text", text: batch.text }, ...images];
 	return parts;
 }
 
@@ -293,6 +350,7 @@ interface TurnAnswer {
 async function modelAnswer(
 	deps: IlinkTurnDeps,
 	task: Running<"answer">,
+	batch: CombinedBatchInput,
 	runtime: Runtime,
 	context: Context,
 ): Promise<TurnAnswer | null> {
@@ -315,7 +373,7 @@ async function modelAnswer(
 	const conversation = await peerConversation(deps, runtime, input.peerId, model, context);
 	const beforePage = await conversation.entries({}, 1, undefined, context);
 	const beforeEntryId = beforePage.items[0]?.id ?? 0;
-	const content = await buildUserInput(deps, input, model.supportsImage);
+	const content = await buildUserInput(deps, batch, model.supportsImage);
 	const submission = await conversation.submit(
 		{
 			type: "input",
@@ -361,10 +419,11 @@ async function modelAnswer(
 async function produceAnswer(
 	deps: IlinkTurnDeps,
 	task: Running<"answer">,
+	batch: CombinedBatchInput,
 	runtime: Runtime,
 	context: Context,
 ): Promise<TurnAnswer | null> {
-	const command = chatCommand(task.input.text);
+	const command = chatCommand(batch.text);
 	if (command === "help") return { text: ILINK_HELP_TEXT };
 	if (command === "new") {
 		const harness = deps.harness();
@@ -377,7 +436,7 @@ async function produceAnswer(
 	}
 	const peer = await deps.harness().snapshot(IlinkPeerDoc, task.input.peerId, context);
 	await setTyping(deps, task.input.peerId, peer?.contextToken ?? null, true);
-	return modelAnswer(deps, task, runtime, context);
+	return modelAnswer(deps, task, batch, runtime, context);
 }
 
 async function answerPhase(
@@ -403,14 +462,48 @@ async function answerPhase(
 		}
 	}
 
-	await commitTurn(runtime, context, task.id, (doc) => {
+	let claimedMessages: IlinkTurnMessage[] | null = null;
+	let sleepUntil: number | null = null;
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
+		const nowMs = runtime.now();
+		if (
+			state.attempt === 1 &&
+			doc.status === "queued" &&
+			typeof doc.coalesceUntil === "number" &&
+			doc.coalesceUntil > nowMs
+		) {
+			const seq = (doc.coalesceSeq ?? 0) + 1;
+			doc.coalesceSeq = seq;
+			sleepUntil = doc.coalesceUntil;
+			doc.updatedAt = nowMs;
+			return {
+				status: "sleeping",
+				until: doc.coalesceUntil,
+				signals: [IlinkCoalesceSignal.key(`w:${seq}`)],
+				checkpoint: { ...state, previousTaskId: null },
+			};
+		}
+		const peer = await tx.doc(IlinkPeerDoc, task.input.peerId, null);
+		if (peer.pendingTaskId === Number(task.id)) {
+			peer.pendingTaskId = null;
+		}
 		doc.status = "answering";
 		doc.attempt = state.attempt;
-	});
+		doc.coalesceUntil = null;
+		doc.updatedAt = nowMs;
+		claimedMessages = resolveBatchMessages(task.input, doc);
+		return undefined;
+	}, context);
+	if (sleepUntil !== null) {
+		deps.onStateChange?.();
+		return;
+	}
+	const batch = combineBatchMessages(claimedMessages ?? resolveBatchMessages(task.input, null));
 
 	let answer: TurnAnswer | null;
 	try {
-		answer = await produceAnswer(deps, task, runtime, context);
+		answer = await produceAnswer(deps, task, batch, runtime, context);
 	} catch (error) {
 		if (runtime.signal.aborted) return;
 		const message = errorMessage(error);
@@ -551,8 +644,13 @@ async function abortTurn(
 	context: Context,
 ): Promise<void> {
 	await runtime.commit(async (tx) => {
+		const peer = await tx.doc(IlinkPeerDoc, task.input.peerId, null);
+		if (peer.pendingTaskId === Number(task.id)) {
+			peer.pendingTaskId = null;
+		}
 		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
 		doc.status = "cancelled";
+		doc.coalesceUntil = null;
 		doc.error = "Cancelled";
 		doc.updatedAt = runtime.now();
 		return { status: "terminal", outcome: { status: "aborted", reason: "cancelled" } };

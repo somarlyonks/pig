@@ -9,6 +9,12 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { DispatchPlanInput } from "../src/dispatch/plan.ts";
+import type { CloudflareEnv } from "../src/cloudflare/env.ts";
+import {
+	DEFAULT_ILINK_COALESCE_MS,
+	DEFAULT_ILINK_MEDIA_COALESCE_MS,
+	cloudflareIlinkConfig,
+} from "../src/cloudflare/ilink-config.ts";
 import type { IlinkGitHubBridge } from "../src/ilink/github-tools.ts";
 import {
 	ILINK_ROUTE_PREFIX,
@@ -817,7 +823,11 @@ test("end-to-end: QR login -> relay poll -> durable host -> model -> relay send 
 		assert.deepEqual(events, ["qr:1:qr-1", "expired:1", "qr:2:qr-2", "scanned"]);
 
 		// 5. Relay picks up stored credentials, polls message, DO answers and replies through Relay
-		await waitUntil(() => sentToWechat.length === 1);
+		await waitUntil(
+			() =>
+				sentToWechat.length === 1 &&
+				typingEvents.some((event) => event.userId === "owner@im.wechat" && event.status === 2),
+		);
 		assert.equal(sentToWechat[0]?.to_user_id, "owner@im.wechat");
 		assert.equal(sentToWechat[0]?.context_token, "ctx-e2e");
 		assert.equal(sentToWechat[0]?.text, "这是总结：一切正常。");
@@ -1687,4 +1697,729 @@ test("splitForWechat respects UTF-8 byte limits and media download blocks untrus
 			),
 		/Untrusted iLink CDN media URL/,
 	);
+});
+
+test("coalesces consecutive normal messages per peer, combines media, and keeps commands ordered", async () => {
+	const img1 = Buffer.from("fake-png-1");
+	const img2 = Buffer.from("fake-png-2");
+	const mediaObjects = new Map<string, { body: ArrayBuffer; contentType: string }>([
+		[
+			"default/img-1.png",
+			{ body: img1.buffer.slice(img1.byteOffset, img1.byteOffset + img1.byteLength), contentType: "image/png" },
+		],
+		[
+			"default/img-2.png",
+			{ body: img2.buffer.slice(img2.byteOffset, img2.byteOffset + img2.byteLength), contentType: "image/png" },
+		],
+	]);
+	const mediaStore: IlinkMediaStore = {
+		async put(key, data, contentType) {
+			mediaObjects.set(key, { body: data.slice(0), contentType });
+		},
+		async get(key) {
+			return mediaObjects.get(key) ?? null;
+		},
+	};
+
+	const seenInputs: unknown[] = [];
+	const faux = fauxProvider({ models: [{ id: "faux-vision", input: ["text", "image"] }] });
+	faux.setResponses([
+		(context) => {
+			seenInputs.push(context.messages[context.messages.length - 1]?.content);
+			return fauxAssistantMessage("回复-1");
+		},
+		(context) => {
+			seenInputs.push(context.messages[context.messages.length - 1]?.content);
+			return fauxAssistantMessage("回复-2");
+		},
+		(context) => {
+			seenInputs.push(context.messages[context.messages.length - 1]?.content);
+			return fauxAssistantMessage("回复-3");
+		},
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const sender = new RecordingSender();
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender,
+		media: mediaStore,
+		config: {
+			modelSpec: "faux/faux-vision",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 2,
+		},
+		logger: silentLogger(),
+	});
+
+	try {
+		const admitted = await runtime.admitUpdates({
+			cursor: "",
+			nextCursor: "c1",
+			messages: [
+				makeMessage({ messageId: "a1", fromUserId: "alice@im.wechat", text: "第一句", createdAt: 100 }),
+				makeMessage({ messageId: "b1", fromUserId: "bob@im.wechat", text: "Bob一", createdAt: 101 }),
+				makeMessage({
+					messageId: "a2",
+					fromUserId: "alice@im.wechat",
+					text: "[图片]",
+					createdAt: 102,
+					media: [{ key: "default/img-1.png", kind: "image", fileName: null, contentType: "image/png", size: img1.length }],
+				}),
+				makeMessage({
+					messageId: "a3",
+					fromUserId: "alice@im.wechat",
+					text: "第三句",
+					createdAt: 103,
+					media: [{ key: "default/img-2.png", kind: "image", fileName: null, contentType: "image/png", size: img2.length }],
+				}),
+				makeMessage({ messageId: "b2", fromUserId: "bob@im.wechat", text: "Bob二", createdAt: 104 }),
+				makeMessage({ messageId: "a4", fromUserId: "alice@im.wechat", text: "/new", createdAt: 105 }),
+				makeMessage({ messageId: "a5", fromUserId: "alice@im.wechat", text: "新对话1", createdAt: 106 }),
+				makeMessage({ messageId: "a6", fromUserId: "alice@im.wechat", text: "新对话2", createdAt: 107 }),
+			],
+		});
+		assert.deepEqual(admitted, {
+			admitted: 8,
+			duplicates: 0,
+			ignored: 0,
+			cursorAccepted: true,
+			cursor: "c1",
+		});
+
+		// Replaying coalesced message IDs must still deduplicate individually.
+		const replay = await runtime.admitUpdates({
+			cursor: "c1",
+			nextCursor: "c1",
+			messages: [
+				makeMessage({ messageId: "a2", fromUserId: "alice@im.wechat", text: "[图片]", createdAt: 102 }),
+				makeMessage({ messageId: "a3", fromUserId: "alice@im.wechat", text: "第三句", createdAt: 103 }),
+			],
+		});
+		assert.equal(replay.admitted, 0);
+		assert.equal(replay.duplicates, 2);
+
+		await waitUntil(() => sender.texts.length === 4);
+		assert.equal(seenInputs.length, 3);
+
+		// Alice's 3 messages arrived in order: combined turn -> /new -> combined post-reset turn.
+		const aliceTexts = sender.texts.filter((t) => t.peerId === "alice@im.wechat").map((t) => t.text);
+		assert.equal(aliceTexts.length, 3);
+		assert.equal(aliceTexts[1], "好的，已开始新的对话。");
+		assert.notEqual(aliceTexts[0], aliceTexts[2]);
+
+		// Bob received one reply for his two coalesced messages.
+		const bobTexts = sender.texts.filter((t) => t.peerId === "bob@im.wechat").map((t) => t.text);
+		assert.equal(bobTexts.length, 1);
+
+		// Verify combined vision input included text from all 3 messages AND both inline images.
+		const visionInput = seenInputs.find((content) => Array.isArray(content)) as
+			| Array<{ type: string; text?: string; data?: string }>
+			| undefined;
+		assert(visionInput);
+		assert.match(visionInput[0]?.text ?? "", /^第一句\n\n\[图片\]/);
+		assert.match(visionInput[0]?.text ?? "", /\n\n第三句/);
+		const imageParts = visionInput.filter((part) => part.type === "image");
+		assert.equal(imageParts.length, 2);
+		assert.deepEqual(Buffer.from(imageParts[0]?.data ?? "", "base64"), img1);
+		assert.deepEqual(Buffer.from(imageParts[1]?.data ?? "", "base64"), img2);
+
+		// Verify Bob's combined text and Alice's post-reset combined text.
+		const textInputs = seenInputs.filter((content): content is string => typeof content === "string");
+		assert(textInputs.includes("Bob一\n\nBob二"));
+		assert(textInputs.includes("新对话1\n\n新对话2"));
+
+		const turns = await runtime.listTurns(10);
+		assert.equal(turns.length, 4);
+		assert.deepEqual(
+			turns.map((t) => t.messageCount).sort((a, b) => a - b),
+			[1, 2, 2, 3],
+		);
+	} finally {
+		await runtime.shutdown();
+	}
+});
+
+test("coalesces messages arriving across separate batches while an earlier turn is running", async () => {
+	let markFirstStarted!: () => void;
+	const waitFirstStarted = new Promise<void>((resolve) => {
+		markFirstStarted = resolve;
+	});
+	let unlockFirst!: () => void;
+	const firstGate = new Promise<void>((resolve) => {
+		unlockFirst = resolve;
+	});
+
+	const prompts: string[] = [];
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	faux.setResponses([
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			markFirstStarted();
+			return fauxAssistantMessage("第一轮完成");
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("合并后的第二轮回复");
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("第三轮回复");
+		},
+	]);
+
+	// Delay the first sendText so turn 1 remains active in-flight while m2..m5 arrive.
+	const sender = new RecordingSender();
+	const originalSendText = sender.sendText.bind(sender);
+	let blockedFirst = false;
+	sender.sendText = async (delivery) => {
+		if (!blockedFirst) {
+			blockedFirst = true;
+			await firstGate;
+		}
+		await originalSendText(delivery);
+	};
+
+	const models = createModels();
+	models.setProvider(faux.provider);
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender,
+		config: {
+			modelSpec: "faux/faux-1",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 2,
+		},
+		logger: silentLogger(),
+	});
+
+	try {
+		await runtime.admitUpdates({
+			cursor: "",
+			nextCursor: "c1",
+			messages: [makeMessage({ messageId: "q1", text: "先做第一个", createdAt: 100 })],
+		});
+		await waitFirstStarted;
+
+		// While turn 1 is still delivering (non-terminal), admit m2, m3, /help, and m5 separately.
+		await runtime.admitUpdates({
+			cursor: "c1",
+			nextCursor: "c2",
+			messages: [makeMessage({ messageId: "q2", text: "补充 A", contextToken: "ctx-2", createdAt: 200 })],
+		});
+		await runtime.admitUpdates({
+			cursor: "c2",
+			nextCursor: "c3",
+			messages: [makeMessage({ messageId: "q3", text: "补充 B", contextToken: "ctx-3", createdAt: 300 })],
+		});
+		await runtime.admitUpdates({
+			cursor: "c3",
+			nextCursor: "c4",
+			messages: [makeMessage({ messageId: "q4", text: "/help", contextToken: "ctx-4", createdAt: 400 })],
+		});
+		await runtime.admitUpdates({
+			cursor: "c4",
+			nextCursor: "c5",
+			messages: [makeMessage({ messageId: "q5", text: "还有 C", contextToken: "ctx-5", createdAt: 500 })],
+		});
+
+		unlockFirst();
+
+		await waitUntil(() => sender.texts.length === 4);
+		assert.deepEqual(prompts, ["先做第一个", "补充 A\n\n补充 B", "还有 C"]);
+		assert.deepEqual(
+			sender.texts.map((t) => t.text),
+			["第一轮完成", "合并后的第二轮回复", ILINK_HELP_TEXT, "第三轮回复"],
+		);
+	} finally {
+		unlockFirst();
+		await runtime.shutdown();
+	}
+});
+
+test("durable coalesceMs debounce window batches rapid idle bursts, exposes nextWakeAt, enforces caps, and recovers across reopen", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pig-ilink-coalesce-"));
+	const dbPath = join(dir, "ilink.sqlite");
+	const prompts: string[] = [];
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	faux.setResponses([
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("防抖合并回复");
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("溢出第一批");
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("溢出第二批");
+		},
+		(context) => {
+			const last = context.messages[context.messages.length - 1];
+			prompts.push(typeof last?.content === "string" ? last.content : "");
+			return fauxAssistantMessage("重启恢复回复");
+		},
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const sender = new RecordingSender();
+
+	try {
+		// 1. Outbound outbox/poll returns nextWakeAt immediately while debouncing; second message joins the same turn.
+		const outbox = new OutboxBridge({ textTimeoutMs: 5_000, typingTimeoutMs: 2_000 });
+		let runtime = await createIlinkRuntime({
+			storage: await openNodeSqliteStorage(dbPath, { prefix: "ilink_" }),
+			models,
+			sender: new OutboundRelaySender(outbox),
+			outbox,
+			config: {
+				modelSpec: "faux/faux-1",
+				thinking: null,
+				instructions: DEFAULT_ILINK_INSTRUCTIONS,
+				allowedUsers: "*",
+				maxTurns: 4,
+				turnTimeoutMs: 10_000,
+				maxDeliveryAttempts: 2,
+				coalesceMs: 120,
+				maxCoalesceMs: 240,
+				maxBatchMessages: 2,
+			},
+			logger: silentLogger(),
+			retryDelayMs: () => 20,
+		});
+		try {
+			await runtime.admitUpdates({
+				cursor: "",
+				nextCursor: "c1",
+				messages: [makeMessage({ messageId: "d1", text: "第一段", createdAt: 1_000 })],
+			});
+
+			const pollStart = Date.now();
+			const pollRes = await handleIlinkDoRequest(
+				ilinkDoRequest("outbox/poll", { method: "POST", body: JSON.stringify({ waitMs: 5_000 }) }),
+				runtime,
+			);
+			assert.equal(pollRes.status, 200);
+			assert.ok(Date.now() - pollStart < 1_000);
+			const pollBody = (await pollRes.json()) as {
+				item: unknown;
+				activeTurns: number;
+				nextWakeAt: number | null;
+			};
+			assert.equal(pollBody.item, null);
+			assert.equal(pollBody.activeTurns, 1);
+			assert.equal(typeof pollBody.nextWakeAt, "number");
+
+			// Second message arrives before coalesceMs expires -> absorbed into the same turn!
+			await runtime.admitUpdates({
+				cursor: "c1",
+				nextCursor: "c2",
+				messages: [makeMessage({ messageId: "d2", text: "第二段", createdAt: 1_020 })],
+			});
+
+			// Wait for coalesce window to elapse, then drain typing + text via outbox/poll.
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			const delivered: string[] = [];
+			while (delivered.length < 1) {
+				const res = await handleIlinkDoRequest(
+					ilinkDoRequest("outbox/poll", { method: "POST", body: JSON.stringify({ waitMs: 3_000 }) }),
+					runtime,
+				);
+				const body = (await res.json()) as {
+					item: { id: string; kind: "text" | "typing"; delivery?: { text: string } } | null;
+					nextWakeAt: number | null;
+				};
+				if (!body.item) {
+					await new Promise((resolve) => setTimeout(resolve, 30));
+					continue;
+				}
+				if (body.item.kind === "text" && body.item.delivery) {
+					delivered.push(body.item.delivery.text);
+				}
+				await handleIlinkDoRequest(
+					ilinkDoRequest("outbox/ack", { method: "POST", body: JSON.stringify({ id: body.item.id }) }),
+					runtime,
+				);
+			}
+			assert.deepEqual(delivered, ["防抖合并回复"]);
+			assert.deepEqual(prompts, ["第一段\n\n第二段"]);
+		} finally {
+			await runtime.shutdown();
+		}
+
+		// 2. Reopen with direct RecordingSender: test maxBatchMessages=2 overflow splitting 3 messages into 2 turns.
+		runtime = await createIlinkRuntime({
+			storage: await openNodeSqliteStorage(dbPath, { prefix: "ilink_" }),
+			models,
+			sender,
+			config: {
+				modelSpec: "faux/faux-1",
+				thinking: null,
+				instructions: DEFAULT_ILINK_INSTRUCTIONS,
+				allowedUsers: "*",
+				maxTurns: 4,
+				turnTimeoutMs: 10_000,
+				maxDeliveryAttempts: 2,
+				coalesceMs: 120,
+				maxCoalesceMs: 240,
+				maxBatchMessages: 2,
+			},
+			logger: silentLogger(),
+		});
+		try {
+			await runtime.admitUpdates({
+				cursor: "c2",
+				nextCursor: "c3",
+				messages: [
+					makeMessage({ messageId: "o1", text: "溢1", createdAt: 2_000 }),
+					makeMessage({ messageId: "o2", text: "溢2", createdAt: 2_001 }),
+					makeMessage({ messageId: "o3", text: "溢3", createdAt: 2_002 }),
+				],
+			});
+			await waitUntil(() => sender.texts.length === 2);
+			assert.deepEqual(prompts.slice(1), ["溢1\n\n溢2", "溢3"]);
+			assert.deepEqual(
+				sender.texts.map((t) => t.text),
+				["溢出第一批", "溢出第二批"],
+			);
+
+			// 3. Admit a message that enters debounce sleep, then shut down before it fires and reopen.
+			await runtime.admitUpdates({
+				cursor: "c3",
+				nextCursor: "c4",
+				messages: [makeMessage({ messageId: "r1", text: "重启前1", createdAt: 3_000 })],
+			});
+			await runtime.admitUpdates({
+				cursor: "c4",
+				nextCursor: "c5",
+				messages: [makeMessage({ messageId: "r2", text: "重启前2", createdAt: 3_001 })],
+			});
+		} finally {
+			await runtime.shutdown();
+		}
+
+		// Reopen: the debounced coalesced batch must resume and deliver once with both messages.
+		runtime = await createIlinkRuntime({
+			storage: await openNodeSqliteStorage(dbPath, { prefix: "ilink_" }),
+			models,
+			sender,
+			config: {
+				modelSpec: "faux/faux-1",
+				thinking: null,
+				instructions: DEFAULT_ILINK_INSTRUCTIONS,
+				allowedUsers: "*",
+				maxTurns: 4,
+				turnTimeoutMs: 10_000,
+				maxDeliveryAttempts: 2,
+				coalesceMs: 120,
+			},
+			logger: silentLogger(),
+		});
+		try {
+			await waitUntil(() => sender.texts.length === 3);
+			assert.equal(prompts[3], "重启前1\n\n重启前2");
+			assert.equal(sender.texts[2]?.text, "重启恢复回复");
+		} finally {
+			await runtime.shutdown();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("cloudflareIlinkConfig parses PIG_ILINK_COALESCE_MS and PIG_ILINK_MEDIA_COALESCE_MS", () => {
+	const baseEnv = {
+		PIG_ILINK_SECRET: "secret",
+	} as unknown as CloudflareEnv;
+
+	assert.equal(cloudflareIlinkConfig(baseEnv).runtime.coalesceMs, DEFAULT_ILINK_COALESCE_MS);
+	assert.equal(
+		cloudflareIlinkConfig(baseEnv).runtime.mediaCoalesceMs,
+		DEFAULT_ILINK_MEDIA_COALESCE_MS,
+	);
+	assert.equal(
+		cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "0" }).runtime.coalesceMs,
+		0,
+	);
+	assert.equal(
+		cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "0" }).runtime.mediaCoalesceMs,
+		0,
+	);
+	assert.equal(
+		cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "2500" }).runtime.coalesceMs,
+		2_500,
+	);
+	assert.equal(
+		cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_MEDIA_COALESCE_MS: "12000" }).runtime
+			.mediaCoalesceMs,
+		12_000,
+	);
+	assert.throws(
+		() => cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "-1" }),
+		/PIG_ILINK_COALESCE_MS/,
+	);
+	assert.throws(
+		() => cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "60000" }),
+		/PIG_ILINK_COALESCE_MS/,
+	);
+	assert.throws(
+		() => cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_COALESCE_MS: "abc" }),
+		/PIG_ILINK_COALESCE_MS/,
+	);
+	assert.throws(
+		() => cloudflareIlinkConfig({ ...baseEnv, PIG_ILINK_MEDIA_COALESCE_MS: "-5" }),
+		/PIG_ILINK_MEDIA_COALESCE_MS/,
+	);
+});
+
+test("media-only messages wait longer for follow-up text/voice and wake early when text or command arrives", async () => {
+	const img = Buffer.from("fake-screenshot-png");
+	const mediaStore: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			if (key !== "default/shot.png") return null;
+			return {
+				body: img.buffer.slice(img.byteOffset, img.byteOffset + img.byteLength),
+				contentType: "image/png",
+			};
+		},
+	};
+	const seenInputs: unknown[] = [];
+	const faux = fauxProvider({ models: [{ id: "faux-vision", input: ["text", "image"] }] });
+	faux.setResponses([
+		(context) => {
+			seenInputs.push(context.messages[context.messages.length - 1]?.content);
+			return fauxAssistantMessage("看图回答：报错在第三行");
+		},
+		(context) => {
+			seenInputs.push(context.messages[context.messages.length - 1]?.content);
+			return fauxAssistantMessage("单独图片已收到");
+		},
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const sender = new RecordingSender();
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender,
+		media: mediaStore,
+		config: {
+			modelSpec: "faux/faux-vision",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 2,
+			coalesceMs: 100,
+			mediaCoalesceMs: 2_000,
+		},
+		logger: silentLogger(),
+	});
+
+	try {
+		// 1. Send image first, wait longer than coalesceMs (100ms) but shorter than mediaCoalesceMs (2000ms).
+		const startedAt = Date.now();
+		await runtime.admitUpdates({
+			cursor: "",
+			nextCursor: "c1",
+			messages: [
+				makeMessage({
+					messageId: "img-1",
+					text: "[图片]",
+					kinds: ["image"],
+					createdAt: 1_000,
+					media: [
+						{
+							key: "default/shot.png",
+							kind: "image",
+							fileName: null,
+							contentType: "image/png",
+							size: img.length,
+						},
+					],
+				}),
+			],
+		});
+		await new Promise((resolve) => setTimeout(resolve, 240));
+		assert.equal(sender.texts.length, 0);
+
+		// Follow-up text arrives: wakes sleeping turn early via signal and switches to short 100ms window!
+		await runtime.admitUpdates({
+			cursor: "c1",
+			nextCursor: "c2",
+			messages: [
+				makeMessage({
+					messageId: "txt-1",
+					text: "帮我看看哪里报错",
+					kinds: ["text"],
+					createdAt: 1_240,
+				}),
+			],
+		});
+		await waitUntil(() => sender.texts.length === 1);
+		// Must finish well before the original 2000ms mediaCoalesceMs deadline.
+		assert.ok(Date.now() - startedAt < 1_200);
+		assert.equal(sender.texts[0]?.text, "看图回答：报错在第三行");
+		assert.equal(seenInputs.length, 1);
+		assert(Array.isArray(seenInputs[0]));
+		const parts = seenInputs[0] as Array<{ type: string; text?: string; data?: string }>;
+		assert.match(parts[0]?.text ?? "", /\[图片\][\s\S]*\n\n帮我看看哪里报错$/);
+		assert.equal(parts[1]?.type, "image");
+		assert.deepEqual(Buffer.from(parts[1]?.data ?? "", "base64"), img);
+
+		// 2. Image followed quickly by /new wakes immediately instead of waiting out 2000ms.
+		const cmdStart = Date.now();
+		await runtime.admitUpdates({
+			cursor: "c2",
+			nextCursor: "c3",
+			messages: [
+				makeMessage({
+					messageId: "img-2",
+					text: "[图片]",
+					kinds: ["image"],
+					createdAt: 2_000,
+					media: [
+						{
+							key: "default/shot.png",
+							kind: "image",
+							fileName: null,
+							contentType: "image/png",
+							size: img.length,
+						},
+					],
+				}),
+			],
+		});
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		await runtime.admitUpdates({
+			cursor: "c3",
+			nextCursor: "c4",
+			messages: [makeMessage({ messageId: "cmd-1", text: "/new", kinds: ["text"], createdAt: 2_050 })],
+		});
+		await waitUntil(() => sender.texts.length === 3);
+		assert.ok(Date.now() - cmdStart < 1_000);
+		assert.equal(sender.texts[1]?.text, "单独图片已收到");
+		assert.equal(sender.texts[2]?.text, "好的，已开始新的对话。");
+	} finally {
+		await runtime.shutdown();
+	}
+});
+
+test("multi-peer batch creates new tasks and signals multiple sleeping turns without ReadAfterWrite", async () => {
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	faux.setResponses([
+		fauxAssistantMessage("回复-1"),
+		fauxAssistantMessage("回复-2"),
+		fauxAssistantMessage("回复-3"),
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const sender = new RecordingSender();
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender,
+		config: {
+			modelSpec: "faux/faux-1",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 2,
+			coalesceMs: 80,
+			mediaCoalesceMs: 2_000,
+		},
+		logger: silentLogger(),
+	});
+
+	try {
+		// Put both bob and carol into mediaCoalesceMs sleep.
+		await runtime.admitUpdates({
+			cursor: "",
+			nextCursor: "c1",
+			messages: [
+				makeMessage({
+					messageId: "bob-img",
+					fromUserId: "bob@im.wechat",
+					text: "[图片]",
+					kinds: ["image"],
+					createdAt: 1_000,
+				}),
+				makeMessage({
+					messageId: "carol-img",
+					fromUserId: "carol@im.wechat",
+					text: "[图片]",
+					kinds: ["image"],
+					createdAt: 1_001,
+				}),
+			],
+		});
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		assert.equal(sender.texts.length, 0);
+
+		// Single batch mixes: alice creating a new task BEFORE bob shortens his sleeping turn
+		// AND carol seals her sleeping turn with /new (two signals + two new tasks in one commit!).
+		const startedAt = Date.now();
+		const admitted = await runtime.admitUpdates({
+			cursor: "c1",
+			nextCursor: "c2",
+			messages: [
+				makeMessage({
+					messageId: "alice-1",
+					fromUserId: "alice@im.wechat",
+					text: "新用户消息",
+					kinds: ["text"],
+					createdAt: 1_100,
+				}),
+				makeMessage({
+					messageId: "bob-txt",
+					fromUserId: "bob@im.wechat",
+					text: "补充说明",
+					kinds: ["text"],
+					createdAt: 1_101,
+				}),
+				makeMessage({
+					messageId: "carol-new",
+					fromUserId: "carol@im.wechat",
+					text: "/new",
+					kinds: ["text"],
+					createdAt: 1_102,
+				}),
+			],
+		});
+		assert.equal(admitted.admitted, 3);
+
+		// All 4 replies (alice, bob combined, carol image, carol /new) finish well before 2000ms.
+		await waitUntil(() => sender.texts.length === 4);
+		assert.ok(Date.now() - startedAt < 1_200);
+		const carolTexts = sender.texts.filter((t) => t.peerId === "carol@im.wechat").map((t) => t.text);
+		assert.equal(carolTexts.length, 2);
+		assert.equal(carolTexts[1], "好的，已开始新的对话。");
+	} finally {
+		await runtime.shutdown();
+	}
 });

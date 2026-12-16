@@ -127,7 +127,7 @@ Retries resume from the checkpoint rather than rebuilding completed work.
 ### Progress reporting
 
 - Work and manual review jobs post one progress comment, then edit it instead of adding comments. A console command whose result is informational posts no GitHub comment and is answered in the console.
-- Automatic reviews are silent until the review is posted.
+- Automatic reviews add an 👀 (`eyes`) reaction to the pull request while running and remove it when finished, skipped, or failed; they stay otherwise silent until the review is posted.
 - Failures update the progress comment with the actionable error; automatic reviews fail silently to avoid noise on every push.
 - Job status, request, events, and progress-comment ID are available to the operator over an authenticated admin endpoint.
 
@@ -173,7 +173,7 @@ A work request names its write target explicitly. The target is part of the comm
 **Agent constraints**:
 
 - The agent works in a throwaway checkout. It must not commit, amend, rebase, push, create pull requests, touch `.git/`, or use `.pig/` except for its result file.
-- When `DEEPSEEK_API_KEY` is configured on the host (Node or Cloudflare Worker), `work` and `review` jobs also receive host-side `web_search` and `web_fetch` tools backed by DeepSeek's Search/Fetch APIs (`src/durable/web-tools.ts`). They run in the host/Durable Object process, so `DEEPSEEK_API_KEY` never reaches the agent shell or coding runner.
+- When `DEEPSEEK_API_KEY` and/or `EXA_API_KEY` is configured on the host (Node or Cloudflare Worker), `work` and `review` jobs also receive host-side `web_search` and `web_fetch` tools backed by DeepSeek's Search/Fetch APIs with optional Exa fallback (`src/durable/web-tools.ts`). They run in the host/Durable Object process, so neither API key ever reaches the agent shell or coding runner.
 - PiG, not the agent, commits and pushes.
 - Workflow file changes (`.github/workflows/**`) are reverted before commit unless `work.allow_workflow_changes` is true and the GitHub App has the Workflows permission. The PR body/comment records any reverted files.
 - The PR title/body and commit message come from the agent's structured result when available; PiG falls back to the issue title and final agent message.
@@ -181,7 +181,7 @@ A work request names its write target explicitly. The target is part of the comm
 
 ## 5. Reviews
 
-- The pull request head is checked out read-only. The review agent can read, search (`grep`/`find`), and list files, and write only `.pig/review.json`; it has no shell. When `DEEPSEEK_API_KEY` is configured on the host, it also receives host-side `web_search` and `web_fetch` tools (for verifying dependency release notes or public docs) while keeping the repository read-only.
+- The pull request head is checked out read-only. The review agent can read, search (`grep`/`find`), and list files, and write only `.pig/review.json`; it has no shell. When `DEEPSEEK_API_KEY` and/or `EXA_API_KEY` is configured on the host, it also receives host-side `web_search` and `web_fetch` tools (for verifying dependency release notes or public docs) while keeping the repository read-only.
 - PiG supplies the unified diff, PR metadata, changed-file stats, and an optional inline-comment focus. The agent can inspect surrounding code by reading files.
 - Findings are structured, with file path, line, side (`RIGHT` for new lines, `LEFT` for removed lines), severity (`blocker`, `issue`, `nit`), and Markdown body.
 - Only findings that map to a real line in the diff are posted inline. Others are listed in the review body with a reason.
@@ -189,7 +189,7 @@ A work request names its write target explicitly. The target is part of the comm
 - If GitHub rejects inline comments, PiG retries as a single review body. A review is never partially lost.
 - Default verdict is `COMMENT`. `REQUEST_CHANGES` is only emitted according to `review.request_changes_on` (`blocker`, `any`, or `never`). `APPROVE` is only possible when `review.allow_approve` is true and there are no findings.
 - Reviews are posted against the live head commit. Automatic reviews whose recorded SHA no longer matches are skipped, not posted against stale code.
-- An automatic review that already covers the head commit is not repeated. An explicit request always reviews, because a person asking again at the same commit wants a fresh look rather than a duplicate check.
+- A review that already covers the pull request's current head commit is not repeated (for both automatic and bare explicit requests), unless the earlier review was dismissed or the explicit request supplies a custom focus or inline review-thread context; skipped explicit requests reply with the existing review link instead of running the agent again.
 
 ## 6. Repository configuration
 
@@ -306,11 +306,11 @@ PiG serves two external entry channels from one Cloudflare Worker + Durable Obje
 - Every request between the relay and the Worker/DO (in both directions, including binary media uploads) is signed with HMAC-SHA256 over timestamp, method, path, and raw bytes (`X-PiG-iLink-Timestamp`, `X-PiG-iLink-Signature`) with a 5-minute skew window.
 - `POST /api/ilink/<account>/updates` commits message deduplication (`messageId`), sender allowlist checks, latest `context_token`, per-peer task chaining, and cursor compare-and-swap atomically, then returns `200` immediately without waiting for model execution.
 - By default, only the WeChat account that scanned the QR code (`ownerUserId`) may start model turns. Operators may override this with `PIG_ILINK_ALLOW_USERS` (comma-separated IDs or `*`).
-- Each sender has a continuing `pi-durable` conversation; turns for one sender are chained in message order. `/new` resets the conversation context; `/help` responds without invoking a model.
+- Each sender has a continuing `pi-durable` conversation; turns for one sender are chained in message order. Consecutive normal messages from the same sender—whether arriving in the same update batch, while an earlier turn is still running, or within the durable coalesce window (`PIG_ILINK_COALESCE_MS`, default 1500 ms; `0` disables the debounce delay; bare image/file/video messages wait up to `PIG_ILINK_MEDIA_COALESCE_MS`, default 8000 ms, and wake early via a durable task signal as soon as follow-up text, voice, or a command arrives)—are coalesced into a single turn (combining text and media attachments up to bounded per-turn limits) while keeping individual `messageId` deduplication intact. Control commands (`/new`, `/help`) are never merged with surrounding messages and preserve strict message order; `/new` resets the conversation context and `/help` responds without invoking a model.
 - Replies are formatted to plain text, split into WeChat-sized chunks (respecting both character and 16 KB UTF-8 byte limits), and checkpointed per chunk (`delivered` count + deterministic `clientId`) so retries never duplicate already-sent chunks. `sendmessage` verifies a returned `message_id` (detecting silent holds), retries rejected `context_token`s with a fresher token or tokenless before treating `-14` as an account-wide session expiry, preserves uint64 message IDs as strings, and enforces a trusted WeChat CDN allowlist with bounded manual redirects on media downloads.
 - When iLink returns session-expired (`errcode: -14`), the relay reports `status: "expired"` to the DO and pauses polling until fresh credentials are stored via `npm run ilink:login`.
 - **Cross-channel GitHub dispatch**: when `PIG_ILINK_GITHUB_ACTOR` (or a single login in `PIG_ALLOWED_ACTORS`) is configured and `REPOS` is bound, `IlinkDurableObject` equips the WeChat assistant with idempotent tools (`github_list_jobs`, `github_dispatch_work`, `github_dispatch_review`, `github_cancel_jobs`) that call `RepoDurableObject` directly inside Cloudflare using deterministic dispatch keys (`ilink:<taskId>:<callId>`). `RepoDurableObject` remains the sole authority for GitHub credentials, allowlists, and repository permissions.
-- **Live web tools**: when `DEEPSEEK_API_KEY` is set on the host, `IlinkDurableObject`, `work` jobs, and `review` jobs all share the host-side `web_search` and `web_fetch` tools (`src/durable/web-tools.ts`, re-exported for iLink by `src/ilink/web-tools.ts`) calling DeepSeek's official `/v1/tools/search` and `/v1/tools/fetch` APIs directly over HTTPS.
+- **Live web tools**: when `DEEPSEEK_API_KEY` and/or `EXA_API_KEY` is set on the host, `IlinkDurableObject`, `work` jobs, and `review` jobs all share the host-side `web_search` and `web_fetch` tools (`src/durable/web-tools.ts`, re-exported for iLink by `src/ilink/web-tools.ts`) calling DeepSeek's official `/v1/tools/search` and `/v1/tools/fetch` APIs with optional Exa fallback (`/search` and `/contents`) directly over HTTPS.
 - **Authenticated Dispatch & Read API**: `POST /api/dispatch`, `GET /api/capabilities`, `GET /api/jobs`, and `GET /api/ilink/<account>/turns` remain available behind `PIG_ADMIN_TOKEN`. Dispatch is at-least-once and deduplicated by `dispatchKey` at admission.
 
 ## 9. Limits and non-goals (v1)

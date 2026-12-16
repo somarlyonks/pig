@@ -286,17 +286,69 @@ async function findExistingReview(
 	headSha: string,
 ): Promise<{ url: string; state: string } | null> {
 	const botLogin = `${context.appSlug}[bot]`.toLowerCase();
-	const { data: reviews } = await context.octokit.pulls.listReviews({
-		owner: context.repoInfo.owner,
-		repo: context.repoInfo.name,
-		pull_number: pullNumber,
-		per_page: 100,
-	});
-	const match = reviews.find(
-		(review) =>
-			review.user?.login?.toLowerCase() === botLogin && review.commit_id === headSha,
-	);
-	return match ? { url: match.html_url, state: match.state } : null;
+	for (let page = 1; page <= 5; page += 1) {
+		const { data: reviews } = await context.octokit.pulls.listReviews({
+			owner: context.repoInfo.owner,
+			repo: context.repoInfo.name,
+			pull_number: pullNumber,
+			per_page: 100,
+			page,
+		});
+		const match = reviews.find(
+			(review) =>
+				review.user?.login?.toLowerCase() === botLogin &&
+				review.commit_id === headSha &&
+				review.state !== "DISMISSED" &&
+				review.state !== "PENDING",
+		);
+		if (match) return { url: match.html_url, state: match.state };
+		if (reviews.length < 100) break;
+	}
+	return null;
+}
+
+async function reactAutoReviewStarted(
+	context: CodingJobContext,
+	pullNumber: number,
+): Promise<number | null> {
+	if (typeof context.octokit.reactions?.createForIssue !== "function") return null;
+	try {
+		const { data } = await context.octokit.reactions.createForIssue({
+			owner: context.repoInfo.owner,
+			repo: context.repoInfo.name,
+			issue_number: pullNumber,
+			content: "eyes",
+		});
+		return typeof data?.id === "number" ? data.id : null;
+	} catch (error) {
+		context.logger.warn("Could not add eyes reaction for automatic review", {
+			pullNumber,
+			error,
+		});
+		return null;
+	}
+}
+
+async function removeAutoReviewReaction(
+	context: CodingJobContext,
+	pullNumber: number,
+	reactionId: number,
+): Promise<void> {
+	if (typeof context.octokit.reactions?.deleteForIssue !== "function") return;
+	try {
+		await context.octokit.reactions.deleteForIssue({
+			owner: context.repoInfo.owner,
+			repo: context.repoInfo.name,
+			issue_number: pullNumber,
+			reaction_id: reactionId,
+		});
+	} catch (error) {
+		context.logger.warn("Could not remove eyes reaction after automatic review", {
+			pullNumber,
+			reactionId,
+			error,
+		});
+	}
 }
 
 function checkpointFrom(checkpoint: unknown): { reviewUrl: string; headSha: string; summary: string; event: string; findings: number } | null {
@@ -357,14 +409,15 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 		};
 	}
 
-	// An explicit request always reviews: a person asking again at the same commit
-	// wants a fresh look, while an automatic review is a duplicate of the one the
-	// previous event already produced.
-	const existingReview = request.auto
-		? await findExistingReview(context, pullRequest.number, pullRequest.head.sha)
-		: null;
+	// Skip re-reviewing a commit PiG already reviewed unless the user supplied an
+	// explicit focus or inline review-thread context asking for a targeted look.
+	const hasExtraFocus = Boolean(request.focus?.trim() || request.trigger.reviewComment);
+	const existingReview = hasExtraFocus
+		? null
+		: await findExistingReview(context, pullRequest.number, pullRequest.head.sha);
 	if (existingReview) {
-		const summary = `PiG already reviewed commit ${pullRequest.head.sha.slice(0, 10)}.`;
+		const shortSha = pullRequest.head.sha.slice(0, 10);
+		const summary = `PiG already reviewed commit ${shortSha}.`;
 		await context.setCheckpoint({
 			reviewUrl: existingReview.url,
 			headSha: pullRequest.head.sha,
@@ -375,7 +428,9 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 			pullNumber: pullRequest.number,
 		});
 		return {
-			comment: request.auto ? null : `PiG already posted this review: ${existingReview.url}`,
+			comment: request.auto
+				? null
+				: `PiG already reviewed commit \`${shortSha}\`: ${existingReview.url}`,
 			summary,
 			result: {
 				reviewUrl: existingReview.url,
@@ -386,6 +441,32 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 			},
 		};
 	}
+
+	const reactionId = request.auto
+		? await reactAutoReviewStarted(context, pullRequest.number)
+		: null;
+	try {
+		return await executeReview(context, request, pullRequest);
+	} finally {
+		if (reactionId !== null) {
+			await removeAutoReviewReaction(context, pullRequest.number, reactionId);
+		}
+	}
+}
+
+async function executeReview(
+	context: CodingJobContext,
+	request: ReviewJobRequest,
+	pullRequest: {
+		number: number;
+		title: string;
+		body: string | null;
+		user: { login: string } | null;
+		base: { ref: string };
+		head: { sha: string; ref: string };
+	},
+): Promise<JobOutcome> {
+	const { owner, name: repo } = context.repoInfo;
 
 	const diffResponse = await context.octokit.request(
 		"GET /repos/{owner}/{repo}/pulls/{pull_number}",
