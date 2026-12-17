@@ -9,11 +9,12 @@ Read `references/protocol.md` before changing the runner API or remote tools.
 
 ## Runner transports
 
-`src/runner/operations.ts` holds the single implementation; `server.ts` (inbound) and `session.ts` (outbound) are thin transports over it.
+`src/runner/operations.ts` and `src/runner/brief-runtime.ts` hold the single implementation; `server.ts` (inbound) and `session.ts` (outbound) are thin transports over them.
 
-- inbound: `POST /workspaces`, `POST /workspaces/:id/:op`; needs a reachable HTTPS endpoint.
+- inbound: `POST /briefs`, `POST /briefs/:id/cancel`, `POST /workspaces`, `POST /workspaces/:id/:op`; needs a reachable HTTPS endpoint.
 - outbound: the runner connects one Hibernating WebSocket per repository (`GET /api/runner/connect?repo=...` with `Authorization: Bearer <token>`) and answers `POST /api/runner/complete`. The Worker routes by `repo` to the repository's Durable Object, because a DO has no address of its own. No listening port, so no tunnel.
-- `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` keep one call in flight; a call nobody answers fails the attempt, which retries with a fresh checkout.
+- Model proxy: `POST /api/runner/model-proxy/<provider>/*` authenticates `PIG_RUNNER_TOKEN`, injects the Worker's real upstream provider/gateway key, and streams SSE/JSON responses back so the runner holds zero model provider keys.
+- `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` persist pending calls in `RunnerCallQueueDoc` (`pig.runner-calls`) so parallel commit-group sub-briefs and cancellations can run concurrently while preserving at-most-once dispatch across DO restarts.
 - The call is recorded before the hand-off with a delivery time. A call already handed out is never dispatched again; an instance that inherits one drops it and logs the unknown outcome.
 - `RepoDurableObject` uses `ctx.acceptWebSocket(server, ["runner"])` and `ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"))` so idle outbound runners let the DO hibernate at zero duration cost; `onCallPersisted` pushes new calls immediately over the open socket. Legacy `POST /api/runner/poll` remains supported for rolling upgrades.
 - The runner retries `POST /runner/complete` and never re-runs an operation whose report was lost.
@@ -93,8 +94,11 @@ Trusted Node service, `npm run runner` or `node dist/runner/main.js`.
 
 Required:
 - `PIG_RUNNER_TOKEN` (caller auth)
-- `PIG_RUNNER_WORKSPACE_ROOT` (persistent volume; default `./data/runner`)
-- `PIG_RUNNER_PORT` (default 8790)
+- `PIG_RUNNER_WORKSPACE_ROOT` (persistent volume or host dir; default `./data/runner`)
+- `PIG_RUNNER_PORT` (default 8790, inbound mode)
+- `PIG_RUNNER_MODEL_PROXY_URL` (or `PIG_RUNNER_URL`) for inbound runners executing model briefs through the Worker proxy
+- Optional `PIG_RUNNER_MAX_BRIEFS` (default `4`) to cap concurrent microVMs/briefs on the host
+- Optional `PIG_RUNNER_SANDBOX=apple-container` + `PIG_RUNNER_SANDBOX_IMAGE=pig-runner:latest` for per-brief microVM sandboxing (offline `--network none` `:ro` microVM for review `bash`; ephemeral `:rw` microVM for work `bash` keeping default container networking for build/install tools with zero secrets; host file tools strictly checkout-bounded via `isPathInsideCheckout`)
 - `GET /healthz` is unauthenticated; all other requests require `Authorization: Bearer <token>`.
 
 Runner workspace key = **repo hex + task ID** (`RemoteJobWorkspace.id`). Never task ID alone; task IDs repeat across repository DOs. Marker reuse is by attempt/ref/branch. New attempt resets checkout.
