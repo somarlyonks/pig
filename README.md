@@ -242,9 +242,9 @@ docker run -d --name pig-runner \
   pig-github-app node dist/runner/main.js
 ```
 
-That is the **inbound** transport: the runner listens and PiG calls it, so it needs a reachable HTTPS endpoint.
+That is the **inbound** transport: the runner listens for briefs and PiG calls it, so it needs a reachable HTTPS endpoint.
 
-The alternative is an **outbound** runner, which opens no port at all and needs no tunnel: it polls PiG, executes the operation, and posts the result back. Nothing can connect to the machine, so there is no endpoint to scan or brute-force.
+The alternative is an **outbound** runner, which opens no port at all and needs no tunnel: it connects to PiG over one WebSocket per repository, executes a pushed brief, and posts the result back. Nothing can connect to the machine, so there is no endpoint to scan or brute-force.
 
 ```bash
 PIG_RUNNER_TRANSPORT=outbound \
@@ -525,10 +525,10 @@ Layout:
 
 ```
 src/
-  durable/      pi-durable app: Harness, job/orchestration tasks, admission, docs, models, tools, remote workspace/tools
+  durable/      pi-durable app: Harness, job/orchestration tasks, admission, docs, models, brief runners (local/remote)
   cloudflare/   Worker + per-repository Durable Object host, alarms, WebCrypto webhook verification
   runner/       trusted remote coding runner for Cloudflare full mode
-  jobs/         GitHub job handlers (work, review, control) and contracts
+  jobs/         GitHub job handlers (work, review, control), the brief port, and contracts
   github/       App auth, repository metadata, .pig.yml loading
   webhooks/     signature verification, command parsing, webhook planning, repository extraction
   diff.ts       unified diff indexing and inline-line validation

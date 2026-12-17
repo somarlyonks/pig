@@ -5,12 +5,7 @@ import {
 	RunnerBriefRuntime,
 	type RunnerBriefExecutorHandle,
 } from "./brief-runtime.ts";
-import {
-	RunnerError,
-	createWorkspace,
-	executeOperation,
-	type RunnerConfig,
-} from "./operations.ts";
+import { RunnerError, type RunnerConfig } from "./config.ts";
 
 export interface RunnerServerConfig extends RunnerConfig {
 	port: number;
@@ -157,20 +152,7 @@ export function startRunnerServer(config: RunnerServerConfig): Promise<RunningRu
 				);
 				return;
 			}
-			if (url.pathname === "/workspaces") {
-				sendJson(response, 200, await createWorkspace(config, body));
-				return;
-			}
-			const match = /^\/workspaces\/([^/]+)\/([a-z-]+)$/.exec(url.pathname);
-			if (!match?.[1] || !match[2]) {
-				sendJson(response, 404, { error: "not found" });
-				return;
-			}
-			sendJson(
-				response,
-				200,
-				await executeOperation(config, decodeURIComponent(match[1]), match[2], body),
-			);
+			sendJson(response, 404, { error: "not found" });
 		})().catch((error) => {
 			if (response.headersSent) {
 				response.destroy();

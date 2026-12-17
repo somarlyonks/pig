@@ -65,7 +65,7 @@ import {
 } from "../git.ts";
 import type { Logger } from "../logger.ts";
 import { createSecretMaskingHook, SecretMasker, collectSecretsFromEnv } from "../secrets.ts";
-import { RunnerError } from "./operations.ts";
+import { RunnerError } from "./config.ts";
 import {
 	resolveSandboxProviderFromEnv,
 	type BriefSandbox,

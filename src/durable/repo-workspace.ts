@@ -1,5 +1,5 @@
-import { readFileSync, rmSync } from "node:fs";
-import { resolve, sep } from "node:path";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
 import { isSafeRepositoryPath } from "../diff.ts";
 import {
 	commitAll,
@@ -60,6 +60,12 @@ export class RepoWorkspace implements WorkArtifactWorkspace {
 
 	async resetSoftTo(sha: string): Promise<void> {
 		await resetSoftTo(this.repoDir, sha, this.signal);
+	}
+
+	async writeFile(path: string, content: string | Uint8Array): Promise<void> {
+		const absolute = resolveCheckoutPath(this.repoDir, path);
+		mkdirSync(dirname(absolute), { recursive: true });
+		writeFileSync(absolute, content);
 	}
 
 	async readTextFile(path: string): Promise<string | null> {

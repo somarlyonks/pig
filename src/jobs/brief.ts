@@ -22,7 +22,7 @@ import type {
 	WorkBriefRequest,
 	WorkBriefResult,
 } from "../durable/runner-brief.ts";
-import type { RunnerTransport } from "../durable/remote-runner.ts";
+import type { RunnerBriefTransport } from "../durable/remote-runner.ts";
 import type { AgentRunOptions, AgentRunResult } from "./context.ts";
 
 /**
@@ -111,8 +111,10 @@ export interface BriefRunnerOptions {
 	thinking: ModelThinkingLevel | null;
 	/** Per-kind agent instructions, so every host shares one definition. */
 	instructions: { work: string; review: string };
-	toolExtensions: { work: Extension; review: Extension };
-	workspace: JobWorkspace;
+	/** Coding tools; required only by a host that runs briefs in-process. */
+	toolExtensions?: { work: Extension; review: Extension };
+	/** The job checkout; required only by a host that runs briefs in-process. */
+	workspace: JobWorkspace | null;
 	context: Context;
 	remoteUrl: string;
 	getGitToken(): Promise<string>;
@@ -127,7 +129,7 @@ export interface BriefRunnerOptions {
 	 */
 	runAgent?(options: AgentRunOptions): Promise<AgentRunResult>;
 	/** Present only on hosts that execute briefs elsewhere. */
-	transport?: RunnerTransport;
+	transport?: RunnerBriefTransport;
 }
 
 export type BriefRunnerFactory = (options: BriefRunnerOptions) => BriefRunner;

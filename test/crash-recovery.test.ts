@@ -543,7 +543,6 @@ test("outbound runner crash after claim never dispatches the delivered call agai
 			stored = {
 				callId: call.id,
 				operation: call.operation,
-				workspaceId: call.workspaceId,
 				args: call.args as never,
 				createdAt: 1_700_000_000_000,
 				deliveredAt: null,
@@ -565,7 +564,7 @@ test("outbound runner crash after claim never dispatches the delivered call agai
 		},
 	});
 
-	const pending = bridge.call("push", { branch: "pig/1" }, "ws-1");
+	const pending = bridge.call("run-brief", { briefId: "job-1:a1" });
 	// Prevent unhandled rejection when the simulated DO drops the waiter.
 	pending.catch(() => {});
 
@@ -574,7 +573,7 @@ test("outbound runner crash after claim never dispatches the delivered call agai
 	// The durable slot recorded deliveredAt before the crash:
 	assert.deepEqual(staleCall(stored), {
 		callId: stored!.callId,
-		operation: "push",
+		operation: "run-brief",
 		delivered: true,
 	});
 	// A second poll MUST NOT re-dispatch the already-delivered call.

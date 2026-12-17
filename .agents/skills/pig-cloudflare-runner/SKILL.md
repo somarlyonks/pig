@@ -11,7 +11,7 @@ Read `references/protocol.md` before changing the runner API or remote tools.
 
 `src/runner/operations.ts` and `src/runner/brief-runtime.ts` hold the single implementation; `server.ts` (inbound) and `session.ts` (outbound) are thin transports over them.
 
-- inbound: `POST /briefs`, `POST /briefs/:id/cancel`, `POST /workspaces`, `POST /workspaces/:id/:op`; needs a reachable HTTPS endpoint.
+- inbound: `POST /briefs`, `POST /briefs/:id/cancel`; needs a reachable HTTPS endpoint.
 - outbound: the runner connects one Hibernating WebSocket per repository (`GET /api/runner/connect?repo=...` with `Authorization: Bearer <token>`) and answers `POST /api/runner/complete`. The Worker routes by `repo` to the repository's Durable Object, because a DO has no address of its own. No listening port, so no tunnel.
 - Model proxy: `POST /api/runner/model-proxy/<provider>/*` authenticates `PIG_RUNNER_TOKEN`, injects the Worker's real upstream provider/gateway key, and streams SSE/JSON responses back so the runner holds zero model provider keys.
 - `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` persist pending calls in `RunnerCallQueueDoc` (`pig.runner-calls`) so parallel commit-group sub-briefs and cancellations can run concurrently while preserving at-most-once dispatch across DO restarts.
@@ -44,12 +44,11 @@ If only one runner setting is present, initialization throws. Enabling/disabling
 - `src/durable/cloudflare-coding-runtime.ts` — full runtime.
 - `src/durable/orchestration-runtime.ts` — no-runner runtime.
 - `src/durable/alarm.ts` — `nextAlarmForTasks`.
-- `src/runner/server.ts` — HTTP runner and workspace operations.
+- `src/runner/server.ts` — inbound HTTP transport for briefs.
 - `src/runner/main.ts` — runner process startup.
 - `src/durable/remote-runner.ts` — client used by the DO.
-- `src/durable/remote-workspace.ts` — `JobWorkspace` over HTTP.
-- `src/durable/remote-tools.ts` — remote read/list/write/edit/bash tools.
-- `src/durable/agent-workspace-doc.ts` — conversation → runner workspace binding.
+- `src/runner/config.ts` — `RunnerConfig` and `RunnerError`.
+- `src/durable/repo-workspace.ts` — Git operations over an existing runner checkout.
 
 ## DO lifecycle
 
@@ -78,20 +77,14 @@ constructor(ctx, env) {
 
 `createCloudflareCodingRuntime`:
 - `models = createModels()` (`pi-ai`), provider keys from Worker secrets/process.env.
-- registry installs `createRemoteWorkTools(runner)` and `createRemoteReviewTools(runner)`.
 - `createJobTask` gets:
-  - `workspaceFactory` → `new RemoteJobWorkspace({ ...options, client, remoteUrl })`
-  - `toolExtensions` → remote work/review tools
   - `briefRunnerFactory` → `createRemoteBriefRunner` (`src/durable/remote-brief.ts`), which forwards the brief over the transport and exposes `planReviewSplit`/`synthesizeReview` on the DO side
+  - no `workspaceFactory` and no `toolExtensions`: the DO runs no conversation, so it installs no coding tools
   - `runnerTransport` → the transport, used for `cancelBrief` and at-most-once dispatch
   - list/cancel using `JOB_TASK_NAME`
-- Brief mode is the only coding path in full mode: the DO builds the prompt, plan, and checkpoint, the runner runs the agent loop and returns `WorkBriefResult`/`ReviewBriefResult`. `RemoteJobWorkspace` and the remote tools remain for the workspace/tool protocol but the brief never calls them.
+- Briefs are the only coding path in full mode: the DO builds the prompt, plan, and checkpoint, the runner runs the agent loop and returns `WorkBriefResult`/`ReviewBriefResult`. There is no workspace or tool RPC protocol between them.
 - The in-process equivalent (Node host) is `src/durable/local-brief.ts`. Never import it from `src/cloudflare/`; the Worker must not bundle `src/durable/agent.ts` callers or `src/git.ts`.
 - The runner does not re-implement post-agent Git policy: when a work conversation finishes it builds a `RepoWorkspace` (`src/durable/repo-workspace.ts`) and calls `collectWorkResult` (`src/jobs/work-artifact.ts`), the same sequence the Node host runs. Await that call inside `executeWorkBrief`'s `try`; the `finally` deletes the brief checkout.
-- no `env`; remote tools never use `NodeExecutionEnv`.
-- Agent conversation `init` writes `AgentWorkspaceDoc`; tools read it.
-
-Review remote tools: read/list/write only; write guard accepts only `.pig/review.json`. Work tools: read/list/write/edit/bash.
 
 ## Runner
 
@@ -106,7 +99,7 @@ Required:
 - Optional `PIG_RUNNER_SANDBOX=apple-container` + `PIG_RUNNER_SANDBOX_IMAGE=pig-runner:latest` for per-brief microVM sandboxing (offline `--network none` `:ro` microVM for review `bash`; ephemeral `:rw` microVM for work `bash` keeping default container networking for build/install tools with zero secrets; host file tools strictly checkout-bounded via `isPathInsideCheckout`)
 - `GET /healthz` is unauthenticated; all other requests require `Authorization: Bearer <token>`.
 
-Runner workspace key = **repo hex + task ID** (`RemoteJobWorkspace.id`). Never task ID alone; task IDs repeat across repository DOs. Marker reuse is by attempt/ref/branch. New attempt resets checkout.
+Runner checkout key = **the brief id** (`<jobId>:a<attempt>[:g<n>][:r1]`), sanitized into a directory under `PIG_RUNNER_WORKSPACE_ROOT`. The checkout is per brief, removed when the brief settles, and rebuilt from the mirror on every attempt.
 
 Runner security:
 - path validation inside the checkout (`isSafeRepositoryPath` + prefix check)

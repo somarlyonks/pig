@@ -43,7 +43,7 @@ import type { RepoConfig } from "../repo-config.ts";
 import { ModelResolutionError, resolveModel } from "./models.ts";
 import { resolveIntentForJob } from "./intent-step.ts";
 import { JobDoc, RepoDoc, appendEvent, type JobDocValue } from "./docs.ts";
-import type { RunnerTransport } from "./remote-runner.ts";
+import type { RunnerBriefTransport } from "./remote-runner.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
 import type { JobCrashHooks } from "./crash-hooks.ts";
 import {
@@ -80,12 +80,13 @@ export interface JobTaskDeps {
 	harness: Harness;
 	listJobs(repo: string, limit: number): Promise<JobSummary[]>;
 	cancelRepoJobs(repo: string, exceptTaskId: TaskId): Promise<{ cancelled: number; running: number }>;
-	workspaceFactory: WorkspaceFactory;
-	toolExtensions: { work: Extension; review: Extension };
+	/** Present on hosts that run short briefs in-process (the Node host). */
+	workspaceFactory?: WorkspaceFactory;
+	toolExtensions?: { work: Extension; review: Extension };
 	/** Builds the host's single coding execution path (in-process or remote). */
 	briefRunnerFactory: BriefRunnerFactory;
 	/** Present when briefs execute on a remote runner rather than in this process. */
-	runnerTransport?: RunnerTransport;
+	runnerTransport?: RunnerBriefTransport;
 	remoteUrlForRepo?: (repo: string) => string;
 	decisionFetch?: typeof globalThis.fetch;
 	crashHooks?: JobCrashHooks;
@@ -363,7 +364,7 @@ function buildBriefRunner(
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
 	prepared: PreparedJob,
-	workspace: JobWorkspace,
+	workspace: JobWorkspace | null,
 	base: OrchestrationContext,
 ): BriefRunner | null {
 	const model = prepared.resolvedModel;
@@ -392,7 +393,7 @@ function buildBriefRunner(
 			work: jobInstructions("work", hasWebTools && !transportMode),
 			review: jobInstructions("review", hasWebTools && !transportMode),
 		},
-		toolExtensions: deps.toolExtensions,
+		...(deps.toolExtensions ? { toolExtensions: deps.toolExtensions } : {}),
 		workspace,
 		context,
 		remoteUrl:
@@ -442,7 +443,7 @@ function buildCodingContext(
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
 	prepared: PreparedJob,
-	workspace: JobWorkspace,
+	workspace: JobWorkspace | null,
 ): CodingJobContext {
 	const brief = buildBriefRunner(
 		deps,
@@ -479,9 +480,6 @@ async function runHandler(
 	const base = buildBaseContext(deps, task, runtime, context, prepared, progress, request);
 	if (request.kind === "control") {
 		return runControlJob(base);
-	}
-	if (!workspace) {
-		throw new Error("Coding workspace is not available.");
 	}
 	const coding = buildCodingContext(
 		base,
@@ -564,18 +562,14 @@ async function handleFailure(
 			outcome: { status: "failed", error: { message } },
 		};
 	}, context);
-	await cleanupJobWorkspace(workspace, deps.logger, Boolean(deps.runnerTransport?.runBrief));
+	await cleanupJobWorkspace(workspace, deps.logger);
 }
 
 async function cleanupJobWorkspace(
 	workspace: JobWorkspace | null,
 	logger: Logger,
-	briefMode: boolean,
 ): Promise<void> {
 	if (!workspace) return;
-	// Brief-mode runs clean up their own isolated checkout inside the runner and
-	// never call `workspace.prepareCheckout()`, so skip the redundant remote RPC.
-	if (briefMode && workspace.mode === "remote" && workspace.repoPath === null) return;
 	try {
 		await workspace.cleanup();
 	} catch (error) {
@@ -708,7 +702,7 @@ async function runPhase(
 				}, context);
 			}
 		}
-		if (request.kind === "work" || request.kind === "review") {
+		if ((request.kind === "work" || request.kind === "review") && deps.workspaceFactory) {
 			workspace = await deps.workspaceFactory({
 				config: deps.config,
 				input: task.input,
@@ -756,7 +750,7 @@ async function runPhase(
 			repo: task.input.repo,
 			summary: outcome.summary,
 		});
-		await cleanupJobWorkspace(workspace, deps.logger, Boolean(deps.runnerTransport?.runBrief));
+		await cleanupJobWorkspace(workspace, deps.logger);
 	} catch (error) {
 		if (runtime.signal.aborted) {
 			return;
@@ -814,7 +808,7 @@ async function abortPhase(
 				candidates.map((briefId) => deps.runnerTransport!.cancelBrief!(briefId)),
 			);
 		}
-		if (!deps.runnerTransport?.runBrief) {
+		if (!deps.runnerTransport?.runBrief && deps.workspaceFactory) {
 			try {
 				const workspace = await deps.workspaceFactory({
 					config: deps.config,

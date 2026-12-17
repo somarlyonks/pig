@@ -676,7 +676,6 @@ test("end-to-end brief review and work jobs run over multi-slot outbound RunnerB
 			queueDoc.calls[call.id] = {
 				callId: call.id,
 				operation: call.operation,
-				workspaceId: call.workspaceId,
 				args: JSON.parse(JSON.stringify(call.args)),
 				createdAt: Date.now(),
 				deliveredAt: null,

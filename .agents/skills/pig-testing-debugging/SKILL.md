@@ -51,13 +51,13 @@ npm run smoke -- owner/name <issue-or-pr> [--work] [--actor=login]
 - Use `MemoryStorage` for the Harness.
 - Use `createModels()` + `fauxProvider({ models: [{ id: "faux-1" }] })` and `faux.setResponses([...])`.
 - For tools, set `env: ({ cwd }) => new NodeExecutionEnv({ cwd })` on the Harness; local tools need it.
-- For remote tools, no env; start `startRunnerServer({ port: 0, token, workspaceRoot })` and use `RemoteRunnerClient`.
+- For a remote brief, open `RunnerBriefRuntime.open({ workspaceRoot, token, models })` and call `runBrief`; that is the runner side without a transport.
 - Use a local bare repo as remote; `runGit(["clone","--bare",work,bare])`; create `refs/pull/N/head` for review checkouts.
 - Fake GitHub by casting an object to `Octokit`; implement only used endpoints.
 - `settled.answer` is an EntryId; tests read entries if needed.
 - `TaskId`/`ConversationId` are numbers; cast `Number(id) as never` in tests if types complain.
 - For admission tests, a probe task can stand in for the real task; admission is generic over the task type.
-- For remote job tests, `RemoteJobWorkspace` needs `client` and `remoteUrl`; the job task needs `workspaceFactory` and `toolExtensions`.
+- For job-task tests that run briefs in-process, pass `briefRunnerFactory: createLocalBriefRunner`; `workspaceFactory` and `toolExtensions` are what the local brief runner needs, and are optional for a host that only forwards briefs.
 
 ## Cloudflare verification
 
@@ -66,8 +66,8 @@ npm run smoke -- owner/name <issue-or-pr> [--work] [--actor=login]
 3. Inspect `dist-cloudflare/worker.js` for `prepareRepository`, `child_process`, `NodeExecutionEnv`, `local-workspace` — must be absent. `pi-ai` may contain a dynamic `node:fs` import; that is acceptable under `nodejs_compat`.
 4. Optional local workerd smoke:
    - generate a throwaway RSA key
-   - `.dev.vars` with fake app id, key (`\n` escaped), webhook secret, admin token, `PIG_RUNNER_URL`, `PIG_RUNNER_TOKEN`
-   - start runner on 8790
+   - `.dev.vars` with fake app id, key (`\n` escaped), webhook secret, admin token, `PIG_RUNNER_TOKEN`
+   - start the runner with `PIG_RUNNER_URL=http://127.0.0.1:8787` and the same token
    - `npx wrangler dev --port <port> --ip 127.0.0.1`
    - sign an `issue_comment` body with `openssl dgst -sha256 -hmac <secret>`
    - POST to `/api/github/webhooks`, then `GET /api/jobs?repo=...` with admin token

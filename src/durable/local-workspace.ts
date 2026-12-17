@@ -1,19 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { ConversationId, Tx } from "@earendil-works/pi-durable";
-import {
-	commitAll,
-	headCommit,
-	listChangedPaths,
-	prepareRepository,
-	pushBranch,
-	repositoryUrl,
-	resetSoftTo,
-	resetLocalGitConfig,
-	revertWorkflowChanges,
-	withGitAskpass,
-} from "../git.ts";
-import { resolveCheckoutPath } from "./repo-workspace.ts";
+import { headCommit, prepareRepository, repositoryUrl, withGitAskpass } from "../git.ts";
+import { RepoWorkspace } from "./repo-workspace.ts";
 import type {
 	Checkout,
 	CheckoutRequest,
@@ -54,11 +43,10 @@ export interface LocalWorkspaceOptions extends WorkspaceCreateOptions {
 }
 
 export class LocalJobWorkspace implements JobWorkspace {
-	readonly mode = "local" as const;
 	readonly id: string;
-	repoPath: string | null = null;
 	private readonly fullName: string;
 	private readonly attempt: number;
+	private readonly checkout: RepoWorkspace;
 	private readonly signal: AbortSignal;
 	private readonly getGitToken: () => Promise<string>;
 	private readonly remoteUrl: string;
@@ -76,6 +64,15 @@ export class LocalJobWorkspace implements JobWorkspace {
 			repositoryUrl(options.input.repo);
 		this.workspaceDir = join(options.config.workspaceRoot, this.id);
 		this.repoDir = join(this.workspaceDir, "repo");
+		// One implementation of commit/revert/push, shared with the runner, so the
+		// work rules cannot drift between the two checkouts.
+		this.checkout = new RepoWorkspace({
+			repoDir: this.repoDir,
+			fullName: this.fullName,
+			remoteUrl: this.remoteUrl,
+			signal: this.signal,
+			getGitToken: this.getGitToken,
+		});
 	}
 
 	async prepareCheckout(request: CheckoutRequest): Promise<Checkout> {
@@ -88,7 +85,6 @@ export class LocalJobWorkspace implements JobWorkspace {
 			marker.localBranch === localBranch &&
 			existsSync(join(this.repoDir, ".git"));
 		if (reusable) {
-			this.repoPath = this.repoDir;
 			return { repoDir: this.repoDir, baseSha: marker.baseSha };
 		}
 
@@ -122,71 +118,47 @@ export class LocalJobWorkspace implements JobWorkspace {
 			),
 			"utf8",
 		);
-		this.repoPath = this.repoDir;
 		return { repoDir: this.repoDir, baseSha };
 	}
 
-	async headCommit(): Promise<string> {
-		return headCommit(this.repoDir, this.signal);
+	headCommit(): Promise<string> {
+		return this.checkout.headCommit();
 	}
 
-	async resetSoftTo(sha: string): Promise<void> {
-		await resetSoftTo(this.repoDir, sha, this.signal);
+	resetSoftTo(sha: string): Promise<void> {
+		return this.checkout.resetSoftTo(sha);
 	}
 
-	async writeFile(path: string, content: string | Uint8Array): Promise<void> {
-		const absolute = resolveCheckoutPath(this.repoDir, path);
-		mkdirSync(dirname(absolute), { recursive: true });
-		writeFileSync(absolute, content);
+	writeFile(path: string, content: string | Uint8Array): Promise<void> {
+		return this.checkout.writeFile(path, content);
 	}
 
-	async readTextFile(path: string): Promise<string | null> {
-		const absolute = resolveCheckoutPath(this.repoDir, path);
-		try {
-			return readFileSync(absolute, "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-			throw error;
-		}
+	readTextFile(path: string): Promise<string | null> {
+		return this.checkout.readTextFile(path);
 	}
 
-	async removePath(path: string): Promise<void> {
-		rmSync(resolveCheckoutPath(this.repoDir, path), { recursive: true, force: true });
+	removePath(path: string): Promise<void> {
+		return this.checkout.removePath(path);
 	}
 
-	async listChangedPaths(): Promise<string[]> {
-		return listChangedPaths(this.repoDir, this.signal);
+	listChangedPaths(): Promise<string[]> {
+		return this.checkout.listChangedPaths();
 	}
 
-	async revertWorkflowChanges(paths: string[]): Promise<{ reverted: string[] }> {
-		return revertWorkflowChanges(this.repoDir, paths, this.signal);
+	revertWorkflowChanges(paths: string[]): Promise<{ reverted: string[] }> {
+		return this.checkout.revertWorkflowChanges(paths);
 	}
 
-	async commitAll(options: CommitOptions): Promise<string | null> {
-		return commitAll({
-			cwd: this.repoDir,
-			message: options.message,
-			name: options.name,
-			email: options.email,
-			signal: this.signal,
-		});
+	commitAll(options: CommitOptions): Promise<string | null> {
+		return this.checkout.commitAll(options);
 	}
 
-	async pushBranch(options: PushOptions): Promise<void> {
-		await withGitAskpass(async (askpassPath) => {
-			await pushBranch({
-				cwd: this.repoDir,
-				branch: options.branch,
-				force: options.force,
-				remoteUrl: this.remoteUrl,
-				auth: { token: await this.getGitToken(), askpassPath },
-				signal: this.signal,
-			});
-		});
+	pushBranch(options: PushOptions): Promise<void> {
+		return this.checkout.pushBranch(options);
 	}
 
-	async resetConfig(): Promise<void> {
-		resetLocalGitConfig(this.repoDir, this.fullName);
+	resetConfig(): Promise<void> {
+		return this.checkout.resetConfig();
 	}
 
 	async initConversation(_tx: Tx, _conversationId: ConversationId): Promise<void> {

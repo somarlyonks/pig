@@ -15,6 +15,7 @@ import type {
 } from "../jobs/brief.ts";
 import type { AgentRunResult } from "../jobs/context.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
+import type { JobWorkspace } from "./workspace.ts";
 import { runDurableAgent } from "./agent.ts";
 import {
 	serializeBriefModel,
@@ -69,10 +70,19 @@ export class LocalBriefRunner implements BriefRunner {
 	readonly workInstructions: string;
 	readonly reviewDiff = "checkout-file" as const;
 	private readonly options: BriefRunnerOptions;
+	private readonly workspace: JobWorkspace;
+	private readonly toolExtensions: NonNullable<BriefRunnerOptions["toolExtensions"]>;
 	private prepared: { repoDir: string; diffIndex: DiffIndex } | null = null;
 
 	constructor(options: BriefRunnerOptions) {
+		if (!options.workspace || !options.toolExtensions) {
+			throw new Error(
+				"The in-process brief runner needs the job workspace and its tool extensions.",
+			);
+		}
 		this.options = options;
+		this.workspace = options.workspace;
+		this.toolExtensions = options.toolExtensions;
 		this.remoteUrl = options.remoteUrl;
 		this.model = serializeBriefModel(options.model, options.thinking);
 		this.reviewInstructions = options.instructions.review;
@@ -90,7 +100,7 @@ export class LocalBriefRunner implements BriefRunner {
 			return { status: "diff_too_large" };
 		}
 		const diffForPrompt = truncateDiff(diffText, MAX_DIFF_PROMPT_BYTES);
-		const { repoDir } = await options.workspace.prepareCheckout({
+		const { repoDir } = await this.workspace.prepareCheckout({
 			ref: `pull/${input.prNumber}/head`,
 			detached: true,
 			depth: 10,
@@ -98,8 +108,8 @@ export class LocalBriefRunner implements BriefRunner {
 		const diffNote = diffForPrompt.truncated
 			? "\n\n... diff truncated for prompt size. Read the changed files for the remainder.\n"
 			: "\n";
-		await options.workspace.writeFile(".pig/context/pr.diff", diffForPrompt.text + diffNote);
-		await options.workspace.writeFile(
+		await this.workspace.writeFile(".pig/context/pr.diff", diffForPrompt.text + diffNote);
+		await this.workspace.writeFile(
 			".pig/context/pr.json",
 			JSON.stringify(
 				{
@@ -147,7 +157,7 @@ export class LocalBriefRunner implements BriefRunner {
 				};
 			}
 			const review: ReviewResult | null =
-				parseReviewContent(await this.options.workspace.readTextFile(".pig/review.json")) ??
+				parseReviewContent(await this.workspace.readTextFile(".pig/review.json")) ??
 				parseReviewRecord(extractJsonObject(run.finalText));
 			return {
 				kind: "review",
@@ -194,7 +204,7 @@ export class LocalBriefRunner implements BriefRunner {
 			};
 		}
 		const { options } = this;
-		const workspace = options.workspace;
+		const workspace = this.workspace;
 		let baseSha = "";
 		try {
 			const checkout = await workspace.prepareCheckout({
@@ -271,9 +281,9 @@ export class LocalBriefRunner implements BriefRunner {
 				thinking: options.thinking,
 				maxTurns: brief.maxTurns,
 				instructions: brief.instructions,
-				toolExtensions: options.toolExtensions,
+				toolExtensions: this.toolExtensions,
 				initConversation: (tx, conversationId) =>
-					options.workspace.initConversation(tx, conversationId),
+					this.workspace.initConversation(tx, conversationId),
 				logger: options.logger,
 			},
 			runOptions,

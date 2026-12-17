@@ -57,7 +57,7 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 - Work artifact rules (result parsing, `.pig` stripping, workflow revert, commit message, force policy, stale-head retry): `src/jobs/work-artifact.ts`, run over a `WorkArtifactWorkspace`. A `JobWorkspace` satisfies it; the runner's checkout does too through `src/durable/repo-workspace.ts`.
 - Workspace contract: `src/durable/workspace.ts`
 - Node workspace: `src/durable/local-workspace.ts`
-- Remote workspace/tools/protocol: `src/durable/remote-workspace.ts`, `remote-tools.ts`, `remote-runner.ts`
+- Runner transport and brief contract: `src/durable/remote-runner.ts`, `src/durable/runner-brief.ts`, `src/runner/config.ts`
 - Cloudflare hosts: `src/cloudflare/` (`do-host.ts`, `RepoDurableObject`, `IlinkDurableObject`, `worker.ts`) and `src/durable/cloudflare-coding-runtime.ts`
 - WeChat iLink channel: `src/ilink/` (protocol, messages, signing, outbox, GitHub tools, durable runtime, HTTP/R2 handlers) + `src/ilink/relay/` (stateless cloud relay, AES-128-ECB media crypto, QR login CLI)
 - Dispatch API: `src/dispatch/` — planning, capabilities, dispatch keys, expiry (used by `/api/dispatch` and WeChat → GitHub tools)

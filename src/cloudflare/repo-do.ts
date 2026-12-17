@@ -9,7 +9,7 @@ import {
 	type DurableRuntime,
 } from "../durable/orchestration-runtime.ts";
 import { dispatchIdempotencyKey, type DispatchPlanInput } from "../dispatch/plan.ts";
-import { RemoteRunnerClient, type RunnerTransport } from "../durable/remote-runner.ts";
+import { RemoteRunnerClient, type RunnerBriefTransport } from "../durable/remote-runner.ts";
 import {
 	OutboundRunnerClient,
 	RunnerBridge,
@@ -97,7 +97,6 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					current[call.id] = {
 						callId: call.id,
 						operation: call.operation,
-						workspaceId: call.workspaceId,
 						args: persistedArgs as never,
 						createdAt: Date.now(),
 						deliveredAt: null,
@@ -153,7 +152,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				void this.#dispatchPendingToWebSocket();
 			},
 		});
-		const runner: RunnerTransport | null =
+		const runner: RunnerBriefTransport | null =
 			!wantsOutbound && runnerUrl && runnerToken
 				? new RemoteRunnerClient({ baseUrl: runnerUrl, token: runnerToken })
 				: wantsOutbound
@@ -228,7 +227,6 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				const value = await tx.doc(RunnerCallDoc);
 				value.callId = "";
 				value.operation = "";
-				value.workspaceId = null;
 				value.args = {};
 				value.createdAt = 0;
 				value.deliveredAt = null;

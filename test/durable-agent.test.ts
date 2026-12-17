@@ -11,6 +11,7 @@ import {
 	MemoryStorage,
 } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import {
 	fauxAssistantMessage,
 	fauxProvider,
@@ -19,8 +20,6 @@ import {
 import { runDurableAgent } from "../src/durable/agent.ts";
 import { JobDoc } from "../src/durable/docs.ts";
 import { ModelResolutionError, resolveModel } from "../src/durable/models.ts";
-import { createRemoteReviewTools, createRemoteWorkTools } from "../src/durable/remote-tools.ts";
-import type { RunnerTransport } from "../src/durable/remote-runner.ts";
 import {
 	buildShellEnvironment,
 	createReviewTools,
@@ -179,7 +178,12 @@ test("runs a durable conversation and returns the assistant answer", async () =>
 
 	harness = await Harness.open(
 		new MemoryStorage(),
-		{ models, registry, settings: { extensions: [] } },
+		{
+			models,
+			registry,
+			settings: { extensions: [] },
+			env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workspace }),
+		},
 		BACKGROUND_CONTEXT,
 	);
 	const root = await harness.root(BACKGROUND_CONTEXT);
@@ -232,16 +236,7 @@ test("a turn-limited review explains the size and the remedy", async () => {
 	assert.match(message, /@pig review focus on/);
 });
 
-test("attaches shared web_search and web_fetch tools to work and review extensions without touching runner", async () => {
-	const dummyRunner = new Proxy(
-		{},
-		{
-			get: (_target, prop) => () => {
-				throw new Error(`runner should not be called for host-side web tools (${String(prop)})`);
-			},
-		},
-	) as unknown as RunnerTransport;
-
+test("attaches shared web_search and web_fetch tools to work and review extensions", async () => {
 	assert.deepEqual(
 		(createWorkTools().tools ?? []).map((tool) => tool.name),
 		["read", "grep", "find", "write", "edit", "bash"],
@@ -258,21 +253,6 @@ test("attaches shared web_search and web_fetch tools to work and review extensio
 		(createReviewTools({ apiKey: "sk-test" }).tools ?? []).map((tool) => tool.name),
 		["read", "grep", "find", "write", "web_search", "web_fetch"],
 	);
-	assert.deepEqual(
-		(createRemoteWorkTools(dummyRunner).tools ?? []).map((tool) => tool.name),
-		["read", "list", "grep", "find", "write", "edit", "bash"],
-	);
-	assert.deepEqual(
-		(createRemoteReviewTools(dummyRunner).tools ?? []).map((tool) => tool.name),
-		["read", "list", "grep", "find", "write"],
-	);
-	assert.deepEqual(
-		(createRemoteReviewTools(dummyRunner, { apiKey: "sk-test" }).tools ?? []).map(
-			(tool) => tool.name,
-		),
-		["read", "list", "grep", "find", "write", "web_search", "web_fetch"],
-	);
-
 	const fetchedPaths: string[] = [];
 	const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
 		const url = String(input);
@@ -303,14 +283,8 @@ test("attaches shared web_search and web_fetch tools to work and review extensio
 		return new Response("not found", { status: 404 });
 	}) as typeof fetch;
 
-	const remoteWorkTools = createRemoteWorkTools(dummyRunner, {
-		apiKey: "sk-deepseek-work",
-		fetch: mockFetch,
-	});
-	const remoteReviewTools = createRemoteReviewTools(dummyRunner, {
-		apiKey: "sk-deepseek-work",
-		fetch: mockFetch,
-	});
+	const webWorkTools = createWorkTools({ apiKey: "sk-deepseek-work", fetch: mockFetch });
+	const webReviewTools = createReviewTools({ apiKey: "sk-deepseek-work", fetch: mockFetch });
 
 	const workspace = mkdtempSync(join(tmpdir(), "pig-web-tools-"));
 	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
@@ -328,8 +302,8 @@ test("attaches shared web_search and web_fetch tools to work and review extensio
 	const models = createModels();
 	models.setProvider(faux.provider);
 	const registry = createRegistry();
-	registry.install(remoteWorkTools);
-	registry.install(remoteReviewTools);
+	registry.install(webWorkTools);
+	registry.install(webReviewTools);
 
 	let harness: Harness;
 	const logger = silentLogger();
@@ -349,7 +323,7 @@ test("attaches shared web_search and web_fetch tools to work and review extensio
 						thinking: null,
 						maxTurns: 5,
 						instructions: "Use web tools when needed.",
-						toolExtensions: { work: remoteWorkTools, review: remoteReviewTools },
+						toolExtensions: { work: webWorkTools, review: webReviewTools },
 						logger,
 					},
 					{
@@ -380,7 +354,12 @@ test("attaches shared web_search and web_fetch tools to work and review extensio
 
 	harness = await Harness.open(
 		new MemoryStorage(),
-		{ models, registry, settings: { extensions: [] } },
+		{
+			models,
+			registry,
+			settings: { extensions: [] },
+			env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workspace }),
+		},
 		BACKGROUND_CONTEXT,
 	);
 	const root = await harness.root(BACKGROUND_CONTEXT);

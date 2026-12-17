@@ -5,6 +5,7 @@ import {
 	OutboundRunnerClient,
 	type RunnerCall,
 } from "../src/durable/outbound-runner.ts";
+import type { ReviewBriefRequest, WorkBriefRequest } from "../src/durable/runner-brief.ts";
 
 /** A stand-in for the Durable Object's storage slot. */
 function slot() {
@@ -28,27 +29,101 @@ function slot() {
 	};
 }
 
+function workBrief(briefId = "job-1:a1"): WorkBriefRequest {
+	return {
+		kind: "work",
+		briefId,
+		jobId: "job-1",
+		repo: "acme/app",
+		attempt: 1,
+		remoteUrl: "https://example.invalid/acme/app.git",
+		gitToken: "token",
+		checkoutRef: "main",
+		localBranch: "pig/1-work",
+		defaultBranch: "main",
+		target: "new",
+		allowWorkflowChanges: false,
+		commitAuthor: { name: "pig[bot]", email: "1+pig[bot]@users.noreply.github.com" },
+		fallbackCommitTitle: "Do the thing",
+		fallbackPrTitle: "Do the thing",
+		maxTurns: 10,
+		timeoutMs: 60_000,
+		model: {
+			provider: "faux",
+			id: "faux-1",
+			name: "Faux",
+			api: "openai-completions",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1024,
+			maxTokens: 256,
+			thinking: null,
+		},
+		instructions: "Work.",
+		prompt: "Do the thing",
+	};
+}
+
+function reviewBrief(briefId = "job-2:a1"): ReviewBriefRequest {
+	return {
+		kind: "review",
+		briefId,
+		jobId: "job-2",
+		repo: "acme/app",
+		attempt: 1,
+		remoteUrl: "https://example.invalid/acme/app.git",
+		gitToken: "token",
+		prNumber: 4,
+		baseRef: "main",
+		baseSha: "0".repeat(40),
+		headRef: "feat",
+		headSha: "1".repeat(40),
+		title: "Review me",
+		body: "",
+		author: "alice",
+		focus: null,
+		inlineContext: null,
+		changedFiles: [{ filename: "a.ts", status: "modified", additions: 1, deletions: 1 }],
+		maxFindings: 10,
+		maxTurns: 10,
+		timeoutMs: 60_000,
+		model: workBrief().model,
+		instructions: "Review.",
+		prompt: "Review the pull request",
+	};
+}
+
 async function tick(): Promise<void> {
 	await new Promise((resolve) => setTimeout(resolve, 5));
 }
 
-test("carries a tool call to a polling runner and back", async () => {
+test("carries a brief to a polling runner and back", async () => {
 	const store = slot();
 	const bridge = new RunnerBridge({ ...store, now: () => 1_000 });
 	const runner = new OutboundRunnerClient(bridge);
+	const brief = workBrief();
 
-	const pending = runner.read("42", "src/index.ts");
+	const pending = runner.runBrief(brief);
 	await tick();
 
 	const call = await bridge.poll();
 	assert.ok(call, "the runner should receive the call");
-	assert.equal(call.operation, "read");
-	assert.equal(call.workspaceId, "42");
-	assert.deepEqual(call.args, { path: "src/index.ts" });
+	assert.equal(call.operation, "run-brief");
+	assert.equal((call.args as { briefId?: string }).briefId, "job-1:a1");
 	assert.equal(await bridge.poll(), null, "the same call is never delivered twice");
 
-	await bridge.complete(call.id, { content: "export {}" }, null);
-	assert.deepEqual(await pending, { content: "export {}" });
+	await bridge.complete(
+		call.id,
+		{ kind: "work", briefId: brief.briefId, status: "done", pushed: true },
+		null,
+	);
+	assert.deepEqual(await pending, {
+		kind: "work",
+		briefId: "job-1:a1",
+		status: "done",
+		pushed: true,
+	});
 	assert.equal(store.peek(), null, "the slot is cleared once settled");
 });
 
@@ -57,19 +132,37 @@ test("surfaces a runner error to the caller", async () => {
 	const bridge = new RunnerBridge({ ...store, now: () => 1_000 });
 	const runner = new OutboundRunnerClient(bridge);
 
-	const pending = runner.bash("7", "npm test");
+	const pending = runner.runBrief(reviewBrief());
 	await tick();
 	const call = await bridge.poll();
 	assert.ok(call);
-	assert.equal(call.operation, "bash");
-	await bridge.complete(call.id, null, "edit target must occur exactly once");
-	await assert.rejects(pending, /exactly once/);
+	assert.equal(call.operation, "run-brief");
+	await bridge.complete(call.id, null, "git diff failed");
+	await assert.rejects(pending, /git diff failed/);
+});
+
+test("cancels a brief through the same bridge", async () => {
+	const store = slot();
+	const bridge = new RunnerBridge({ ...store, now: () => 1_000 });
+	const runner = new OutboundRunnerClient(bridge);
+
+	const pending = runner.cancelBrief("job-2:a1:g1");
+	await tick();
+	const call = await bridge.poll();
+	assert.ok(call);
+	assert.equal(call.operation, "cancel-brief");
+	assert.deepEqual(call.args, { briefId: "job-2:a1:g1" });
+	await bridge.complete(call.id, { ok: true }, null);
+	assert.deepEqual(await pending, { ok: true });
 });
 
 test("times out when the runner never answers", async () => {
 	const store = slot();
 	const bridge = new RunnerBridge({ ...store, now: () => 1_000, timeoutMs: 20 });
-	await assert.rejects(bridge.call("head", {}, "1"), /did not answer head within/);
+	await assert.rejects(
+		bridge.call("run-brief", { briefId: "b" }, { timeoutMs: 20 }),
+		/did not answer run-brief within/,
+	);
 	assert.equal(store.peek(), null);
 });
 
@@ -80,71 +173,31 @@ test("ignores a completion for a call nobody is waiting on", async () => {
 	assert.equal(await bridge.complete("missing", null, null), false);
 });
 
-test("maps every runner operation onto the wire", async () => {
-	const store = slot();
-	const bridge = new RunnerBridge({ ...store, now: () => 1_000, timeoutMs: 2_000 });
-	const runner = new OutboundRunnerClient(bridge);
-	const seen: string[] = [];
-
-	// Claim synchronously: the call is persisted before the runner would poll.
-	for (const start of [
-		() => runner.write("1", "a.txt", "x"),
-		() => runner.edit("1", "a.txt", [{ oldText: "x", newText: "y" }]),
-		() => runner.list("1", "."),
-		() => runner.changed("1"),
-		() => runner.revertWorkflows("1", [".github/workflows/ci.yml"]),
-		() => runner.commit("1", { message: "m", name: "n", email: "e" }),
-		() => runner.resetConfig("1", "acme/app"),
-		() => runner.cleanup("1"),
-	]) {
-		const pending = start();
-		await tick();
-		const call = await bridge.poll();
-		assert.ok(call);
-		seen.push(call.operation);
-		await bridge.complete(call.id, {}, null);
-		await pending;
-	}
-
-	assert.deepEqual(seen, [
-		"write",
-		"edit",
-		"list",
-		"changed",
-		"revert-workflows",
-		"commit",
-		"reset-config",
-		"cleanup",
-	]);
-});
-
 test("never dispatches a call the runner already received", async () => {
 	const { takeCallForDispatch, staleCall, emptyRunnerCall } = await import(
 		"../src/durable/outbound-runner.ts"
 	);
 	const fresh = {
 		callId: "c1",
-		operation: "commit",
-		workspaceId: "w",
-		args: { message: "m" },
+		operation: "run-brief",
+		args: { briefId: "job-1:a1" },
 		createdAt: 1,
 		deliveredAt: null,
 	};
 	assert.equal(emptyRunnerCall(fresh), false);
 	assert.deepEqual(takeCallForDispatch(fresh), {
 		id: "c1",
-		operation: "commit",
-		workspaceId: "w",
-		args: { message: "m" },
+		operation: "run-brief",
+		args: { briefId: "job-1:a1" },
 	});
 
-	// Once handed to the runner, its outcome is unknown until it answers. Commit
-	// and push are not idempotent, so it must never be sent twice.
+	// Once handed to the runner, its outcome is unknown until it answers. A brief
+	// commits and pushes, so it must never be sent twice.
 	const delivered = { ...fresh, deliveredAt: 2 };
 	assert.equal(takeCallForDispatch(delivered), null);
 	assert.deepEqual(staleCall(delivered), {
 		callId: "c1",
-		operation: "commit",
+		operation: "run-brief",
 		delivered: true,
 	});
 
@@ -165,7 +218,7 @@ test("a call that cannot be persisted fails immediately", async () => {
 		timeoutMs: 60_000,
 	});
 	const started = Date.now();
-	await assert.rejects(bridge.call("commit", { message: "m" }, "1"), /storage is unavailable/);
+	await assert.rejects(bridge.call("run-brief", { briefId: "b" }), /storage is unavailable/);
 	// The 60s wait must not be what the caller waits for.
 	assert.ok(Date.now() - started < 1_000);
 	assert.equal(bridge.pending, 0);
@@ -176,10 +229,10 @@ test("a waiting poll wakes as soon as a call is persisted", async () => {
 	const bridge = new RunnerBridge({ ...store, now: () => 1_000 });
 	const waiting = bridge.waitForCall(5_000);
 	const started = Date.now();
-	const pending = bridge.call("head", {}, "1");
+	const pending = bridge.call("run-brief", { briefId: "b" });
 	const call = await bridge.poll();
 	assert.ok(call);
-	await bridge.complete(call.id, { sha: "abc" }, null);
+	await bridge.complete(call.id, { ok: true }, null);
 	await pending;
 	await waiting;
 	assert.ok(Date.now() - started < 1_000, "the poll should not wait out its timeout");
@@ -194,11 +247,11 @@ test("notifies onCallPersisted immediately after persisting a call", async () =>
 		onCallPersisted: () => {
 			persistedNotifications += 1;
 			void bridge.poll().then((call) => {
-				if (call) return bridge.complete(call.id, { sha: "deadbeef" }, null);
+				if (call) return bridge.complete(call.id, { ok: true }, null);
 			});
 		},
 	});
-	const result = await bridge.call("head", {}, "1");
-	assert.deepEqual(result, { sha: "deadbeef" });
+	const result = await bridge.call("run-brief", { briefId: "b" });
+	assert.deepEqual(result, { ok: true });
 	assert.equal(persistedNotifications, 1);
 });

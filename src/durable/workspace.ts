@@ -26,9 +26,7 @@ export interface PushOptions {
 }
 
 export interface JobWorkspace {
-	readonly mode: "local" | "remote";
 	readonly id: string;
-	readonly repoPath: string | null;
 	prepareCheckout(request: CheckoutRequest): Promise<Checkout>;
 	headCommit(): Promise<string>;
 	resetSoftTo(sha: string): Promise<void>;

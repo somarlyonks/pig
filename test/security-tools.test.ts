@@ -27,7 +27,6 @@ import {
 	sliceNameForRoot,
 } from "../src/scopes.ts";
 import { createReviewTools, createWorkTools } from "../src/durable/tools.ts";
-import { executeOperation } from "../src/runner/operations.ts";
 
 test("SecretMasker collects env secrets, masks values, and masks secrets split across stream chunks", () => {
 	const collected = collectSecretsFromEnv({
@@ -160,47 +159,6 @@ test("local review tools expose grep/find without bash, and work tools mask secr
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-test("runner operations support grep/find and mask secrets in bash and read outputs", async () => {
-	const root = mkdtempSync(join(tmpdir(), "pig-runner-ops-"));
-	try {
-		const workspaceId = "ws-1";
-		const repoDir = join(root, workspaceId, "repo");
-		mkdirSync(join(repoDir, ".git"), { recursive: true });
-		mkdirSync(join(repoDir, "src"), { recursive: true });
-		writeFileSync(join(repoDir, "src", "file.ts"), "const key = 'ghs_installationSecretToken123';\n", "utf8");
-
-		const secrets = new SecretMasker(["ghs_installationSecretToken123"]);
-		const config = { workspaceRoot: root, secrets };
-
-		const read = (await executeOperation(config, workspaceId, "read", {
-			path: "src/file.ts",
-		})) as { content: string };
-		assert.ok(read.content.includes(SECRET_MASK));
-		assert.ok(!read.content.includes("ghs_installationSecretToken123"));
-
-		const grep = (await executeOperation(config, workspaceId, "grep", {
-			pattern: "const key",
-		})) as { output: string; matches: number };
-		assert.equal(grep.matches, 1);
-		assert.ok(grep.output.includes(SECRET_MASK));
-		assert.ok(!grep.output.includes("ghs_installationSecretToken123"));
-
-		const find = (await executeOperation(config, workspaceId, "find", {
-			pattern: "*.ts",
-		})) as { files: string[] };
-		assert.deepEqual(find.files, ["src/file.ts"]);
-
-		const bash = (await executeOperation(config, workspaceId, "bash", {
-			command: "printf 'leak=%s' 'ghs_installationSecretToken123'",
-		})) as { output: string; exitCode: number };
-		assert.equal(bash.exitCode, 0);
-		assert.ok(bash.output.includes(`leak=${SECRET_MASK}`));
-		assert.ok(!bash.output.includes("ghs_installationSecretToken123"));
-	} finally {
-		rmSync(root, { recursive: true, force: true });
 	}
 });
 
