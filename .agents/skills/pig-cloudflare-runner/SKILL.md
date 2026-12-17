@@ -82,7 +82,11 @@ constructor(ctx, env) {
 - `createJobTask` gets:
   - `workspaceFactory` → `new RemoteJobWorkspace({ ...options, client, remoteUrl })`
   - `toolExtensions` → remote work/review tools
+  - `briefRunnerFactory` → `createRemoteBriefRunner` (`src/durable/remote-brief.ts`), which forwards the brief over the transport and exposes `planReviewSplit`/`synthesizeReview` on the DO side
+  - `runnerTransport` → the transport, used for `cancelBrief` and at-most-once dispatch
   - list/cancel using `JOB_TASK_NAME`
+- Brief mode is the only coding path in full mode: the DO builds the prompt, plan, and checkpoint, the runner runs the agent loop and returns `WorkBriefResult`/`ReviewBriefResult`. `RemoteJobWorkspace` and the remote tools remain for the workspace/tool protocol but the brief never calls them.
+- The in-process equivalent (Node host) is `src/durable/local-brief.ts`. Never import it from `src/cloudflare/`; the Worker must not bundle `src/durable/agent.ts` callers or `src/git.ts`.
 - no `env`; remote tools never use `NodeExecutionEnv`.
 - Agent conversation `init` writes `AgentWorkspaceDoc`; tools read it.
 

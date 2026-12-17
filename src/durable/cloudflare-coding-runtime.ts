@@ -28,6 +28,7 @@ import {
 	listJobsForRepo,
 } from "./inspect.ts";
 import { createJobTask } from "./job-task.ts";
+import { createRemoteBriefRunner } from "./remote-brief.ts";
 import { createModelRuntime } from "./models.ts";
 import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
 import type { RunnerTransport } from "./remote-runner.ts";
@@ -137,6 +138,7 @@ export async function createCloudflareCodingRuntime(
 				remoteUrl: remoteUrlForRepo(workspaceOptions.input.repo),
 			}),
 		toolExtensions: { work: workTools, review: reviewTools },
+		briefRunnerFactory: createRemoteBriefRunner,
 		runnerTransport: options.runner,
 		remoteUrlForRepo,
 	});

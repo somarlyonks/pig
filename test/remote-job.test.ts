@@ -21,6 +21,7 @@ import type { GitHubClients } from "../src/github/app.ts";
 import { RepoConfigLoader } from "../src/github/repo-config.ts";
 import { runGit } from "../src/git.ts";
 import { createJobTask } from "../src/durable/job-task.ts";
+import { createLocalBriefRunner } from "../src/durable/local-brief.ts";
 import type { JobTaskInput } from "../src/durable/task-types.ts";
 import { RemoteRunnerClient } from "../src/durable/remote-runner.ts";
 import { RemoteJobWorkspace } from "../src/durable/remote-workspace.ts";
@@ -208,6 +209,7 @@ test("runs a work job with a remote workspace and tools", async () => {
 				remoteUrl: bare,
 			}),
 		toolExtensions: { work: workTools, review: reviewTools },
+		briefRunnerFactory: createLocalBriefRunner,
 	});
 	registry.install({ name: "pig.jobs", tasks: [jobTask] });
 	harness.resume();

@@ -29,7 +29,7 @@ Tests use `node --test` with Node's TypeScript type stripping. Import source fil
 - `src/ilink/` — WeChat iLink Bot protocol client, message normalization/chunking, WebCrypto HMAC signing, dual-mode outbound delivery (`RelaySender` + zero-port `OutboxBridge`), cross-channel GitHub tools (`github-tools.ts`), durable `ilink.turn` runtime, edge/DO/R2 HTTP handlers, and stateless cloud relay + AES-128-ECB media crypto + QR login CLI (`src/ilink/relay/`).
 - `src/dispatch/` — idempotent dispatch planning, capability declarations, and admission glue (used by `/api/dispatch` and WeChat → GitHub tools).
 - `src/runner/` — trusted remote coding runner for Cloudflare full mode.
-- `src/jobs/` — GitHub job handlers (work/review/control), contracts, errors.
+- `src/jobs/` — GitHub job handlers (work/review/control), the single coding execution port (`src/jobs/brief.ts`), contracts, errors.
 - `src/github/` — App clients, repository metadata, `.pig.yml` loading.
 - `src/git.ts` — host Git operations, askpass lifecycle, workflow guard, config reset.
 - `src/diff.ts` — pure helpers with unit tests.
@@ -59,6 +59,7 @@ Keep skills in sync when architecture, deployment, or debugging knowledge change
 - One process or Durable Object owns one `pi-durable` storage. Do not open the same database from multiple app processes.
 - Persist checkpoints for irreversible steps: the pushed commit before PR finalization and the review URL after posting a review.
 - Agent conversations are owned by their job task, one per attempt. Reuse the stored conversation and request ID when resuming the same attempt.
+- Work and review handlers build one brief and call `context.brief`; only a host's `BriefRunner` (`src/durable/local-brief.ts`, `src/durable/remote-brief.ts`) executes it. Never re-add a second handler path that runs an agent or touches a workspace directly.
 - Do not pass `PIG_*`, `GITHUB_*`, `GH_*`, model provider keys, or unrelated host secrets to agent shell commands. Use `buildShellEnvironment` and `createBashTool({ prepare })`.
 - Review conversations get no host shell and may write only `.pig/review.json` through `ReviewTools` (or submit via `submit_review`). Review shell access is permitted ONLY when isolated inside a per-brief offline, read-only microVM sandbox (`src/runner/sandbox.ts`: `--network none`, `--read-only`, `--cap-drop ALL`, `:ro` bind mount, zero secrets).
 - Host Git operations must not run repo hooks or credential helpers; use the existing `runGit` path and reset local config after agent work. Never construct a push URL with a token in it.

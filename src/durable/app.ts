@@ -20,6 +20,7 @@ import {
 	listJobsForRepo,
 } from "./inspect.ts";
 import { createJobTask } from "./job-task.ts";
+import { createLocalBriefRunner } from "./local-brief.ts";
 import { createLocalWorkspace } from "./local-workspace.ts";
 import { createModelRuntime } from "./models.ts";
 import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
@@ -93,6 +94,7 @@ export async function openPigApp(config: AppConfig, logger: Logger): Promise<Pig
 			cancelJobsForRepo(harness, JOB_TASK_NAME, repo, except),
 		workspaceFactory: (options) => createLocalWorkspace(options),
 		toolExtensions: { work: workTools, review: reviewTools },
+		briefRunnerFactory: createLocalBriefRunner,
 	});
 	registry.install({ name: "pig.jobs", tasks: [jobTask] });
 	harness.resume();

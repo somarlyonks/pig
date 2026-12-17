@@ -18,6 +18,7 @@ import {
 	synthesizeSplitReview,
 	type ReviewCommitInfo,
 } from "../src/agent/review-split.ts";
+import { briefIdFor } from "../src/jobs/brief.ts";
 import { handleRunnerModelProxy } from "../src/cloudflare/model-proxy.ts";
 import {
 	OutboundRunnerClient,
@@ -104,6 +105,17 @@ async function createMultiCommitRepo(): Promise<{
 
 	return { root, bare, baseSha, commit1Sha, commit2Sha };
 }
+
+test("briefIdFor is the one key a dispatch, a cached result, and a cancellation share", () => {
+	const id = briefIdFor("acme/app", "job-42", 1);
+	assert.match(id, /^[0-9a-f]+-job-42:a1$/);
+	assert.equal(briefIdFor("acme/app", "job-42", 3), id.replace(":a1", ":a3"));
+
+	// A runner serves several repositories while task ids only count up inside one
+	// repository's Durable Object, so the repository has to be part of the key.
+	assert.notEqual(briefIdFor("acme/app", "1", 1), briefIdFor("acme/other", "1", 1));
+	assert.notEqual(briefIdFor("acme/app_x", "1", 1), briefIdFor("acme_app/x", "1", 1));
+});
 
 test("Worker model proxy authenticates runner token, blocks traversal, injects gateway secret, and streams", async () => {
 	const env = {
@@ -879,16 +891,12 @@ test("end-to-end brief review and work jobs run over multi-slot outbound RunnerB
 				events.push(message);
 			},
 			now: () => Date.now(),
-			workspace: {} as never,
 			settings: {
 				model: { provider: doModel.provider, modelId: doModel.id },
 				thinking: null,
 				timeoutMs: 30_000,
 			},
-			agent: async () => {
-				throw new Error("Local agent should not be invoked when runnerBrief is active");
-			},
-			runnerBrief: {
+			brief: {
 				runReviewBrief: (brief, signal) =>
 					transport.runBrief(brief, signal) as Promise<
 						import("../src/durable/runner-brief.ts").ReviewBriefResult
@@ -905,6 +913,7 @@ test("end-to-end brief review and work jobs run over multi-slot outbound RunnerB
 				model: serializeBriefModel(doModel, null),
 				reviewInstructions: "Review carefully.",
 				workInstructions: "Code carefully.",
+				reviewDiff: "git-diff-tool" as const,
 				planReviewSplit: (input) =>
 					planReviewSplit(
 						{
@@ -935,7 +944,7 @@ test("end-to-end brief review and work jobs run over multi-slot outbound RunnerB
 		assert.equal(postedReviews[0]?.comments.length, 1);
 		assert.match(postedReviews[0]?.body ?? "", /Synthesized review across Module A and Module B/);
 		assert.deepEqual(deletedReactions, [777]);
-		assert.ok(events.some((event) => event.includes("2 parallel commit-group review briefs")));
+		assert.ok(events.some((event) => event.includes("Reviewing 2 commit groups in parallel")));
 		assert.equal(reviewOutcome.result.findings, 1);
 
 		// 2. Work job over the same runnerBrief path opens a PR from runner's pushed commit.
@@ -1408,12 +1417,8 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 		listJobs: async () => [],
 		addEvent: async () => {},
 		now: () => Date.now(),
-		workspace: {} as never,
 		settings: { model: { provider: "faux", modelId: "faux-1" }, thinking: null, timeoutMs: 30_000 },
-		agent: async () => {
-			throw new Error("unused");
-		},
-		runnerBrief: {
+		brief: {
 			runReviewBrief: async (brief) => {
 				if (brief.briefId.endsWith(":g1")) {
 					throw new Error("g1 transport timeout");
@@ -1451,6 +1456,7 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 			},
 			reviewInstructions: "Review",
 			workInstructions: "Work",
+			reviewDiff: "git-diff-tool" as const,
 			planReviewSplit: async () => ({
 				split: true,
 				mode: "commits",
@@ -1515,8 +1521,8 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 	const partialContext: CodingJobContext = {
 		...context,
 		octokit: partialOctokit,
-		runnerBrief: {
-			...context.runnerBrief!,
+		brief: {
+			...context.brief!,
 			runReviewBrief: async (brief) => {
 				if (brief.briefId.endsWith(":g1")) {
 					return {
@@ -1558,8 +1564,8 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 	const seenBriefIds: string[] = [];
 	const transientRecoverContext: CodingJobContext = {
 		...partialContext,
-		runnerBrief: {
-			...partialContext.runnerBrief!,
+		brief: {
+			...partialContext.brief!,
 			runReviewBrief: async (brief) => {
 				seenBriefIds.push(brief.briefId);
 				if (brief.briefId.endsWith(":g1")) {
@@ -1598,8 +1604,8 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 	// Retryable sub-review failure that still fails after :r1 retry must NOT be silently downgraded.
 	const retryableContext: CodingJobContext = {
 		...partialContext,
-		runnerBrief: {
-			...partialContext.runnerBrief!,
+		brief: {
+			...partialContext.brief!,
 			runReviewBrief: async (brief) => {
 				if (brief.briefId.includes(":g1")) {
 					return {

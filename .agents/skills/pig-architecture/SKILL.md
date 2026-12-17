@@ -16,10 +16,12 @@ Read `ARCHITECTURE.md` for the product contract and `README.md` for operator set
 | Ingress | HTTP server | Worker |
 | Durable storage | SQLite file, one process | SQLite inside a per-repository Durable Object |
 | Scheduling | `pi-durable` timers | DO alarm + `onWake` |
-| Full coding jobs | Yes, local tools | Yes, only with a remote runner |
+| Full coding jobs | Yes, in-process brief | Yes, only with a remote runner |
+| Brief execution | `src/durable/local-brief.ts` | `src/durable/remote-brief.ts` |
 | No-runner mode | n/a | `pig.orchestration`: control + intent classification; work/review become a notice |
 | Model calls | In-process `pi-ai` | In the DO (`pi-ai`) |
 | Coding tools | `NodeExecutionEnv` in-process | Authenticated remote runner |
+| Workspace | `LocalJobWorkspace` | runner checkout (workspace ops unused in brief mode) |
 | Deployment | `npm run dev`, Docker | `npm run cf:deploy`, Wrangler |
 
 ## Request flow
@@ -37,7 +39,8 @@ webhook
   -> 202
   -> per-repository job chain
   -> authorize + load .pig.yml + progress comment + model
-  -> for work/review: workspace (local or remote)
+  -> for work/review: one brief through the job's `BriefRunner`
+       (in-process conversation, or a remote runner brief)
   -> agent conversation owned by the task
   -> GitHub side effects + checkpoints + progress comment
 ```
@@ -50,6 +53,7 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 - Admission, dedupe, repository chain: `src/durable/admission.ts`
 - Host-neutral job lifecycle: `src/durable/job-task.ts`
 - Model runtime and `PIG_MODEL` resolution: `src/durable/models.ts`; OpenAI-compatible endpoint declaration: `src/durable/model-gateway.ts`
+- Coding execution port: `src/jobs/brief.ts`; in-process runner: `src/durable/local-brief.ts`; remote runner: `src/durable/remote-brief.ts`
 - Workspace contract: `src/durable/workspace.ts`
 - Node workspace: `src/durable/local-workspace.ts`
 - Remote workspace/tools/protocol: `src/durable/remote-workspace.ts`, `remote-tools.ts`, `remote-runner.ts`
@@ -69,6 +73,7 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 - One repository serializes agent jobs through the durable chain. Control jobs bypass it.
 - One process or Durable Object owns one `pi-durable` storage. No parallel queue or lease layer.
 - Agent jobs have one conversation per attempt, owned by the job task.
+- Work and review handlers know exactly one execution path: build a brief, call `context.brief`, then finalize the returned `WorkBriefResult`/`ReviewBriefResult`. Handlers never touch a workspace, Git, or an agent directly; a host difference is a different `BriefRunner`, not a different handler.
 - Work/review jobs are anchored to a real GitHub issue or pull request; control jobs are repository-scoped. PiG may create an anchor itself (`anchor: auto`) as a marker-idempotent, checkpointed step. Anchor rules: `ARCHITECTURE.md` §3 "Anchoring".
 - The work write target (`new` on an issue, `head` or `patch` on a PR) is explicit in the command. The agent only produces a change set; `branch`, `base`, `force`, and the target PR are PiG's deterministic decision. Force is legal only for PiG-named branches (`new`, `patch`).
 - A console-originated command is identified by a dispatch key plus a claimed actor that must be re-verified against GitHub permissions. The console holds no GitHub credential; all GitHub access is PiG's installation token. Reply channel follows the origin: artifacts report on GitHub, informational commands answer in the console.
