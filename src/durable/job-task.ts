@@ -2,7 +2,7 @@ import type { Octokit } from "@octokit/rest";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai/models";
-import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	defineTask,
 	type ConversationId,
@@ -13,11 +13,13 @@ import {
 	type TaskId,
 	type TaskRuntime,
 } from "@earendil-works/pi-durable";
+import { resolveGatewayDecisionEndpoint } from "../agent/decision.ts";
+import { planReviewSplit, synthesizeSplitReview } from "../agent/review-split.ts";
 import type { AppConfig } from "../config.ts";
 import { fetchRepository, splitRepository, type RepositoryInfo } from "../github/repo.ts";
 import type { RepoConfigLoader } from "../github/repo-config.ts";
 import type { GitHubClients } from "../github/app.ts";
-import type { JobRequest, WorkSource } from "../jobs/types.ts";
+import type { JobRequest } from "../jobs/types.ts";
 import type {
 	AgentSettings,
 	CodingJobContext,
@@ -25,6 +27,7 @@ import type {
 	JobOutcome,
 	JobSummary,
 	OrchestrationContext,
+	RunnerBriefExecutor,
 } from "../jobs/context.ts";
 import {
 	PermanentJobError,
@@ -39,8 +42,10 @@ import type { Logger } from "../logger.ts";
 import type { RepoConfig } from "../repo-config.ts";
 import { ModelResolutionError, resolveModel } from "./models.ts";
 import { runDurableAgent } from "./agent.ts";
-import { resolveIntentForJob, type MentionIntent } from "./intent-step.ts";
+import { resolveIntentForJob } from "./intent-step.ts";
 import { JobDoc, RepoDoc, appendEvent, type JobDocValue } from "./docs.ts";
+import type { RunnerTransport } from "./remote-runner.ts";
+import { serializeBriefModel, type ReviewBriefResult, type WorkBriefResult } from "./runner-brief.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
 import type { JobCrashHooks } from "./crash-hooks.ts";
 import {
@@ -79,6 +84,9 @@ export interface JobTaskDeps {
 	cancelRepoJobs(repo: string, exceptTaskId: TaskId): Promise<{ cancelled: number; running: number }>;
 	workspaceFactory: WorkspaceFactory;
 	toolExtensions: { work: Extension; review: Extension };
+	/** When set with `runBrief`, coding/review jobs run inside the runner's embedded pi-durable runtime. */
+	runnerTransport?: RunnerTransport;
+	remoteUrlForRepo?: (repo: string) => string;
 	decisionFetch?: typeof globalThis.fetch;
 	crashHooks?: JobCrashHooks;
 }
@@ -109,17 +117,25 @@ async function getInstallationToken(
 	return data.token;
 }
 
+interface ResolvedJobSettings {
+	settings: AgentSettings;
+	model: Model<Api> | null;
+}
+
 async function resolveSettings(
 	deps: JobTaskDeps,
 	config: RepoConfig,
 	needsModel: boolean,
-): Promise<AgentSettings> {
+): Promise<ResolvedJobSettings> {
 	const timeoutMs = Math.min(config.agent.timeoutMinutes * 60_000, deps.config.jobTimeoutMs);
 	if (!needsModel) {
 		return {
+			settings: {
+				model: null,
+				thinking: null,
+				timeoutMs,
+			},
 			model: null,
-			thinking: null,
-			timeoutMs,
 		};
 	}
 	try {
@@ -129,9 +145,12 @@ async function resolveSettings(
 			config.agent.thinking ?? deps.config.thinking ?? null,
 		);
 		return {
-			model: resolved.ref,
-			thinking: resolved.thinking as ModelThinkingLevel | null,
-			timeoutMs,
+			settings: {
+				model: resolved.ref,
+				thinking: resolved.thinking as ModelThinkingLevel | null,
+				timeoutMs,
+			},
+			model: resolved.model,
 		};
 	} catch (error) {
 		if (error instanceof ModelResolutionError) {
@@ -174,6 +193,7 @@ interface PreparedJob {
 	repoInfo: RepositoryInfo;
 	repoConfig: RepoConfig;
 	settings: AgentSettings;
+	resolvedModel: Model<Api> | null;
 	jobDoc: JobDocValue;
 }
 
@@ -261,8 +281,15 @@ async function prepareJob(
 		await progress.update(ackText(input.request));
 	}
 	const needsModel = input.request.kind === "work" || input.request.kind === "review";
-	const settings = await resolveSettings(deps, repoConfig, needsModel);
-	return { octokit, repoInfo, repoConfig, settings, jobDoc };
+	const resolved = await resolveSettings(deps, repoConfig, needsModel);
+	return {
+		octokit,
+		repoInfo,
+		repoConfig,
+		settings: resolved.settings,
+		resolvedModel: resolved.model,
+		jobDoc,
+	};
 }
 
 function buildBaseContext(
@@ -329,20 +356,94 @@ function buildBaseContext(
 	return base;
 }
 
+function buildRunnerBriefExecutor(
+	deps: JobTaskDeps,
+	tokens: Map<number, { token: string; expiresAt: number }>,
+	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
+	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	context: Context,
+	prepared: PreparedJob,
+): RunnerBriefExecutor | undefined {
+	const transport = deps.runnerTransport;
+	if (!transport?.runBrief || !prepared.resolvedModel) {
+		return undefined;
+	}
+	const resolvedModel = prepared.resolvedModel;
+	const jobId = jobKey(task.id);
+	const decisionEndpoint = resolveGatewayDecisionEndpoint(
+		deps.config.decisionModel,
+		deps.config.modelGateway ?? null,
+		deps.decisionFetch,
+	);
+	const remoteUrl =
+		deps.remoteUrlForRepo?.(task.input.repo) ?? `https://github.com/${task.input.repo}.git`;
+	return {
+		runReviewBrief: (brief, signal) =>
+			transport.runBrief!(brief, signal) as Promise<ReviewBriefResult>,
+		runWorkBrief: (brief, signal) =>
+			transport.runBrief!(brief, signal) as Promise<WorkBriefResult>,
+		cancelBrief: async (briefId) => {
+			if (transport.cancelBrief) {
+				await transport.cancelBrief(briefId);
+			}
+		},
+		getGitToken: () => getInstallationToken(deps, tokens, task.input.installationId),
+		remoteUrl,
+		model: serializeBriefModel(resolvedModel, prepared.settings.thinking),
+		reviewInstructions: jobInstructions("review", false),
+		workInstructions: jobInstructions("work", false),
+		planReviewSplit: (input) =>
+			planReviewSplit(
+				{
+					models: deps.models,
+					model: resolvedModel,
+					decisionEndpoint,
+					logger: deps.logger,
+					now: () => runtime.now(),
+					signal: runtime.signal,
+				},
+				input,
+			),
+		synthesizeReview: (input) =>
+			synthesizeSplitReview(
+				{
+					models: deps.models,
+					model: resolvedModel,
+					logger: deps.logger,
+					now: () => runtime.now(),
+					signal: runtime.signal,
+				},
+				input,
+			),
+		recordCacheMetrics: async (metrics) => {
+			await runtime.commit(async (tx) => {
+				const doc = await tx.doc(JobDoc, jobId, null);
+				doc.cacheMetrics = metrics;
+				doc.updatedAt = runtime.now();
+				return undefined;
+			}, context);
+		},
+	};
+}
+
 function buildCodingContext(
 	base: OrchestrationContext,
 	deps: JobTaskDeps,
+	tokens: Map<number, { token: string; expiresAt: number }>,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
+	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
 	prepared: PreparedJob,
 	workspace: JobWorkspace,
 ): CodingJobContext {
 	const state = task.state.checkpoint;
 	const jobId = jobKey(task.id);
+	const runnerBrief = buildRunnerBriefExecutor(deps, tokens, task, runtime, context, prepared);
 	return {
 		...base,
 		workspace,
 		settings: prepared.settings,
+		...(runnerBrief ? { runnerBrief } : {}),
 		...(deps.crashHooks ? { crashHooks: deps.crashHooks } : {}),
 		agent: async (options) => {
 			if (!prepared.settings.model) {
@@ -380,6 +481,7 @@ function buildCodingContext(
 
 async function runHandler(
 	deps: JobTaskDeps,
+	tokens: Map<number, { token: string; expiresAt: number }>,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
@@ -395,7 +497,16 @@ async function runHandler(
 	if (!workspace) {
 		throw new Error("Coding workspace is not available.");
 	}
-	const coding = buildCodingContext(base, deps, task, context, prepared, workspace);
+	const coding = buildCodingContext(
+		base,
+		deps,
+		tokens,
+		task,
+		runtime,
+		context,
+		prepared,
+		workspace,
+	);
 	return request.kind === "work" ? runWorkJob(coding) : runReviewJob(coding);
 }
 
@@ -423,14 +534,16 @@ async function handleFailure(
 	if (jobError.retryable && state.attempt < input.maxAttempts) {
 		const nextAttempt = state.attempt + 1;
 		const until = runtime.now() + backoffForAttempt(state.attempt);
-		await deliverOutcome(
-			deps,
-			task,
-			runtime,
-			context,
-			progress,
-			`PiG hit a temporary problem and will retry (attempt ${nextAttempt}/${input.maxAttempts}).`,
-		);
+		if (shouldReportFailure(input.request)) {
+			await deliverOutcome(
+				deps,
+				task,
+				runtime,
+				context,
+				progress,
+				`PiG hit a temporary problem and will retry (attempt ${nextAttempt}/${input.maxAttempts}).`,
+			);
+		}
 		await runtime.commit(async (tx, current) => {
 			const doc = await tx.doc(JobDoc, jobKey(task.id), null);
 			doc.status = "queued";
@@ -465,14 +578,18 @@ async function handleFailure(
 			outcome: { status: "failed", error: { message } },
 		};
 	}, context);
-	await cleanupJobWorkspace(workspace, deps.logger);
+	await cleanupJobWorkspace(workspace, deps.logger, Boolean(deps.runnerTransport?.runBrief));
 }
 
 async function cleanupJobWorkspace(
 	workspace: JobWorkspace | null,
 	logger: Logger,
+	briefMode: boolean,
 ): Promise<void> {
 	if (!workspace) return;
+	// Brief-mode runs clean up their own isolated checkout inside the runner and
+	// never call `workspace.prepareCheckout()`, so skip the redundant remote RPC.
+	if (briefMode && workspace.mode === "remote" && workspace.repoPath === null) return;
 	try {
 		await workspace.cleanup();
 	} catch (error) {
@@ -592,7 +709,9 @@ async function runPhase(
 					await progress.update(ackText(request));
 				}
 				if (prepared.settings.model === null) {
-					prepared.settings = await resolveSettings(deps, prepared.repoConfig, true);
+					const resolved = await resolveSettings(deps, prepared.repoConfig, true);
+					prepared.settings = resolved.settings;
+					prepared.resolvedModel = resolved.model;
 				}
 			} else if (resolvedNow !== null) {
 				await runtime.commit(async (tx) => {
@@ -616,6 +735,7 @@ async function runPhase(
 		}
 		const outcome = await runHandler(
 			deps,
+			tokens,
 			task,
 			runtime,
 			context,
@@ -650,7 +770,7 @@ async function runPhase(
 			repo: task.input.repo,
 			summary: outcome.summary,
 		});
-		await cleanupJobWorkspace(workspace, deps.logger);
+		await cleanupJobWorkspace(workspace, deps.logger, Boolean(deps.runnerTransport?.runBrief));
 	} catch (error) {
 		if (runtime.signal.aborted) {
 			return;
@@ -695,19 +815,34 @@ async function abortPhase(
 		resolvedIntentKind === "work" ||
 		resolvedIntentKind === "review"
 	) {
-		try {
-			const workspace = await deps.workspaceFactory({
-				config: deps.config,
-				input,
-				taskId: task.id,
-				attempt: task.state.checkpoint.attempt,
-				signal: runtime.signal,
-				getGitToken: () =>
-					getInstallationToken(deps, tokens, input.installationId),
-			});
-			await workspace.cleanup();
-		} catch (error) {
-			deps.logger.warn("Could not clean up the cancelled job workspace", { error });
+		if (deps.runnerTransport?.cancelBrief) {
+			const baseBriefId = `${jobKey(task.id)}:a${task.state.checkpoint.attempt}`;
+			const candidates = [
+				baseBriefId,
+				...[1, 2, 3, 4].flatMap((index) => [
+					`${baseBriefId}:g${index}`,
+					`${baseBriefId}:g${index}:r1`,
+				]),
+			];
+			await Promise.allSettled(
+				candidates.map((briefId) => deps.runnerTransport!.cancelBrief!(briefId)),
+			);
+		}
+		if (!deps.runnerTransport?.runBrief) {
+			try {
+				const workspace = await deps.workspaceFactory({
+					config: deps.config,
+					input,
+					taskId: task.id,
+					attempt: task.state.checkpoint.attempt,
+					signal: runtime.signal,
+					getGitToken: () =>
+						getInstallationToken(deps, tokens, input.installationId),
+				});
+				await workspace.cleanup();
+			} catch (error) {
+				deps.logger.warn("Could not clean up the cancelled job workspace", { error });
+			}
 		}
 	}
 	try {

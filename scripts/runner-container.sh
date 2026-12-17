@@ -6,13 +6,15 @@
 #   scripts/runner-container.sh init-env            # extract PIG_RUNNER_* from .env -> .env.runner
 #   scripts/runner-container.sh build               # build pig-runner:latest from Dockerfile.runner
 #   scripts/runner-container.sh run                 # run in foreground (used by launchd)
+#   scripts/runner-container.sh run-sandbox         # run host control plane spawning per-brief microVM sandboxes
 #   scripts/runner-container.sh start               # run detached (without launchd)
 #   scripts/runner-container.sh stop                # stop the running container
 #   scripts/runner-container.sh restart             # restart launchd agent or detached container
 #   scripts/runner-container.sh status              # inspect container, volume, and launchd state
 #   scripts/runner-container.sh logs [-f]           # view container or launchd logs
 #   scripts/runner-container.sh shell               # open /bin/bash inside the running container
-#   scripts/runner-container.sh install-launchd     # install & start macOS LaunchAgent
+#   scripts/runner-container.sh install-launchd     # install & start macOS LaunchAgent (container mode)
+#   scripts/runner-container.sh install-launchd-sandbox # install & start LaunchAgent in per-brief microVM sandbox mode
 #   scripts/runner-container.sh uninstall-launchd   # unload & remove macOS LaunchAgent
 #
 # Tunable environment variables:
@@ -43,6 +45,8 @@ MEMORY="${PIG_RUNNER_MEMORY:-6G}"
 ENV_FILE="${PIG_RUNNER_ENV_FILE:-$REPO_ROOT/.env.runner}"
 LAUNCHD_LABEL="${PIG_RUNNER_LAUNCHD_LABEL:-com.pig.runner.container}"
 LAUNCHD_PLIST="$HOME/Library/LaunchAgents/${LAUNCHD_LABEL}.plist"
+HOST_WORKSPACE_ROOT="${PIG_RUNNER_HOST_WORKSPACE_ROOT:-$HOME/.pig-runner-workspaces}"
+NODE_BIN="${PIG_RUNNER_NODE_BIN:-$(command -v node || true)}"
 LOG_DIR="$HOME/Library/Logs"
 STDOUT_LOG="$LOG_DIR/pig-runner-container.log"
 STDERR_LOG="$LOG_DIR/pig-runner-container.err.log"
@@ -283,6 +287,22 @@ cmd_run() {
 	exit "$status"
 }
 
+cmd_run_sandbox() {
+	ensure_container_system
+	require_image
+	validate_env_file
+	[ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ] || fail "node binary not found; set PIG_RUNNER_NODE_BIN or add Node 24+ to PATH"
+	[ -f "$REPO_ROOT/dist/runner/main.js" ] || fail "dist/runner/main.js not found; run npm run build first"
+
+	mkdir -p "$HOST_WORKSPACE_ROOT"
+	step "Starting host runner control plane with per-brief Apple Container sandboxes (image: $IMAGE_NAME, root: $HOST_WORKSPACE_ROOT)"
+	exec env \
+		PIG_RUNNER_SANDBOX="apple-container" \
+		PIG_RUNNER_SANDBOX_IMAGE="$IMAGE_NAME" \
+		PIG_RUNNER_WORKSPACE_ROOT="$HOST_WORKSPACE_ROOT" \
+		"$NODE_BIN" --env-file="$ENV_FILE" "$REPO_ROOT/dist/runner/main.js"
+}
+
 cmd_start() {
 	ensure_container_system
 	require_image
@@ -335,6 +355,9 @@ cmd_status() {
 	else
 		printf 'not running\n'
 	fi
+
+	step "Active per-brief sandboxes (pig-sbx-*)"
+	container list | awk 'NR == 1 || $1 ~ /^pig-sbx-/' || true
 
 	step "Volume ($VOLUME_NAME)"
 	if container volume inspect "$VOLUME_NAME" >/dev/null 2>&1; then
@@ -453,6 +476,79 @@ EOF
 	printf 'Logs: %s (stdout), %s (stderr)\n' "$STDOUT_LOG" "$STDERR_LOG"
 }
 
+cmd_install_launchd_sandbox() {
+	ensure_container_system
+	require_image
+	validate_env_file
+	[ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ] || fail "node binary not found; ensure Node 24+ is in PATH"
+	[ -f "$REPO_ROOT/dist/runner/main.js" ] || fail "dist/runner/main.js not found; run npm run build first"
+
+	mkdir -p "$HOME/Library/LaunchAgents" "$LOG_DIR" "$HOST_WORKSPACE_ROOT"
+	# Stop any legacy monolithic runner container so only one runner connects per repo.
+	if container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+		step "Stopping legacy container $CONTAINER_NAME"
+		container stop --time 15 "$CONTAINER_NAME" >/dev/null 2>&1 || true
+		container delete --force "$CONTAINER_NAME" >/dev/null 2>&1 || true
+	fi
+
+	local script_path="$REPO_ROOT/scripts/runner-container.sh"
+	local node_dir
+	node_dir="$(dirname "$NODE_BIN")"
+	cat >"$LAUNCHD_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$(xml_escape "$LAUNCHD_LABEL")</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/env</string>
+		<string>bash</string>
+		<string>$(xml_escape "$script_path")</string>
+		<string>run-sandbox</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>$(xml_escape "$REPO_ROOT")</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>$(xml_escape "$node_dir"):/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>PIG_RUNNER_IMAGE</key>
+		<string>$(xml_escape "$IMAGE_NAME")</string>
+		<key>PIG_RUNNER_ENV_FILE</key>
+		<string>$(xml_escape "$ENV_FILE")</string>
+		<key>PIG_RUNNER_HOST_WORKSPACE_ROOT</key>
+		<string>$(xml_escape "$HOST_WORKSPACE_ROOT")</string>
+		<key>PIG_RUNNER_NODE_BIN</key>
+		<string>$(xml_escape "$NODE_BIN")</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ExitTimeOut</key>
+	<integer>30</integer>
+	<key>StandardOutPath</key>
+	<string>$(xml_escape "$STDOUT_LOG")</string>
+	<key>StandardErrorPath</key>
+	<string>$(xml_escape "$STDERR_LOG")</string>
+</dict>
+</plist>
+EOF
+
+	local domain="gui/$(id -u)"
+	local target="${domain}/${LAUNCHD_LABEL}"
+	step "Loading LaunchAgent $LAUNCHD_LABEL in per-brief microVM sandbox mode ($LAUNCHD_PLIST)"
+	launchctl bootout "$target" >/dev/null 2>&1 || true
+	launchctl bootstrap "$domain" "$LAUNCHD_PLIST"
+	launchctl kickstart -k "$target"
+	printf 'Installed and started %s (per-brief microVM sandbox mode).\n' "$LAUNCHD_LABEL"
+	printf 'Logs: %s (stdout), %s (stderr)\n' "$STDOUT_LOG" "$STDERR_LOG"
+}
+
 cmd_uninstall_launchd() {
 	local target="gui/$(id -u)/${LAUNCHD_LABEL}"
 	step "Unloading LaunchAgent $LAUNCHD_LABEL"
@@ -472,6 +568,7 @@ case "$command_name" in
 	init-env) cmd_init_env "$@" ;;
 	build) cmd_build "$@" ;;
 	run) cmd_run "$@" ;;
+	run-sandbox) cmd_run_sandbox "$@" ;;
 	start) cmd_start "$@" ;;
 	stop) cmd_stop "$@" ;;
 	restart) cmd_restart "$@" ;;
@@ -479,6 +576,7 @@ case "$command_name" in
 	logs) cmd_logs "$@" ;;
 	shell) cmd_shell "$@" ;;
 	install-launchd) cmd_install_launchd "$@" ;;
+	install-launchd-sandbox) cmd_install_launchd_sandbox "$@" ;;
 	uninstall-launchd) cmd_uninstall_launchd "$@" ;;
 	-h | --help | help) usage ;;
 	*)

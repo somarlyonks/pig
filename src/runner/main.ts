@@ -53,10 +53,18 @@ async function main(): Promise<void> {
 	if (!Number.isInteger(port) || port <= 0) {
 		throw new Error("PIG_RUNNER_PORT must be a positive integer");
 	}
+	const pigUrl = process.env.PIG_RUNNER_MODEL_PROXY_URL?.trim() || process.env.PIG_RUNNER_URL?.trim();
+	if (!pigUrl) {
+		logger.warn(
+			"Inbound runner started without PIG_RUNNER_MODEL_PROXY_URL or PIG_RUNNER_URL; model briefs will fail until a Worker proxy URL is configured",
+		);
+	}
 	const runner = await startRunnerServer({
 		port,
 		token: required("PIG_RUNNER_TOKEN"),
 		workspaceRoot,
+		logger,
+		...(pigUrl ? { pigUrl } : {}),
 	});
 	console.log(`PiG runner listening on :${runner.port}`);
 	const shutdown = async () => {

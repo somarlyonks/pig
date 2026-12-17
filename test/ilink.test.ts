@@ -1181,6 +1181,7 @@ test("zero-port outbound relay polls outbox and bridges decrypted inbound media 
 		assert.equal(parts[1]?.mimeType, "image/png");
 		assert.deepEqual(Buffer.from(parts[1]?.data ?? "", "base64"), imagePlaintext);
 
+		await waitUntil(() => relay.status().outboxDelivered >= 1);
 		assert.equal(relay.status().transport, "outbound");
 		assert.equal(relay.status().outboxDelivered, 1);
 	} finally {

@@ -9,9 +9,11 @@ import {
 } from "../ilink/http.ts";
 import { extractRepository } from "../webhooks/extract.ts";
 import { verifyWebhookSignatureWebCrypto } from "../webhooks/verify-webcrypto.ts";
+import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
 import { r2MediaStore } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { IlinkDurableObject } from "./ilink-do.ts";
+import { handleRunnerModelProxy } from "./model-proxy.ts";
 import { RepoDurableObject } from "./repo-do.ts";
 
 function json(body: unknown, status = 200): Response {
@@ -189,6 +191,13 @@ const worker: ExportedHandler<CloudflareEnv> = {
 					return json({ error: "method not allowed" }, 405);
 				}
 				return await handleRunner(request, env, url.pathname.slice("/api".length));
+			}
+			if (url.pathname.startsWith(RUNNER_MODEL_PROXY_PREFIX)) {
+				return (await handleRunnerModelProxy(
+					request as unknown as Request,
+					env,
+					url,
+				)) as unknown as ReturnType<NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>>;
 			}
 			if (url.pathname === "/api/dispatch") {
 				if (request.method !== "POST") {

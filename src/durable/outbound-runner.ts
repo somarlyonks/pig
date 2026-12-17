@@ -11,6 +11,7 @@ import type {
 } from "./remote-runner.ts";
 import type { CommitOptions, PushOptions } from "./workspace.ts";
 import type { RunnerCrashHooks } from "./crash-hooks.ts";
+import type { RunnerBriefRequest, RunnerBriefResult } from "./runner-brief.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc } from "@earendil-works/pi-durable";
 
@@ -49,6 +50,62 @@ export const RunnerCallDoc = defineDoc<RunnerCallDocValue>({
 	}),
 	checkpointWhen: () => false,
 });
+
+/**
+ * Multi-slot pending call table so a Durable Object can dispatch parallel
+ * sub-briefs and out-of-band cancellations concurrently without losing
+ * at-most-once delivery tracking across restarts.
+ */
+export interface RunnerCallQueueDocValue {
+	[key: string]: JsonValue;
+	calls: Record<string, RunnerCallDocValue>;
+}
+
+export const RunnerCallQueueDoc = defineDoc<RunnerCallQueueDocValue>({
+	kind: "pig.runner-calls",
+	version: 1,
+	scope: "session",
+	initial: () => ({
+		calls: {},
+	}),
+	checkpointWhen: () => false,
+});
+
+export function takeNextCallForDispatch(
+	doc: RunnerCallQueueDocValue | null,
+): RunnerCall | null {
+	if (!doc?.calls) return null;
+	let oldest: RunnerCallDocValue | null = null;
+	for (const entry of Object.values(doc.calls)) {
+		if (!entry || entry.callId === "" || entry.deliveredAt !== null) continue;
+		if (!oldest || entry.createdAt < oldest.createdAt) {
+			oldest = entry;
+		}
+	}
+	if (!oldest) return null;
+	return {
+		id: oldest.callId,
+		operation: oldest.operation,
+		workspaceId: oldest.workspaceId,
+		args: JSON.parse(JSON.stringify(oldest.args ?? {})) as Record<string, unknown>,
+	};
+}
+
+export function staleQueuedCalls(
+	doc: RunnerCallQueueDocValue | null,
+): { callId: string; operation: string; delivered: boolean }[] {
+	if (!doc?.calls) return [];
+	const items: { callId: string; operation: string; delivered: boolean }[] = [];
+	for (const entry of Object.values(doc.calls)) {
+		if (!entry || entry.callId === "") continue;
+		items.push({
+			callId: entry.callId,
+			operation: entry.operation,
+			delivered: entry.deliveredAt !== null,
+		});
+	}
+	return items;
+}
 
 export function emptyRunnerCall(doc: RunnerCallDocValue | null): boolean {
 	return !doc || doc.callId === "";
@@ -115,7 +172,12 @@ export class RunnerBridge {
 		this.options = options;
 	}
 
-	async call(operation: string, args: Record<string, unknown>, workspaceId?: string): Promise<unknown> {
+	async call(
+		operation: string,
+		args: Record<string, unknown>,
+		workspaceId?: string,
+		options?: { timeoutMs?: number; signal?: AbortSignal },
+	): Promise<unknown> {
 		this.counter += 1;
 		const id = `${this.options.now().toString(36)}-${this.counter}`;
 		const call: RunnerCall = {
@@ -136,7 +198,7 @@ export class RunnerBridge {
 		}
 		this.wakeCallWaiters();
 		this.options.onCallPersisted?.();
-		const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		const timeoutMs = options?.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const timeout = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => {
@@ -147,10 +209,20 @@ export class RunnerBridge {
 				);
 			}, timeoutMs);
 		});
+		const signal = options?.signal;
+		let onAbort: (() => void) | undefined;
+		const aborted = signal
+			? new Promise<never>((_, reject) => {
+					onAbort = () => reject(new Error(`Runner call ${operation} was cancelled.`));
+					if (signal.aborted) onAbort();
+					else signal.addEventListener("abort", onAbort, { once: true });
+				})
+			: null;
 		try {
-			return await Promise.race([settled, timeout]);
+			return await Promise.race(aborted ? [settled, timeout, aborted] : [settled, timeout]);
 		} finally {
 			if (timer) clearTimeout(timer);
+			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
 			this.waiters.delete(id);
 			await this.options.clear(id).catch(() => undefined);
 		}
@@ -208,8 +280,13 @@ export class OutboundRunnerClient implements RunnerTransport {
 		this.bridge = bridge;
 	}
 
-	private async call<T>(operation: string, args: Record<string, unknown>, workspaceId?: string): Promise<T> {
-		return (await this.bridge.call(operation, args, workspaceId)) as T;
+	private async call<T>(
+		operation: string,
+		args: Record<string, unknown>,
+		workspaceId?: string,
+		options?: { timeoutMs?: number; signal?: AbortSignal },
+	): Promise<T> {
+		return (await this.bridge.call(operation, args, workspaceId, options)) as T;
 	}
 
 	createWorkspace(input: CreateWorkspaceInput): Promise<RunnerWorkspace> {
@@ -282,5 +359,33 @@ export class OutboundRunnerClient implements RunnerTransport {
 
 	cleanup(workspaceId: string): Promise<unknown> {
 		return this.call("cleanup", {}, workspaceId);
+	}
+
+	runBrief(brief: RunnerBriefRequest, signal?: AbortSignal): Promise<RunnerBriefResult> {
+		let cancelled = false;
+		const onAbort = () => {
+			if (cancelled) return;
+			cancelled = true;
+			void this.cancelBrief(brief.briefId).catch(() => undefined);
+		};
+		if (signal) {
+			if (signal.aborted) onAbort();
+			else signal.addEventListener("abort", onAbort, { once: true });
+		}
+		return this.call<RunnerBriefResult>(
+			"run-brief",
+			brief as unknown as Record<string, unknown>,
+			undefined,
+			{
+				timeoutMs: Math.max(brief.timeoutMs + 30_000, 60_000),
+				...(signal ? { signal } : {}),
+			},
+		).finally(() => {
+			if (signal) signal.removeEventListener("abort", onAbort);
+		});
+	}
+
+	cancelBrief(briefId: string): Promise<unknown> {
+		return this.call("cancel-brief", { briefId }, undefined, { timeoutMs: 15_000 });
 	}
 }

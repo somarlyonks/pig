@@ -1,0 +1,1748 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Octokit } from "@octokit/rest";
+import { createModels } from "@earendil-works/pi-ai/models";
+import {
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
+import { MemoryStorage } from "@earendil-works/pi-durable";
+import {
+	mergeReviewsDeterministically,
+	parseSplitPlan,
+	planReviewSplit,
+	synthesizeSplitReview,
+	type ReviewCommitInfo,
+} from "../src/agent/review-split.ts";
+import { handleRunnerModelProxy } from "../src/cloudflare/model-proxy.ts";
+import {
+	OutboundRunnerClient,
+	RunnerBridge,
+	takeNextCallForDispatch,
+	type RunnerCall,
+	type RunnerCallDocValue,
+	type RunnerCallQueueDocValue,
+} from "../src/durable/outbound-runner.ts";
+import {
+	serializeBriefModel,
+	type ReviewBriefRequest,
+	type WorkBriefRequest,
+} from "../src/durable/runner-brief.ts";
+import { runGit } from "../src/git.ts";
+import type { CodingJobContext } from "../src/jobs/context.ts";
+import { runReviewJob } from "../src/jobs/handlers/review.ts";
+import { runWorkJob } from "../src/jobs/handlers/work.ts";
+import type { ReviewJobRequest, WorkJobRequest } from "../src/jobs/types.ts";
+import type { Logger } from "../src/logger.ts";
+import { defaultRepoConfig } from "../src/repo-config.ts";
+import { SecretMasker } from "../src/secrets.ts";
+import { isPathInsideCheckout, RunnerBriefRuntime } from "../src/runner/brief-runtime.ts";
+import {
+	buildAppleContainerStartArgs,
+	extractSandboxOwnerPid,
+	sandboxContainerName,
+	type BriefSandbox,
+	type BriefSandboxProvider,
+	type BriefSandboxStartOptions,
+} from "../src/runner/sandbox.ts";
+
+function silentLogger(): Logger {
+	const logger: Logger = {
+		debug: () => {},
+		info: () => {},
+		warn: () => {},
+		error: () => {},
+		child: () => logger,
+	};
+	return logger;
+}
+
+async function createMultiCommitRepo(): Promise<{
+	root: string;
+	bare: string;
+	baseSha: string;
+	commit1Sha: string;
+	commit2Sha: string;
+}> {
+	const root = mkdtempSync(join(tmpdir(), "pig-brief-repo-"));
+	const work = join(root, "work");
+	mkdirSync(work, { recursive: true });
+	await runGit(["init", "-q", "-b", "main"], { cwd: work });
+	writeFileSync(join(work, "a.ts"), "export const a = 1;\n");
+	writeFileSync(join(work, "b.ts"), "export const b = 1;\n");
+	await runGit(["add", "."], { cwd: work });
+	await runGit(
+		["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-q", "-m", "initial"],
+		{ cwd: work },
+	);
+	const baseSha = (await runGit(["rev-parse", "HEAD"], { cwd: work })).stdout.trim();
+
+	await runGit(["checkout", "-q", "-b", "feat/split"], { cwd: work });
+	writeFileSync(join(work, "a.ts"), "export const a = 2;\nexport const a2 = 3;\n");
+	await runGit(["add", "."], { cwd: work });
+	await runGit(
+		["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-q", "-m", "feat: update module A"],
+		{ cwd: work },
+	);
+	const commit1Sha = (await runGit(["rev-parse", "HEAD"], { cwd: work })).stdout.trim();
+
+	writeFileSync(join(work, "b.ts"), "export const b = 2;\nexport const b2 = 4;\n");
+	await runGit(["add", "."], { cwd: work });
+	await runGit(
+		["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-q", "-m", "feat: update module B"],
+		{ cwd: work },
+	);
+	const commit2Sha = (await runGit(["rev-parse", "HEAD"], { cwd: work })).stdout.trim();
+
+	const bare = join(root, "bare.git");
+	await runGit(["clone", "-q", "--bare", work, bare], { cwd: root });
+	await runGit(["update-ref", "refs/pull/42/head", commit2Sha], { cwd: bare });
+
+	return { root, bare, baseSha, commit1Sha, commit2Sha };
+}
+
+test("Worker model proxy authenticates runner token, blocks traversal, injects gateway secret, and streams", async () => {
+	const env = {
+		PIG_RUNNER_TOKEN: "runner-secret",
+		PIG_MODEL_GATEWAY: JSON.stringify({
+			baseUrl: "https://gateway.example.invalid/v1",
+			apiKey: "upstream-gateway-secret",
+			models: ["deepseek-v4"],
+		}),
+		ANTHROPIC_API_KEY: "anthropic-secret",
+	};
+
+	// Unauthorized request rejected.
+	const unauth = await handleRunnerModelProxy(
+		new Request("https://pig.example/api/runner/model-proxy/gateway/chat/completions", {
+			method: "POST",
+			headers: { authorization: "Bearer wrong-token" },
+		}),
+		env,
+		new URL("https://pig.example/api/runner/model-proxy/gateway/chat/completions"),
+	);
+	assert.equal(unauth.status, 401);
+
+	// Path traversal rejected.
+	const traversal = await handleRunnerModelProxy(
+		new Request("https://pig.example/api/runner/model-proxy/gateway/..%2Fadmin", {
+			method: "POST",
+			headers: { authorization: "Bearer runner-secret" },
+		}),
+		env,
+		new URL("https://pig.example/api/runner/model-proxy/gateway/..%2Fadmin"),
+	);
+	assert.equal(traversal.status, 400);
+
+	// Unconfigured provider rejected.
+	const missingProvider = await handleRunnerModelProxy(
+		new Request("https://pig.example/api/runner/model-proxy/openai/chat/completions", {
+			method: "POST",
+			headers: { authorization: "Bearer runner-secret" },
+		}),
+		env,
+		new URL("https://pig.example/api/runner/model-proxy/openai/chat/completions"),
+	);
+	assert.equal(missingProvider.status, 404);
+
+	// Valid gateway proxy strips runner token + cf-* headers, deduplicates /v1, injects upstream key, streams body.
+	let capturedUrl = "";
+	let capturedHeaders = new Headers();
+	const proxied = await handleRunnerModelProxy(
+		new Request("https://pig.example/api/runner/model-proxy/gateway/v1/chat/completions?stream=1", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-type": "application/json",
+				"accept-encoding": "gzip, deflate",
+				"cf-connecting-ip": "1.2.3.4",
+			},
+			body: JSON.stringify({ model: "deepseek-v4", messages: [] }),
+		}),
+		env,
+		new URL("https://pig.example/api/runner/model-proxy/gateway/v1/chat/completions?stream=1"),
+		async (input, init) => {
+			capturedUrl = String(input);
+			capturedHeaders = new Headers(init?.headers);
+			return new Response("data: {\"ok\":true}\n\n", {
+				status: 200,
+				headers: {
+					"content-type": "text/event-stream",
+					"content-encoding": "gzip",
+					"content-length": "999",
+				},
+			});
+		},
+	);
+	assert.equal(proxied.status, 200);
+	assert.equal(proxied.headers.get("cache-control"), "no-store");
+	assert.equal(proxied.headers.get("content-encoding"), null);
+	assert.equal(proxied.headers.get("content-length"), null);
+	assert.equal(capturedUrl, "https://gateway.example.invalid/v1/chat/completions?stream=1");
+	assert.equal(capturedHeaders.get("authorization"), "Bearer upstream-gateway-secret");
+	assert.equal(capturedHeaders.get("accept-encoding"), null);
+	assert.equal(capturedHeaders.get("cf-connecting-ip"), null);
+	assert.equal(await proxied.text(), "data: {\"ok\":true}\n\n");
+
+	// Anthropic x-api-key auth forwarding + case-insensitive Bearer + trailing slash support.
+	let anthropicKey = "";
+	const anthropicRes = await handleRunnerModelProxy(
+		new Request("https://pig.example/api/runner/model-proxy/anthropic/v1/messages", {
+			method: "POST",
+			headers: { "x-api-key": "runner-secret", "anthropic-version": "2023-06-01" },
+			body: "{}",
+		}),
+		env,
+		new URL("https://pig.example/api/runner/model-proxy/anthropic/v1/messages"),
+		async (_input, init) => {
+			anthropicKey = new Headers(init?.headers).get("x-api-key") ?? "";
+			return Response.json({ id: "msg_1" });
+		},
+	);
+	assert.equal(anthropicRes.status, 200);
+	assert.equal(anthropicKey, "anthropic-secret");
+
+	const trailingSlashRes = await handleRunnerModelProxy(
+		new Request("https://pig.example/api/runner/model-proxy/gateway/v1/models/", {
+			method: "GET",
+			headers: { authorization: "bearer runner-secret" },
+		}),
+		env,
+		new URL("https://pig.example/api/runner/model-proxy/gateway/v1/models/"),
+		async () => Response.json({ data: [] }),
+	);
+	assert.equal(trailingSlashRes.status, 200);
+
+	// Malformed PIG_MODEL_GATEWAY returns a clean 404 instead of throwing 500.
+	const badGatewayRes = await handleRunnerModelProxy(
+		new Request("https://pig.example/api/runner/model-proxy/gateway/v1/chat/completions", {
+			method: "POST",
+			headers: { authorization: "Bearer runner-secret" },
+			body: "{}",
+		}),
+		{ PIG_RUNNER_TOKEN: "runner-secret", PIG_MODEL_GATEWAY: "{not-json" },
+		new URL("https://pig.example/api/runner/model-proxy/gateway/v1/chat/completions"),
+	);
+	assert.equal(badGatewayRes.status, 404);
+});
+
+test("parseSplitPlan validates commits, attaches omitted commits, and falls back when fewer than 2 groups", () => {
+	const commits: ReviewCommitInfo[] = [
+		{ sha: "1111111111111111111111111111111111111111", message: "feat: first" },
+		{ sha: "2222222222222222222222222222222222222222", message: "feat: second" },
+		{ sha: "3333333333333333333333333333333333333333", message: "chore: third" },
+	];
+
+	const plan = parseSplitPlan(
+		{
+			split: true,
+			reason: "distinct modules",
+			groups: [
+				{ title: "First", commits: ["11111111"], focus: "check A" },
+				{ title: "Second", commits: ["22222222", "11111111", "deadbeef"], focus: "check B" },
+			],
+		},
+		commits,
+	);
+	assert.equal(plan.split, true);
+	assert.equal(plan.groups.length, 2);
+	assert.deepEqual(
+		plan.groups[0]?.commits.map((c) => c.sha),
+		[commits[0]!.sha],
+	);
+	// Omitted commit 3 is attached to the last group so nothing is dropped; duplicate & unknown SHAs ignored.
+	assert.deepEqual(
+		plan.groups[1]?.commits.map((c) => c.sha),
+		[commits[1]!.sha, commits[2]!.sha],
+	);
+
+	const single = parseSplitPlan(
+		{ split: true, groups: [{ title: "Only one", commits: ["11111111"] }] },
+		commits,
+	);
+	assert.equal(single.split, false);
+	assert.equal(single.groups.length, 0);
+});
+
+test("planReviewSplit respects SubQ decision model gate and falls back to LLM grouping when approved", async () => {
+	const commits: ReviewCommitInfo[] = [
+		{ sha: "aaaaaaa111111111111111111111111111111111", message: "feat: module A" },
+		{ sha: "bbbbbbb222222222222222222222222222222222", message: "feat: module B" },
+	];
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const model = models.getModel(faux.provider.id, "faux-1")!;
+
+	// When SubQ says should_split = 0.2, LLM grouping is not even called.
+	let llmCalls = 0;
+	const originalComplete = models.complete.bind(models);
+	models.complete = (async (...args: Parameters<typeof originalComplete>) => {
+		llmCalls += 1;
+		return originalComplete(...args);
+	}) as typeof models.complete;
+	const noSplit = await planReviewSplit(
+		{
+			models,
+			model,
+			logger: silentLogger(),
+			now: () => 1_000,
+			decisionEndpoint: {
+				baseUrl: "https://subq.invalid",
+				apiKey: "k",
+				model: "subq-snap",
+				fetch: async () =>
+					Response.json({ answers: { should_split: { noul: 0.2 } } }),
+			},
+		},
+		{
+			repo: "acme/app",
+			prNumber: 42,
+			title: "Small fix",
+			body: "",
+			commits,
+			changedFiles: [{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 }],
+			focus: null,
+		},
+	);
+	assert.equal(noSplit.split, false);
+	assert.equal(llmCalls, 0);
+
+	// When SubQ says should_split = 0.85, LLM planner produces the commit groups.
+	faux.setResponses([
+		fauxAssistantMessage(
+			JSON.stringify({
+				split: true,
+				reason: "independent modules",
+				groups: [
+					{ title: "Module A", commits: ["aaaaaaa1"], focus: "check A" },
+					{ title: "Module B", commits: ["bbbbbbb2"], focus: "check B" },
+				],
+			}),
+		),
+	]);
+	const yesSplit = await planReviewSplit(
+		{
+			models,
+			model,
+			logger: silentLogger(),
+			now: () => 1_000,
+			decisionEndpoint: {
+				baseUrl: "https://subq.invalid",
+				apiKey: "k",
+				model: "subq-snap",
+				fetch: async () =>
+					Response.json({ answers: { should_split: { noul: 0.85 } } }),
+			},
+		},
+		{
+			repo: "acme/app",
+			prNumber: 42,
+			title: "Two modules",
+			body: "",
+			commits,
+			changedFiles: [
+				{ filename: "a.ts", status: "modified", additions: 40, deletions: 5 },
+				{ filename: "b.ts", status: "modified", additions: 50, deletions: 10 },
+			],
+			focus: null,
+		},
+	);
+	assert.equal(yesSplit.split, true);
+	assert.equal(yesSplit.groups.length, 2);
+	assert.equal(llmCalls, 1);
+
+	// Deterministic merge deduplicates overlapping findings and keeps highest severity.
+	const merged = mergeReviewsDeterministically(
+		[
+			{
+				groupTitle: "Group A",
+				commits: [commits[0]!],
+				review: {
+					summary: "Checked A.",
+					verdict: "comment",
+					findings: [
+						{ path: "a.ts", line: 2, side: "RIGHT", severity: "nit", body: "minor note" },
+					],
+				},
+			},
+			{
+				groupTitle: "Group B",
+				commits: [commits[1]!],
+				review: {
+					summary: "Checked B.",
+					verdict: "request_changes",
+					findings: [
+						{ path: "a.ts", line: 2, side: "RIGHT", severity: "blocker", body: "critical bug" },
+					],
+				},
+			},
+		],
+		10,
+	);
+	assert.equal(merged.verdict, "request_changes");
+	assert.equal(merged.findings.length, 1);
+	assert.equal(merged.findings[0]?.severity, "blocker");
+});
+
+test("RunnerBriefRuntime runs parallel commit-split review briefs locally, verifies idempotency, and runs work briefs with workflow guard", async () => {
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-brief-runtime-"));
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const fauxModel = models.getModel(faux.provider.id, "faux-1")!;
+	const modelSpec = serializeBriefModel(fauxModel, null);
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+	});
+
+	try {
+		// Use separate faux providers for parallel briefs so each group draws deterministic turns.
+		const fauxB = fauxProvider({ provider: "faux-b", models: [{ id: "faux-review-b" }] });
+		models.setProvider(fauxB.provider);
+		const modelSpecB = serializeBriefModel(models.getModel(fauxB.provider.id, "faux-review-b")!, null);
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("git_diff", { commit: repo.commit1Sha, path: "a.ts" }),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				fauxToolCall("write", {
+					path: ".pig/review.json",
+					content: JSON.stringify({
+						summary: "Found issue in module A.",
+						verdict: "comment",
+						findings: [
+							{
+								path: "a.ts",
+								line: 2,
+								side: "RIGHT",
+								severity: "issue",
+								body: "Check a2 export.",
+							},
+						],
+					}),
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Review A done."),
+		]);
+		fauxB.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("git_diff", { path: "b.ts", contextLines: 5 }),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				fauxToolCall("write", {
+					path: ".pig/review.json",
+					content: JSON.stringify({
+						summary: "Module B looks good.",
+						verdict: "approve",
+						findings: [],
+					}),
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Review B done."),
+		]);
+
+		const makeReviewBrief = (
+			briefId: string,
+			sha: string,
+			title: string,
+			spec = modelSpec,
+		): ReviewBriefRequest => ({
+			kind: "review",
+			briefId,
+			jobId: "job-42",
+			repo: "acme/app",
+			attempt: 1,
+			remoteUrl: repo.bare,
+			gitToken: "fake-token",
+			prNumber: 42,
+			baseRef: "main",
+			baseSha: repo.baseSha,
+			headRef: "feat/split",
+			headSha: repo.commit2Sha,
+			title: "Split PR",
+			body: "Updates modules A and B",
+			author: "alice",
+			focus: null,
+			inlineContext: null,
+			changedFiles: [
+				{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 },
+				{ filename: "b.ts", status: "modified", additions: 2, deletions: 1 },
+			],
+			commits: [{ sha, message: title }],
+			groupTitle: title,
+			groupFocus: `Inspect ${title}`,
+			maxFindings: 10,
+			maxTurns: 20,
+			timeoutMs: 30_000,
+			model: spec,
+			instructions: "Review the diff and write .pig/review.json.",
+			prompt: `Review ${title}`,
+		});
+
+		const briefA = makeReviewBrief("job-42:a1:g1", repo.commit1Sha, "Module A", modelSpec);
+		const briefB = makeReviewBrief("job-42:a1:g2", repo.commit2Sha, "Module B", modelSpecB);
+		// Also send a concurrent duplicate of briefA to verify synchronous inFlight deduplication.
+		const [resA, resADup, resB] = await Promise.all([
+			runtime.runBrief(briefA),
+			runtime.runBrief(briefA),
+			runtime.runBrief(briefB),
+		]);
+
+		assert.equal(resA.kind, "review");
+		assert.equal(resA.status, "done");
+		assert.equal(resA.review?.summary, "Found issue in module A.");
+		assert.equal(resA.review?.findings.length, 1);
+		assert.deepEqual(resADup, resA);
+		assert.equal(resB.kind, "review");
+		assert.equal(resB.status, "done");
+		assert.equal(resB.review?.summary, "Module B looks good.");
+		assert.deepEqual(resB.review?.findings, []);
+		assert.ok(resA.diffIndex);
+		assert.ok(resA.diffIndex.files.some((file) => file.path === "a.ts"));
+		assert.ok(resA.diffIndex.files.some((file) => file.path === "b.ts"));
+
+		// Replaying an already completed briefId returns the persisted durable result without invoking the model again.
+		const replayed = await runtime.runBrief(
+			makeReviewBrief("job-42:a1:g1", repo.commit1Sha, "Module A"),
+		);
+		assert.deepEqual(replayed, resA);
+
+		// When a review brief hits turn_limit during inspection, RunnerBriefRuntime runs a bounded wrap-up pass
+		// on the same conversation so the reviewer still writes `.pig/review.json` instead of discarding its work.
+		faux.setResponses([
+			// Turn 1 hits maxTurns: 1
+			fauxAssistantMessage(fauxToolCall("git_diff", { path: "a.ts" }), {
+				stopReason: "toolUse",
+			}),
+			// Wrap-up turn writes `.pig/review.json`
+			fauxAssistantMessage(
+				fauxToolCall("write", {
+					path: ".pig/review.json",
+					content: JSON.stringify({
+						summary: "Wrapped up cleanly after turn limit.",
+						verdict: "comment",
+						findings: [
+							{
+								path: "a.ts",
+								line: 2,
+								side: "RIGHT",
+								severity: "nit",
+								body: "Found before wrap-up.",
+							},
+						],
+					}),
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Wrap-up complete."),
+		]);
+		const wrappedRes = await runtime.runBrief({
+			...makeReviewBrief("job-42:a1:wrapup-test", repo.commit1Sha, "Wrapup"),
+			maxTurns: 1,
+		});
+		assert.equal(wrappedRes.kind, "review");
+		assert.equal(wrappedRes.status, "done");
+		assert.equal(wrappedRes.review?.summary, "Wrapped up cleanly after turn limit.");
+		assert.equal(wrappedRes.review?.findings.length, 1);
+
+		// Work brief edits a regular file AND a forbidden workflow file; runner reverts workflow and pushes branch.
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("write", { path: "feature.ts", content: "export const ok = true;\n" }),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				fauxToolCall("write", { path: ".github/workflows/ci.yml", content: "name: bad\n" }),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				fauxToolCall("write", {
+					path: ".pig/result.json",
+					content: JSON.stringify({
+						title: "Add feature.ts",
+						body: "Adds feature.ts",
+						commit_message: "feat: add feature.ts",
+						summary: "Added feature.ts",
+					}),
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done."),
+		]);
+
+		const workBrief: WorkBriefRequest = {
+			kind: "work",
+			briefId: "job-99:a1",
+			jobId: "job-99",
+			repo: "acme/app",
+			attempt: 1,
+			remoteUrl: repo.bare,
+			gitToken: "fake-token",
+			checkoutRef: "main",
+			localBranch: "pig/99-feature",
+			defaultBranch: "main",
+			target: "new",
+			allowWorkflowChanges: false,
+			commitAuthor: { name: "pig[bot]", email: "1+pig[bot]@users.noreply.github.com" },
+			fallbackCommitTitle: "Add feature",
+			fallbackPrTitle: "Add feature",
+			maxTurns: 20,
+			timeoutMs: 30_000,
+			model: modelSpec,
+			instructions: "Implement the requested change.",
+			prompt: "Add feature.ts",
+		};
+		const workRes = await runtime.runBrief(workBrief);
+		assert.equal(workRes.kind, "work");
+		assert.equal(workRes.status, "done");
+		assert.equal(workRes.pushed, true);
+		assert.match(workRes.commitSha ?? "", /^[0-9a-f]{40}$/);
+		assert.deepEqual(workRes.revertedWorkflows, [".github/workflows/ci.yml"]);
+		assert.deepEqual(workRes.changedPaths, ["feature.ts"]);
+
+		const refs = await runGit(["ls-remote", repo.bare], { cwd: repo.root });
+		assert.match(refs.stdout, /refs\/heads\/pig\/99-feature/);
+
+		// Refuses to work directly on the default branch.
+		const blocked = await runtime.runBrief({
+			...workBrief,
+			briefId: "job-100:a1",
+			localBranch: "main",
+		});
+		assert.equal(blocked.status, "failed");
+		assert.equal(blocked.retryable, false);
+	} finally {
+		await runtime.close();
+		rmSync(repo.root, { recursive: true, force: true });
+		rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
+
+test("end-to-end brief review and work jobs run over multi-slot outbound RunnerBridge with commit split and synthesis", async () => {
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-e2e-brief-"));
+
+	// Separate model runtime for PiG DO (planner + synthesizer) and Runner (brief agent).
+	const doFaux = fauxProvider({ models: [{ id: "faux-do" }] });
+	const doModels = createModels();
+	doModels.setProvider(doFaux.provider);
+	const doModel = doModels.getModel(doFaux.provider.id, "faux-do")!;
+
+	const runnerFaux = fauxProvider({ models: [{ id: "faux-do" }] });
+	const runnerModels = createModels();
+	runnerModels.setProvider(runnerFaux.provider);
+
+	const briefRuntime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models: runnerModels,
+	});
+
+	// Multi-slot RunnerBridge simulating RepoDurableObject's RunnerCallQueueDoc.
+	const queueDoc: RunnerCallQueueDocValue = { calls: {} };
+	const bridge = new RunnerBridge({
+		now: () => Date.now(),
+		persist: async (call: RunnerCall) => {
+			queueDoc.calls[call.id] = {
+				callId: call.id,
+				operation: call.operation,
+				workspaceId: call.workspaceId,
+				args: JSON.parse(JSON.stringify(call.args)),
+				createdAt: Date.now(),
+				deliveredAt: null,
+			} satisfies RunnerCallDocValue;
+		},
+		clear: async (callId: string) => {
+			delete queueDoc.calls[callId];
+		},
+		claim: async () => {
+			const next = takeNextCallForDispatch(queueDoc);
+			if (!next) return null;
+			const entry = queueDoc.calls[next.id];
+			if (entry) entry.deliveredAt = Date.now();
+			return next;
+		},
+		onCallPersisted: () => {
+			void (async () => {
+				for (;;) {
+					const call = await bridge.poll();
+					if (!call) return;
+					void (async () => {
+						try {
+							const result =
+								call.operation === "run-brief"
+									? await briefRuntime.runBrief(
+											call.args as unknown as ReviewBriefRequest | WorkBriefRequest,
+										)
+									: await briefRuntime.cancelBrief(String(call.args.briefId ?? ""));
+							await bridge.complete(call.id, result, null);
+						} catch (error) {
+							await bridge.complete(
+								call.id,
+								null,
+								error instanceof Error ? error.message : String(error),
+							);
+						}
+					})();
+				}
+			})();
+		},
+	});
+	const transport = new OutboundRunnerClient(bridge);
+
+	try {
+		// 1. Review job: DO splits 2 commits into 2 parallel sub-briefs, runner runs both, DO synthesizes and posts 1 review.
+		doFaux.setResponses([
+			// Split planner response
+			fauxAssistantMessage(
+				JSON.stringify({
+					split: true,
+					reason: "Two independent module commits",
+					groups: [
+						{ title: "Module A", commits: [repo.commit1Sha], focus: "Check a.ts" },
+						{ title: "Module B", commits: [repo.commit2Sha], focus: "Check b.ts" },
+					],
+				}),
+			),
+			// Synthesis response
+			fauxAssistantMessage(
+				JSON.stringify({
+					summary: "Synthesized review across Module A and Module B.",
+					verdict: "comment",
+					findings: [
+						{
+							path: "a.ts",
+							line: 2,
+							side: "RIGHT",
+							severity: "issue",
+							body: "Verify a2 constant.",
+						},
+					],
+				}),
+			),
+		]);
+		runnerFaux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("write", {
+					path: ".pig/review.json",
+					content: JSON.stringify({
+						summary: "Issue in A",
+						verdict: "comment",
+						findings: [
+							{
+								path: "a.ts",
+								line: 2,
+								side: "RIGHT",
+								severity: "issue",
+								body: "Verify a2 constant.",
+							},
+						],
+					}),
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("A done"),
+			fauxAssistantMessage(
+				fauxToolCall("write", {
+					path: ".pig/review.json",
+					content: JSON.stringify({
+						summary: "B clean",
+						verdict: "approve",
+						findings: [],
+					}),
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("B done"),
+		]);
+
+		const postedReviews: { body: string; event: string; comments: unknown[] }[] = [];
+		const deletedReactions: number[] = [];
+		const octokit = {
+			pulls: {
+				get: async () => ({
+					data: {
+						number: 42,
+						title: "Split modules A and B",
+						body: "PR body",
+						state: "open",
+						merged: false,
+						draft: false,
+						user: { login: "alice" },
+						base: { ref: "main", sha: repo.baseSha },
+						head: { ref: "feat/split", sha: repo.commit2Sha },
+					},
+				}),
+				listFiles: async () => ({
+					data: [
+						{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 },
+						{ filename: "b.ts", status: "modified", additions: 2, deletions: 1 },
+					],
+				}),
+				listCommits: async () => ({
+					data: [
+						{ sha: repo.commit1Sha, commit: { message: "feat: update module A" } },
+						{ sha: repo.commit2Sha, commit: { message: "feat: update module B" } },
+					],
+				}),
+				listReviews: async () => ({ data: [] }),
+				createReview: async (params: { body: string; event: string; comments: unknown[] }) => {
+					postedReviews.push(params);
+					return { data: { html_url: "https://github.com/acme/app/pull/42#pullrequestreview-1" } };
+				},
+			},
+			reactions: {
+				createForIssue: async () => ({ data: { id: 777 } }),
+				deleteForIssue: async (params: { reaction_id: number }) => {
+					deletedReactions.push(params.reaction_id);
+					return { data: {} };
+				},
+			},
+			issues: {
+				get: async () => ({
+					data: { number: 7, title: "Work issue", body: "Add c.ts", state: "open", user: { login: "alice" } },
+				}),
+				listComments: async () => ({ data: [] }),
+			},
+			users: {
+				getByUsername: async () => ({ data: { id: 12345 } }),
+			},
+		} as unknown as Octokit;
+
+		const controller = new AbortController();
+		const events: string[] = [];
+		const reviewRequest: ReviewJobRequest = {
+			kind: "review",
+			origin: "github",
+			auto: true,
+			headSha: repo.commit2Sha,
+			focus: null,
+			actor: "alice",
+			source: { type: "pull_request", number: 42, title: "Split modules A and B" },
+			trigger: {
+				commentId: null,
+				commentBody: "",
+				commentAuthor: "alice",
+				reviewComment: null,
+			},
+			receivedAt: Date.now(),
+		};
+		const reviewContext: CodingJobContext = {
+			job: {
+				id: "job-review-42",
+				installationId: 1,
+				repo: "acme/app",
+				kind: "review",
+				attempts: 1,
+				maxAttempts: 2,
+				createdAt: Date.now(),
+			},
+			request: reviewRequest,
+			repoInfo: {
+				owner: "acme",
+				name: "app",
+				fullName: "acme/app",
+				defaultBranch: "main",
+				archived: false,
+			},
+			config: defaultRepoConfig(),
+			octokit,
+			appSlug: "pig",
+			appId: 1,
+			logger: silentLogger(),
+			signal: controller.signal,
+			checkpoint: null,
+			setCheckpoint: async () => {},
+			updateProgress: async () => {},
+			setProgressAnchor: () => {},
+			cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
+			listJobs: async () => [],
+			addEvent: async (_level, message) => {
+				events.push(message);
+			},
+			now: () => Date.now(),
+			workspace: {} as never,
+			settings: {
+				model: { provider: doModel.provider, modelId: doModel.id },
+				thinking: null,
+				timeoutMs: 30_000,
+			},
+			agent: async () => {
+				throw new Error("Local agent should not be invoked when runnerBrief is active");
+			},
+			runnerBrief: {
+				runReviewBrief: (brief, signal) =>
+					transport.runBrief(brief, signal) as Promise<
+						import("../src/durable/runner-brief.ts").ReviewBriefResult
+					>,
+				runWorkBrief: (brief, signal) =>
+					transport.runBrief(brief, signal) as Promise<
+						import("../src/durable/runner-brief.ts").WorkBriefResult
+					>,
+				cancelBrief: async (briefId) => {
+					await transport.cancelBrief(briefId);
+				},
+				getGitToken: async () => "fake-token",
+				remoteUrl: repo.bare,
+				model: serializeBriefModel(doModel, null),
+				reviewInstructions: "Review carefully.",
+				workInstructions: "Code carefully.",
+				planReviewSplit: (input) =>
+					planReviewSplit(
+						{
+							models: doModels,
+							model: doModel,
+							logger: silentLogger(),
+							now: () => Date.now(),
+							signal: controller.signal,
+						},
+						input,
+					),
+				synthesizeReview: (input) =>
+					synthesizeSplitReview(
+						{
+							models: doModels,
+							model: doModel,
+							logger: silentLogger(),
+							now: () => Date.now(),
+							signal: controller.signal,
+						},
+						input,
+					),
+			},
+		};
+
+		const reviewOutcome = await runReviewJob(reviewContext);
+		assert.equal(postedReviews.length, 1);
+		assert.equal(postedReviews[0]?.comments.length, 1);
+		assert.match(postedReviews[0]?.body ?? "", /Synthesized review across Module A and Module B/);
+		assert.deepEqual(deletedReactions, [777]);
+		assert.ok(events.some((event) => event.includes("2 parallel commit-group review briefs")));
+		assert.equal(reviewOutcome.result.findings, 1);
+
+		// 2. Work job over the same runnerBrief path opens a PR from runner's pushed commit.
+		runnerFaux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("write", { path: "c.ts", content: "export const c = 3;\n" }),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				fauxToolCall("write", {
+					path: ".pig/result.json",
+					content: JSON.stringify({
+						title: "Add c.ts",
+						body: "Adds c.ts",
+						commit_message: "feat: add c.ts",
+						summary: "Added c.ts",
+					}),
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Work done"),
+		]);
+		const createdPrs: { head: string; base: string; title: string }[] = [];
+		const workOctokit = {
+			...octokit,
+			pulls: {
+				...(octokit.pulls as unknown as Record<string, unknown>),
+				list: async () => ({ data: [] }),
+				create: async (params: { head: string; base: string; title: string }) => {
+					createdPrs.push(params);
+					return { data: { html_url: "https://github.com/acme/app/pull/88", number: 88 } };
+				},
+			},
+		} as unknown as Octokit;
+		const workRequest: WorkJobRequest = {
+			kind: "work",
+			origin: "github",
+			target: "new",
+			instructions: "Add c.ts",
+			actor: "alice",
+			source: { type: "issue", number: 7, title: "Work issue" },
+			trigger: {
+				commentId: 100,
+				commentBody: "@pig add c.ts",
+				commentAuthor: "alice",
+				reviewComment: null,
+			},
+			receivedAt: Date.now(),
+		};
+		const workOutcome = await runWorkJob({
+			...reviewContext,
+			job: { ...reviewContext.job, id: "job-work-7", kind: "work" },
+			request: workRequest,
+			octokit: workOctokit,
+		});
+		assert.equal(createdPrs.length, 1);
+		assert.equal(createdPrs[0]?.title, "Add c.ts");
+		assert.match(workOutcome.comment ?? "", /pull\/88/);
+	} finally {
+		await briefRuntime.close();
+		rmSync(repo.root, { recursive: true, force: true });
+		rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
+
+test("RunnerBriefRuntime executes a real pi-ai OpenAI-completions turn through the Worker model proxy without holding upstream keys", async () => {
+	const { createServer } = await import("node:http");
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-proxy-e2e-"));
+
+	// 1. Fake upstream OpenAI-compatible gateway checking for the real upstream API key.
+	let seenUpstreamAuth = "";
+	const upstreamServer = createServer((req, res) => {
+		seenUpstreamAuth = req.headers.authorization ?? "";
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+			const reviewJson = JSON.stringify({
+				summary: "Reviewed cleanly through Worker proxy.",
+				verdict: "approve",
+				findings: [],
+			});
+			const event1 = {
+				id: "chatcmpl-1",
+				object: "chat.completion.chunk",
+				created: 1,
+				model: "demo-model",
+				choices: [{ index: 0, delta: { role: "assistant", content: reviewJson }, finish_reason: null }],
+			};
+			const event2 = {
+				id: "chatcmpl-1",
+				object: "chat.completion.chunk",
+				created: 1,
+				model: "demo-model",
+				choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+				usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+			};
+			res.write(`data: ${JSON.stringify(event1)}\n\n`);
+			res.write(`data: ${JSON.stringify(event2)}\n\n`);
+			res.write("data: [DONE]\n\n");
+			res.end();
+		});
+	});
+	await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", () => resolve()));
+	const upstreamAddr = upstreamServer.address();
+	const upstreamPort = typeof upstreamAddr === "object" && upstreamAddr ? upstreamAddr.port : 0;
+
+	// 2. Local Worker proxy server delegating to handleRunnerModelProxy.
+	const proxyEnv = {
+		PIG_RUNNER_TOKEN: "runner-only-token",
+		PIG_MODEL_GATEWAY: JSON.stringify({
+			baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+			apiKey: "super-secret-upstream-key",
+			models: ["demo-model"],
+		}),
+	};
+	const proxyServer = createServer((req, res) => {
+		void (async () => {
+			const chunks: Buffer[] = [];
+			for await (const chunk of req) {
+				chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+			}
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			const headers = new Headers();
+			for (const [k, v] of Object.entries(req.headers)) {
+				if (typeof v === "string") headers.set(k, v);
+			}
+			const webReq = new Request(url, {
+				method: req.method ?? "GET",
+				headers,
+				...(chunks.length > 0 ? { body: Buffer.concat(chunks) } : {}),
+			});
+			const webRes = await handleRunnerModelProxy(webReq, proxyEnv, url);
+			res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
+			const buf = Buffer.from(await webRes.arrayBuffer());
+			res.end(buf);
+		})();
+	});
+	await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", () => resolve()));
+	const proxyAddr = proxyServer.address();
+	const proxyPort = typeof proxyAddr === "object" && proxyAddr ? proxyAddr.port : 0;
+
+	const briefRuntime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		pigUrl: `http://127.0.0.1:${proxyPort}`,
+		token: "runner-only-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+	});
+
+	try {
+		const res = await briefRuntime.runBrief({
+			kind: "review",
+			briefId: "proxy-e2e:a1",
+			jobId: "proxy-e2e",
+			repo: "acme/app",
+			attempt: 1,
+			remoteUrl: repo.bare,
+			gitToken: "fake-token",
+			prNumber: 42,
+			baseRef: "main",
+			baseSha: repo.baseSha,
+			headRef: "feat/split",
+			headSha: repo.commit2Sha,
+			title: "Proxy E2E PR",
+			body: "Test",
+			author: "alice",
+			focus: null,
+			inlineContext: null,
+			changedFiles: [{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 }],
+			maxFindings: 10,
+			maxTurns: 5,
+			timeoutMs: 30_000,
+			model: {
+				provider: "gateway",
+				id: "demo-model",
+				name: "Demo Model",
+				api: "openai-completions",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 4096,
+				thinking: null,
+			},
+			instructions: "Review the PR.",
+			prompt: "Review it.",
+		});
+		assert.equal(res.kind, "review");
+		assert.equal(res.status, "done");
+		assert.equal(res.review?.verdict, "approve");
+		assert.equal(res.review?.summary, "Reviewed cleanly through Worker proxy.");
+		assert.equal(seenUpstreamAuth, "Bearer super-secret-upstream-key");
+	} finally {
+		await briefRuntime.close();
+		await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+		await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+		rmSync(repo.root, { recursive: true, force: true });
+		rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
+
+test("buildAppleContainerStartArgs enforces offline read-only isolation for reviews and scoped rw mount for work", () => {
+	const name = sandboxContainerName("6753:a1:g1", "n1", 4242);
+	assert.match(name, /^pig-sbx-p4242-[a-z0-9-]+-[0-9a-f]{12}$/);
+	assert.equal(extractSandboxOwnerPid(name), 4242);
+	assert.equal(extractSandboxOwnerPid("pig-sbx-legacy-abcdef123456"), null);
+
+	const roArgs = buildAppleContainerStartArgs(
+		{ image: "pig-runner:latest", reviewCpus: 2, reviewMemory: "2G" },
+		{
+			briefId: "6753:a1:g1",
+			repoDir: "/tmp/brief-repo",
+			mode: "readonly",
+			env: { PIG_BASE_SHA: "aaa", PIG_HEAD_SHA: "bbb" },
+		},
+		name,
+	);
+	assert.ok(roArgs.includes("--network"));
+	assert.equal(roArgs[roArgs.indexOf("--network") + 1], "none");
+	assert.ok(roArgs.includes("--read-only"));
+	assert.ok(roArgs.includes("--tmpfs"));
+	assert.ok(roArgs.includes("--cap-drop"));
+	assert.ok(roArgs.includes("type=bind,source=/tmp/brief-repo,target=/work,readonly"));
+	assert.ok(roArgs.includes("PIG_BASE_SHA=aaa"));
+	assert.ok(roArgs.includes("PIG_HEAD_SHA=bbb"));
+
+	const rwArgs = buildAppleContainerStartArgs(
+		{ image: "pig-runner:latest", workCpus: 3, workMemory: "4G" },
+		{
+			briefId: "6754:a1",
+			repoDir: "/tmp/work-repo",
+			mode: "readwrite",
+		},
+		"pig-sbx-work-1",
+	);
+	// Work sandboxes intentionally retain default container networking (for package/build tooling)
+	// while holding zero GitHub/model/admin credentials; only readonly review microVMs run offline.
+	assert.equal(rwArgs.includes("--network"), false);
+	assert.equal(rwArgs.includes("--read-only"), false);
+	assert.ok(rwArgs.includes("type=bind,source=/tmp/work-repo,target=/work"));
+
+	// Checkout path confinement blocks absolute paths, `..` traversal, and symlinks outside checkout.
+	const base = mkdtempSync(join(tmpdir(), "pig-path-guard-"));
+	try {
+		const checkout = join(base, "repo");
+		const outside = join(base, "secret.env");
+		mkdirSync(join(checkout, "src"), { recursive: true });
+		writeFileSync(join(checkout, "src", "app.ts"), "export const x = 1;\n");
+		writeFileSync(outside, "TOP_SECRET=1\n");
+		symlinkSync(outside, join(checkout, "leak.env"));
+		assert.equal(isPathInsideCheckout(checkout, "src/app.ts"), true);
+		assert.equal(isPathInsideCheckout(checkout, "src/new-dir/new.ts"), true);
+		assert.equal(isPathInsideCheckout(checkout, "../secret.env"), false);
+		assert.equal(isPathInsideCheckout(checkout, outside), false);
+		assert.equal(isPathInsideCheckout(checkout, "leak.env"), false);
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("RunnerBriefRuntime runs sandboxed review with bash + submit_review and closes the microVM cleanly", async () => {
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-sandbox-runtime-"));
+	const faux = fauxProvider({ models: [{ id: "faux-sbx" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const modelSpec = serializeBriefModel(models.getModel(faux.provider.id, "faux-sbx")!, null);
+
+	const startedSandboxes: BriefSandboxStartOptions[] = [];
+	const executedCommands: string[] = [];
+	let closedCount = 0;
+	let reapedCalls = 0;
+
+	const fakeSandboxProvider: BriefSandboxProvider = {
+		kind: "fake-microvm",
+		reapOrphans: async () => {
+			reapedCalls += 1;
+			return 0;
+		},
+		start: async (options): Promise<BriefSandbox> => {
+			startedSandboxes.push(options);
+			return {
+				id: `fake-${startedSandboxes.length}`,
+				mode: options.mode,
+				exec: async ({ command }) => {
+					executedCommands.push(command);
+					return {
+						output: `ran: ${command}\nbase=${options.env?.PIG_BASE_SHA ?? ""}`,
+						exitCode: 0,
+						truncated: false,
+					};
+				},
+				close: async () => {
+					closedCount += 1;
+				},
+			};
+		},
+	};
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+		sandbox: fakeSandboxProvider,
+	});
+
+	try {
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("git_diff", { path: "a.ts" }),
+					fauxToolCall("bash", { command: 'git diff "$PIG_BASE_SHA...$PIG_HEAD_SHA" --stat' }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				fauxToolCall("submit_review", {
+					summary: "Sandboxed review found one issue in a.ts.",
+					verdict: "comment",
+					findings: [
+						{
+							path: "a.ts",
+							line: 2,
+							side: "RIGHT",
+							severity: "issue",
+							body: "Verified via sandboxed git diff.",
+						},
+					],
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Review submitted."),
+		]);
+
+		const res = await runtime.runBrief({
+			kind: "review",
+			briefId: "sbx-review:a1",
+			jobId: "sbx-review",
+			repo: "acme/app",
+			attempt: 1,
+			remoteUrl: repo.bare,
+			gitToken: "fake-token",
+			prNumber: 42,
+			baseRef: "main",
+			baseSha: repo.baseSha,
+			headRef: "feat/split",
+			headSha: repo.commit2Sha,
+			title: "Sandboxed PR",
+			body: "Body",
+			author: "alice",
+			focus: null,
+			inlineContext: null,
+			changedFiles: [{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 }],
+			maxFindings: 10,
+			maxTurns: 10,
+			timeoutMs: 30_000,
+			model: modelSpec,
+			instructions: "Review.",
+			prompt: "Review PR #42.",
+		});
+
+		assert.equal(res.kind, "review");
+		assert.equal(res.status, "done");
+		assert.equal(res.review?.summary, "Sandboxed review found one issue in a.ts.");
+		assert.equal(res.review?.findings.length, 1);
+		assert.equal(startedSandboxes.length, 1);
+		assert.equal(startedSandboxes[0]?.mode, "readonly");
+		assert.equal(startedSandboxes[0]?.env?.PIG_BASE_SHA, repo.baseSha);
+		assert.equal(startedSandboxes[0]?.env?.PIG_HEAD_SHA, repo.commit2Sha);
+		assert.equal(executedCommands.length, 1);
+		assert.match(executedCommands[0] ?? "", /git diff/);
+		assert.equal(closedCount, 1);
+		assert.equal(reapedCalls, 1);
+	} finally {
+		await runtime.close();
+		rmSync(repo.root, { recursive: true, force: true });
+		rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
+
+test("SecretMasker.addTemporary reference-counts transient tokens and cancels sibling sub-briefs on transport failure", async () => {
+	const masker = new SecretMasker(["permanent-secret-1234"]);
+	const release1 = masker.addTemporary("ephemeral-token-abcd");
+	const release2 = masker.addTemporary("ephemeral-token-abcd");
+	assert.equal(masker.mask("tok=ephemeral-token-abcd"), "tok=[secret]");
+	release1();
+	assert.equal(masker.mask("tok=ephemeral-token-abcd"), "tok=[secret]");
+	release2();
+	assert.equal(masker.mask("tok=ephemeral-token-abcd"), "tok=ephemeral-token-abcd");
+	assert.equal(masker.mask("perm=permanent-secret-1234"), "perm=[secret]");
+
+	// Verify sibling sub-brief cancellation when one sub-brief rejects.
+	const cancelledBriefs: string[] = [];
+	const octokit = {
+		pulls: {
+			get: async () => ({
+				data: {
+					number: 50,
+					title: "Multi commit PR",
+					body: "",
+					state: "open",
+					merged: false,
+					draft: false,
+					user: { login: "alice" },
+					base: { ref: "main", sha: "1111111111111111111111111111111111111111" },
+					head: { ref: "feat", sha: "3333333333333333333333333333333333333333" },
+				},
+			}),
+			listFiles: async () => ({
+				data: [
+					{ filename: "a.ts", status: "modified", additions: 5, deletions: 1 },
+					{ filename: "b.ts", status: "modified", additions: 5, deletions: 1 },
+				],
+			}),
+			listCommits: async () => ({
+				data: [
+					{ sha: "2222222222222222222222222222222222222222", commit: { message: "feat: A" } },
+					{ sha: "3333333333333333333333333333333333333333", commit: { message: "feat: B" } },
+				],
+			}),
+			listReviews: async () => ({ data: [] }),
+		},
+	} as unknown as Octokit;
+
+	const controller = new AbortController();
+	const request: ReviewJobRequest = {
+		kind: "review",
+		origin: "github",
+		auto: false,
+		headSha: null,
+		focus: null,
+		actor: "alice",
+		source: { type: "pull_request", number: 50, title: "Multi commit PR" },
+		trigger: { commentId: 1, commentBody: "@pig review", commentAuthor: "alice", reviewComment: null },
+		receivedAt: Date.now(),
+	};
+	const context: CodingJobContext = {
+		job: {
+			id: "job-sibling",
+			installationId: 1,
+			repo: "acme/app",
+			kind: "review",
+			attempts: 1,
+			maxAttempts: 2,
+			createdAt: Date.now(),
+		},
+		request,
+		repoInfo: {
+			owner: "acme",
+			name: "app",
+			fullName: "acme/app",
+			defaultBranch: "main",
+			archived: false,
+		},
+		config: defaultRepoConfig(),
+		octokit,
+		appSlug: "pig",
+		appId: 1,
+		logger: silentLogger(),
+		signal: controller.signal,
+		checkpoint: null,
+		setCheckpoint: async () => {},
+		updateProgress: async () => {},
+		setProgressAnchor: () => {},
+		cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
+		listJobs: async () => [],
+		addEvent: async () => {},
+		now: () => Date.now(),
+		workspace: {} as never,
+		settings: { model: { provider: "faux", modelId: "faux-1" }, thinking: null, timeoutMs: 30_000 },
+		agent: async () => {
+			throw new Error("unused");
+		},
+		runnerBrief: {
+			runReviewBrief: async (brief) => {
+				if (brief.briefId.endsWith(":g1")) {
+					throw new Error("g1 transport timeout");
+				}
+				await new Promise((resolve) => setTimeout(resolve, 40));
+				return {
+					kind: "review",
+					briefId: brief.briefId,
+					status: "aborted",
+					error: "cancelled",
+					retryable: false,
+					review: null,
+					finalText: "",
+				};
+			},
+			runWorkBrief: async () => {
+				throw new Error("unused");
+			},
+			cancelBrief: async (briefId) => {
+				cancelledBriefs.push(briefId);
+			},
+			getGitToken: async () => "fake",
+			remoteUrl: "https://example.invalid/repo.git",
+			model: {
+				provider: "faux",
+				id: "faux-1",
+				name: "Faux",
+				api: "openai-completions",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 4096,
+				thinking: null,
+			},
+			reviewInstructions: "Review",
+			workInstructions: "Work",
+			planReviewSplit: async () => ({
+				split: true,
+				mode: "commits",
+				reason: "two commits",
+				groups: [
+					{
+						title: "G1",
+						commits: [{ sha: "2222222222222222222222222222222222222222", message: "feat: A" }],
+						focus: "A",
+					},
+					{
+						title: "G2",
+						commits: [{ sha: "3333333333333333333333333333333333333333", message: "feat: B" }],
+						focus: "B",
+					},
+				],
+			}),
+		},
+	};
+
+	await assert.rejects(() => runReviewJob(context), /g1 transport timeout/);
+	assert.deepEqual(cancelledBriefs, ["job-sibling:a1:g2"]);
+
+	// Partial sub-review resilience: if one group hits turn_limit while another succeeds,
+	// synthesize the successful group and explicitly note the omitted group in the review body.
+	let postedReviewBody = "";
+	const partialOctokit = {
+		pulls: {
+			get: async () => ({
+				data: {
+					number: 51,
+					state: "open",
+					merged: false,
+					draft: false,
+					title: "Partial split PR",
+					body: "",
+					user: { login: "alice" },
+					base: { ref: "main", sha: "1111111111111111111111111111111111111111" },
+					head: { ref: "feat", sha: "3333333333333333333333333333333333333333" },
+				},
+			}),
+			listFiles: async () => ({
+				data: [
+					{ filename: "a.ts", status: "modified", additions: 5, deletions: 1 },
+					{ filename: "b.ts", status: "modified", additions: 5, deletions: 1 },
+				],
+			}),
+			listCommits: async () => ({
+				data: [
+					{ sha: "2222222222222222222222222222222222222222", commit: { message: "feat: A" } },
+					{ sha: "3333333333333333333333333333333333333333", commit: { message: "feat: B" } },
+				],
+			}),
+			listReviews: async () => ({ data: [] }),
+			createReview: async (params: { body?: string }) => {
+				postedReviewBody = params.body ?? "";
+				return { data: { id: 99, html_url: "https://github.com/acme/app/pull/51#pullrequestreview-99" } };
+			},
+		},
+	} as unknown as Octokit;
+
+	const partialContext: CodingJobContext = {
+		...context,
+		octokit: partialOctokit,
+		runnerBrief: {
+			...context.runnerBrief!,
+			runReviewBrief: async (brief) => {
+				if (brief.briefId.endsWith(":g1")) {
+					return {
+						kind: "review",
+						briefId: brief.briefId,
+						status: "failed",
+						reason: "turn_limit",
+						error: "hit turn limit",
+						retryable: false,
+						review: null,
+						finalText: "",
+					};
+				}
+				return {
+					kind: "review",
+					briefId: brief.briefId,
+					status: "done",
+					error: null,
+					retryable: false,
+					review: { summary: "Group 2 looks clean.", verdict: "approve", findings: [] },
+					finalText: "done",
+					diffIndex: {
+						files: [{ path: "b.ts", rightLines: [1, 2], leftLines: [1] }],
+						additions: 2,
+						deletions: 1,
+						truncated: false,
+					},
+				};
+			},
+		},
+	};
+	const outcome = await runReviewJob(partialContext);
+	assert.equal(outcome.summary, "Reviewed pull request #51: 0 inline findings, 0 not posted inline.");
+	assert.match(postedReviewBody, /Group 2 looks clean\./);
+	assert.match(postedReviewBody, /1 sub-review group\(s\) did not complete/);
+	assert.match(postedReviewBody, /G1 \(turn_limit\)/);
+
+	// In-place transient retry: when g1 hits a 503 while g2 succeeds, only g1 retries as :r1.
+	const seenBriefIds: string[] = [];
+	const transientRecoverContext: CodingJobContext = {
+		...partialContext,
+		runnerBrief: {
+			...partialContext.runnerBrief!,
+			runReviewBrief: async (brief) => {
+				seenBriefIds.push(brief.briefId);
+				if (brief.briefId.endsWith(":g1")) {
+					return {
+						kind: "review",
+						briefId: brief.briefId,
+						status: "failed",
+						error: "503 upstream temporary failure",
+						retryable: true,
+						review: null,
+						finalText: "",
+					};
+				}
+				return {
+					kind: "review",
+					briefId: brief.briefId,
+					status: "done",
+					error: null,
+					retryable: false,
+					review: { summary: `${brief.briefId} ok.`, verdict: "approve", findings: [] },
+					finalText: "done",
+					diffIndex: {
+						files: [{ path: "b.ts", rightLines: [1, 2], leftLines: [1] }],
+						additions: 2,
+						deletions: 1,
+						truncated: false,
+					},
+				};
+			},
+		},
+	};
+	const recovered = await runReviewJob(transientRecoverContext);
+	assert.equal(recovered.summary, "Reviewed pull request #51: 0 inline findings, 0 not posted inline.");
+	assert.deepEqual(seenBriefIds, ["job-sibling:a1:g1", "job-sibling:a1:g2", "job-sibling:a1:g1:r1"]);
+
+	// Retryable sub-review failure that still fails after :r1 retry must NOT be silently downgraded.
+	const retryableContext: CodingJobContext = {
+		...partialContext,
+		runnerBrief: {
+			...partialContext.runnerBrief!,
+			runReviewBrief: async (brief) => {
+				if (brief.briefId.includes(":g1")) {
+					return {
+						kind: "review",
+						briefId: brief.briefId,
+						status: "failed",
+						error: "transient runner disconnect",
+						retryable: true,
+						review: null,
+						finalText: "",
+					};
+				}
+				return {
+					kind: "review",
+					briefId: brief.briefId,
+					status: "done",
+					error: null,
+					retryable: false,
+					review: { summary: "Group 2 ok.", verdict: "approve", findings: [] },
+					finalText: "done",
+					diffIndex: {
+						files: [{ path: "b.ts", rightLines: [1, 2], leftLines: [1] }],
+						additions: 2,
+						deletions: 1,
+						truncated: false,
+					},
+				};
+			},
+		},
+	};
+	await assert.rejects(() => runReviewJob(retryableContext), /transient runner disconnect/);
+});
+
+test("RunnerBriefRuntime enforces maxConcurrentBriefs cap and /briefs validates malformed payloads", async () => {
+	const { startRunnerServer } = await import("../src/runner/server.ts");
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-cap-runtime-"));
+	const fauxA = fauxProvider({ provider: "faux-cap-a", models: [{ id: "m-a" }] });
+	const fauxB = fauxProvider({ provider: "faux-cap-b", models: [{ id: "m-b" }] });
+	const models = createModels();
+	models.setProvider(fauxA.provider);
+	models.setProvider(fauxB.provider);
+	const specA = serializeBriefModel(models.getModel(fauxA.provider.id, "m-a")!, null);
+	const specB = serializeBriefModel(models.getModel(fauxB.provider.id, "m-b")!, null);
+
+	let activeSandboxes = 0;
+	let peakSandboxes = 0;
+	let startedSandboxes = 0;
+	const countingSandbox: BriefSandboxProvider = {
+		kind: "fake-cap",
+		async start(options) {
+			activeSandboxes += 1;
+			startedSandboxes += 1;
+			peakSandboxes = Math.max(peakSandboxes, activeSandboxes);
+			return {
+				id: `fake-${options.briefId}`,
+				mode: options.mode,
+				async exec() {
+					return { output: "", exitCode: 0, truncated: false };
+				},
+				async close() {
+					activeSandboxes -= 1;
+				},
+			};
+		},
+	};
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+		sandbox: countingSandbox,
+		maxConcurrentBriefs: 1,
+	});
+	const runner = await startRunnerServer({
+		port: 0,
+		token: "runner-token",
+		workspaceRoot: wsRoot,
+		briefRuntime: runtime,
+		logger: silentLogger(),
+	});
+
+	try {
+		// Malformed /briefs payload returns 400 immediately.
+		const badRes = await fetch(`http://127.0.0.1:${runner.port}/briefs`, {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-token",
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({ kind: "unknown" }),
+		});
+		assert.equal(badRes.status, 400);
+
+		const makeDoneResponses = (summary: string) => [
+			fauxAssistantMessage(
+				fauxToolCall("submit_review", { summary, verdict: "approve", findings: [] }),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done."),
+		];
+		fauxA.setResponses(makeDoneResponses("Cap A"));
+		fauxB.setResponses(makeDoneResponses("Cap B"));
+
+		const baseBrief = {
+			kind: "review" as const,
+			jobId: "cap-job",
+			repo: "acme/app",
+			attempt: 1,
+			remoteUrl: repo.bare,
+			gitToken: "fake-token",
+			prNumber: 42,
+			baseRef: "main",
+			baseSha: repo.baseSha,
+			headRef: "feat/split",
+			headSha: repo.commit2Sha,
+			title: "Cap PR",
+			body: "",
+			author: "alice",
+			focus: null,
+			inlineContext: null,
+			changedFiles: [{ filename: "a.ts", status: "modified", additions: 1, deletions: 0 }],
+			maxFindings: 5,
+			maxTurns: 5,
+			timeoutMs: 30_000,
+			instructions: "Review.",
+			prompt: "Review.",
+		};
+		const [resA, resB] = await Promise.all([
+			runtime.runBrief({ ...baseBrief, briefId: "cap:a1:g1", model: specA }),
+			runtime.runBrief({ ...baseBrief, briefId: "cap:a1:g2", model: specB }),
+		]);
+		assert.equal(resA.status, "done");
+		assert.equal(resB.status, "done");
+		assert.equal(startedSandboxes, 2);
+		assert.equal(peakSandboxes, 1);
+		assert.equal(activeSandboxes, 0);
+	} finally {
+		await runner.close();
+		await runtime.close();
+		rmSync(repo.root, { recursive: true, force: true });
+		rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
