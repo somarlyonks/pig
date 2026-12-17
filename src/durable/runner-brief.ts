@@ -96,11 +96,6 @@ export function deserializeDiffIndex(serialized: SerializedDiffIndex): DiffIndex
 	};
 }
 
-export interface ReviewBriefCommit {
-	sha: string;
-	message: string;
-}
-
 export interface ReviewBriefChangedFile {
 	filename: string;
 	status: string;
@@ -127,12 +122,6 @@ export interface ReviewBriefRequest {
 	focus: string | null;
 	inlineContext: { path: string; line: number | null; body: string } | null;
 	changedFiles: ReviewBriefChangedFile[];
-	/** Non-empty when PiG split a multi-commit PR into commit-group sub-briefs. */
-	commits?: ReviewBriefCommit[];
-	/** Non-empty when PiG split a large single-commit PR into file-group sub-briefs. */
-	files?: string[];
-	groupTitle?: string | null;
-	groupFocus?: string | null;
 	maxFindings: number;
 	maxTurns: number;
 	timeoutMs: number;

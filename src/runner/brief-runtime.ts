@@ -1272,7 +1272,6 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			kind: brief.kind,
 			repo: brief.repo,
 			maxTurns: brief.maxTurns,
-			...(brief.kind === "review" && brief.groupTitle ? { group: brief.groupTitle } : {}),
 		});
 		try {
 			const result =
@@ -1397,10 +1396,6 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 						head: brief.headRef,
 						headSha: brief.headSha,
 						changedFiles: brief.changedFiles,
-						...(brief.commits ? { assignedCommits: brief.commits } : {}),
-						...(brief.files ? { assignedFiles: brief.files } : {}),
-						...(brief.groupTitle ? { groupTitle: brief.groupTitle } : {}),
-						...(brief.groupFocus ? { groupFocus: brief.groupFocus } : {}),
 					},
 					null,
 					2,

@@ -14,7 +14,7 @@ The runner calls the Worker; the Worker never dials the runner. `src/runner/sess
 - The runner connects one Hibernating WebSocket per repository (`GET /api/runner/connect?repo=...` with `Authorization: Bearer <token>`) and answers `POST /api/runner/complete`. The Worker routes by `repo` to the repository's Durable Object, because a DO has no address of its own. No listening port, so no tunnel and no inbound firewall rule.
 - There is no second (inbound) transport and no HTTP poll loop; do not reintroduce one. `PIG_RUNNER_TOKEN` on the Worker is the only switch between full mode and orchestration-only mode.
 - Model proxy: `POST /api/runner/model-proxy/<provider>/*` authenticates `PIG_RUNNER_TOKEN`, injects the Worker's real upstream provider/gateway key, and streams SSE/JSON responses back so the runner holds zero model provider keys.
-- `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` persist pending calls in `RunnerCallQueueDoc` (`pig.runner-calls`) so parallel commit-group sub-briefs and cancellations can run concurrently while preserving at-most-once dispatch across DO restarts.
+- `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` persist pending calls in `RunnerCallQueueDoc` (`pig.runner-calls`) so a running brief and a cancellation can run concurrently while preserving at-most-once dispatch across DO restarts.
 - The call is recorded before the hand-off with a delivery time. A call already handed out is never dispatched again; an instance that inherits one drops it and logs the unknown outcome.
 - `RepoDurableObject` uses `ctx.acceptWebSocket(server, ["runner"])` and `ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"))` so an idle runner lets the DO hibernate at zero duration cost; `onCallPersisted` pushes new calls immediately over the open socket.
 - The runner retries `POST /runner/complete` and never re-runs an operation whose report was lost.
@@ -32,7 +32,7 @@ Cloudflare chooses a runtime at DO initialization:
   - task: `pig.job`
   - work/review/control work; model calls in the DO; coding tools via runner.
 
-If only one runner setting is present, initialization throws. Enabling/disabling the runner changes the active task kind; old jobs of the other kind remain in storage but the active admin view does not list them.
+Enabling/disabling the runner changes the active task kind; old jobs of the other kind remain in storage but the active admin view does not list them.
 
 ## Files
 
@@ -77,7 +77,7 @@ constructor(ctx, env) {
 `createCloudflareCodingRuntime`:
 - `models = createModels()` (`pi-ai`), provider keys from Worker secrets/process.env.
 - `createJobTask` gets:
-  - `briefRunnerFactory` → `createRemoteBriefRunner` (`src/durable/remote-brief.ts`), which forwards the brief over the transport and exposes `planReviewSplit`/`synthesizeReview` on the DO side
+  - `briefRunnerFactory` → `createRemoteBriefRunner` (`src/durable/remote-brief.ts`), which forwards the brief over the transport
   - no `workspaceFactory` and no `toolExtensions`: the DO runs no conversation, so it installs no coding tools
   - `runnerTransport` → the transport, used for `cancelBrief` and at-most-once dispatch
   - list/cancel using `JOB_TASK_NAME`
@@ -97,7 +97,7 @@ Required:
 - Optional `PIG_RUNNER_MAX_BRIEFS` (default `4`) to cap concurrent microVMs/briefs on the host
 - Optional `PIG_RUNNER_SANDBOX=apple-container` + `PIG_RUNNER_SANDBOX_IMAGE=pig-runner:latest` for per-brief microVM sandboxing (offline `--network none` `:ro` microVM for review `bash`; ephemeral `:rw` microVM for work `bash` keeping default container networking for build/install tools with zero secrets; host file tools strictly checkout-bounded via `isPathInsideCheckout`)
 
-Runner checkout key = **the brief id** (`<jobId>:a<attempt>[:g<n>][:r1]`), sanitized into a directory under `PIG_RUNNER_WORKSPACE_ROOT`. The checkout is per brief, removed when the brief settles, and rebuilt from the mirror on every attempt.
+Runner checkout key = **the brief id** (`<jobId>:a<attempt>`), sanitized into a directory under `PIG_RUNNER_WORKSPACE_ROOT`. The checkout is per brief, removed when the brief settles, and rebuilt from the mirror on every attempt.
 
 Runner security:
 - path validation inside the checkout (`isSafeRepositoryPath` + prefix check)

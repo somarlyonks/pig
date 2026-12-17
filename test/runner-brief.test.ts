@@ -11,13 +11,6 @@ import {
 	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import { MemoryStorage } from "@earendil-works/pi-durable";
-import {
-	mergeReviewsDeterministically,
-	parseSplitPlan,
-	planReviewSplit,
-	synthesizeSplitReview,
-	type ReviewCommitInfo,
-} from "../src/agent/review-split.ts";
 import { briefIdFor } from "../src/jobs/brief.ts";
 import { handleRunnerModelProxy } from "../src/cloudflare/model-proxy.ts";
 import {
@@ -242,166 +235,7 @@ test("Worker model proxy authenticates runner token, blocks traversal, injects g
 	assert.equal(badGatewayRes.status, 404);
 });
 
-test("parseSplitPlan validates commits, attaches omitted commits, and falls back when fewer than 2 groups", () => {
-	const commits: ReviewCommitInfo[] = [
-		{ sha: "1111111111111111111111111111111111111111", message: "feat: first" },
-		{ sha: "2222222222222222222222222222222222222222", message: "feat: second" },
-		{ sha: "3333333333333333333333333333333333333333", message: "chore: third" },
-	];
-
-	const plan = parseSplitPlan(
-		{
-			split: true,
-			reason: "distinct modules",
-			groups: [
-				{ title: "First", commits: ["11111111"], focus: "check A" },
-				{ title: "Second", commits: ["22222222", "11111111", "deadbeef"], focus: "check B" },
-			],
-		},
-		commits,
-	);
-	assert.equal(plan.split, true);
-	assert.equal(plan.groups.length, 2);
-	assert.deepEqual(
-		plan.groups[0]?.commits.map((c) => c.sha),
-		[commits[0]!.sha],
-	);
-	// Omitted commit 3 is attached to the last group so nothing is dropped; duplicate & unknown SHAs ignored.
-	assert.deepEqual(
-		plan.groups[1]?.commits.map((c) => c.sha),
-		[commits[1]!.sha, commits[2]!.sha],
-	);
-
-	const single = parseSplitPlan(
-		{ split: true, groups: [{ title: "Only one", commits: ["11111111"] }] },
-		commits,
-	);
-	assert.equal(single.split, false);
-	assert.equal(single.groups.length, 0);
-});
-
-test("planReviewSplit respects SubQ decision model gate and falls back to LLM grouping when approved", async () => {
-	const commits: ReviewCommitInfo[] = [
-		{ sha: "aaaaaaa111111111111111111111111111111111", message: "feat: module A" },
-		{ sha: "bbbbbbb222222222222222222222222222222222", message: "feat: module B" },
-	];
-	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
-	const models = createModels();
-	models.setProvider(faux.provider);
-	const model = models.getModel(faux.provider.id, "faux-1")!;
-
-	// When SubQ says should_split = 0.2, LLM grouping is not even called.
-	let llmCalls = 0;
-	const originalComplete = models.complete.bind(models);
-	models.complete = (async (...args: Parameters<typeof originalComplete>) => {
-		llmCalls += 1;
-		return originalComplete(...args);
-	}) as typeof models.complete;
-	const noSplit = await planReviewSplit(
-		{
-			models,
-			model,
-			logger: silentLogger(),
-			now: () => 1_000,
-			decisionEndpoint: {
-				baseUrl: "https://subq.invalid",
-				apiKey: "k",
-				model: "subq-snap",
-				fetch: async () =>
-					Response.json({ answers: { should_split: { noul: 0.2 } } }),
-			},
-		},
-		{
-			repo: "acme/app",
-			prNumber: 42,
-			title: "Small fix",
-			body: "",
-			commits,
-			changedFiles: [{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 }],
-			focus: null,
-		},
-	);
-	assert.equal(noSplit.split, false);
-	assert.equal(llmCalls, 0);
-
-	// When SubQ says should_split = 0.85, LLM planner produces the commit groups.
-	faux.setResponses([
-		fauxAssistantMessage(
-			JSON.stringify({
-				split: true,
-				reason: "independent modules",
-				groups: [
-					{ title: "Module A", commits: ["aaaaaaa1"], focus: "check A" },
-					{ title: "Module B", commits: ["bbbbbbb2"], focus: "check B" },
-				],
-			}),
-		),
-	]);
-	const yesSplit = await planReviewSplit(
-		{
-			models,
-			model,
-			logger: silentLogger(),
-			now: () => 1_000,
-			decisionEndpoint: {
-				baseUrl: "https://subq.invalid",
-				apiKey: "k",
-				model: "subq-snap",
-				fetch: async () =>
-					Response.json({ answers: { should_split: { noul: 0.85 } } }),
-			},
-		},
-		{
-			repo: "acme/app",
-			prNumber: 42,
-			title: "Two modules",
-			body: "",
-			commits,
-			changedFiles: [
-				{ filename: "a.ts", status: "modified", additions: 40, deletions: 5 },
-				{ filename: "b.ts", status: "modified", additions: 50, deletions: 10 },
-			],
-			focus: null,
-		},
-	);
-	assert.equal(yesSplit.split, true);
-	assert.equal(yesSplit.groups.length, 2);
-	assert.equal(llmCalls, 1);
-
-	// Deterministic merge deduplicates overlapping findings and keeps highest severity.
-	const merged = mergeReviewsDeterministically(
-		[
-			{
-				groupTitle: "Group A",
-				commits: [commits[0]!],
-				review: {
-					summary: "Checked A.",
-					verdict: "comment",
-					findings: [
-						{ path: "a.ts", line: 2, side: "RIGHT", severity: "nit", body: "minor note" },
-					],
-				},
-			},
-			{
-				groupTitle: "Group B",
-				commits: [commits[1]!],
-				review: {
-					summary: "Checked B.",
-					verdict: "request_changes",
-					findings: [
-						{ path: "a.ts", line: 2, side: "RIGHT", severity: "blocker", body: "critical bug" },
-					],
-				},
-			},
-		],
-		10,
-	);
-	assert.equal(merged.verdict, "request_changes");
-	assert.equal(merged.findings.length, 1);
-	assert.equal(merged.findings[0]?.severity, "blocker");
-});
-
-test("RunnerBriefRuntime runs parallel commit-split review briefs locally, verifies idempotency, and runs work briefs with workflow guard", async () => {
+test("RunnerBriefRuntime runs one review brief locally, verifies idempotency, and runs work briefs with workflow guard", async () => {
 	const repo = await createMultiCommitRepo();
 	const wsRoot = mkdtempSync(join(tmpdir(), "pig-brief-runtime-"));
 	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
@@ -419,11 +253,6 @@ test("RunnerBriefRuntime runs parallel commit-split review briefs locally, verif
 	});
 
 	try {
-		// Use separate faux providers for parallel briefs so each group draws deterministic turns.
-		const fauxB = fauxProvider({ provider: "faux-b", models: [{ id: "faux-review-b" }] });
-		models.setProvider(fauxB.provider);
-		const modelSpecB = serializeBriefModel(models.getModel(fauxB.provider.id, "faux-review-b")!, null);
-
 		faux.setResponses([
 			fauxAssistantMessage(
 				fauxToolCall("git_diff", { commit: repo.commit1Sha, path: "a.ts" }),
@@ -448,33 +277,10 @@ test("RunnerBriefRuntime runs parallel commit-split review briefs locally, verif
 				}),
 				{ stopReason: "toolUse" },
 			),
-			fauxAssistantMessage("Review A done."),
-		]);
-		fauxB.setResponses([
-			fauxAssistantMessage(
-				fauxToolCall("git_diff", { path: "b.ts", contextLines: 5 }),
-				{ stopReason: "toolUse" },
-			),
-			fauxAssistantMessage(
-				fauxToolCall("write", {
-					path: ".pig/review.json",
-					content: JSON.stringify({
-						summary: "Module B looks good.",
-						verdict: "approve",
-						findings: [],
-					}),
-				}),
-				{ stopReason: "toolUse" },
-			),
-			fauxAssistantMessage("Review B done."),
+			fauxAssistantMessage("Review done."),
 		]);
 
-		const makeReviewBrief = (
-			briefId: string,
-			sha: string,
-			title: string,
-			spec = modelSpec,
-		): ReviewBriefRequest => ({
+		const reviewBrief = (briefId: string): ReviewBriefRequest => ({
 			kind: "review",
 			briefId,
 			jobId: "job-42",
@@ -485,9 +291,9 @@ test("RunnerBriefRuntime runs parallel commit-split review briefs locally, verif
 			prNumber: 42,
 			baseRef: "main",
 			baseSha: repo.baseSha,
-			headRef: "feat/split",
+			headRef: "feat/two-commits",
 			headSha: repo.commit2Sha,
-			title: "Split PR",
+			title: "Two-commit PR",
 			body: "Updates modules A and B",
 			author: "alice",
 			focus: null,
@@ -496,44 +302,29 @@ test("RunnerBriefRuntime runs parallel commit-split review briefs locally, verif
 				{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 },
 				{ filename: "b.ts", status: "modified", additions: 2, deletions: 1 },
 			],
-			commits: [{ sha, message: title }],
-			groupTitle: title,
-			groupFocus: `Inspect ${title}`,
 			maxFindings: 10,
 			maxTurns: 20,
 			timeoutMs: 30_000,
-			model: spec,
+			model: modelSpec,
 			instructions: "Review the diff and write .pig/review.json.",
-			prompt: `Review ${title}`,
+			prompt: "Review both modules",
 		});
 
-		const briefA = makeReviewBrief("job-42:a1:g1", repo.commit1Sha, "Module A", modelSpec);
-		const briefB = makeReviewBrief("job-42:a1:g2", repo.commit2Sha, "Module B", modelSpecB);
-		// Also send a concurrent duplicate of briefA to verify synchronous inFlight deduplication.
-		const [resA, resADup, resB] = await Promise.all([
-			runtime.runBrief(briefA),
-			runtime.runBrief(briefA),
-			runtime.runBrief(briefB),
-		]);
-
-		assert.equal(resA.kind, "review");
-		assert.equal(resA.status, "done");
-		assert.equal(resA.review?.summary, "Found issue in module A.");
-		assert.equal(resA.review?.findings.length, 1);
-		assert.deepEqual(resADup, resA);
-		assert.equal(resB.kind, "review");
-		assert.equal(resB.status, "done");
-		assert.equal(resB.review?.summary, "Module B looks good.");
-		assert.deepEqual(resB.review?.findings, []);
-		assert.ok(resA.diffIndex);
-		assert.ok(resA.diffIndex.files.some((file) => file.path === "a.ts"));
-		assert.ok(resA.diffIndex.files.some((file) => file.path === "b.ts"));
+		const brief = reviewBrief("job-42:a1");
+		// A concurrent duplicate must dedupe in flight and share one result.
+		const [res, dup] = await Promise.all([runtime.runBrief(brief), runtime.runBrief(brief)]);
+		assert.equal(res.kind, "review");
+		assert.equal(res.status, "done");
+		assert.equal(res.review?.summary, "Found issue in module A.");
+		assert.equal(res.review?.findings.length, 1);
+		assert.deepEqual(dup, res);
+		assert.ok(res.diffIndex);
+		assert.ok(res.diffIndex.files.some((file) => file.path === "a.ts"));
+		assert.ok(res.diffIndex.files.some((file) => file.path === "b.ts"));
 
 		// Replaying an already completed briefId returns the persisted durable result without invoking the model again.
-		const replayed = await runtime.runBrief(
-			makeReviewBrief("job-42:a1:g1", repo.commit1Sha, "Module A"),
-		);
-		assert.deepEqual(replayed, resA);
+		const replayed = await runtime.runBrief(reviewBrief("job-42:a1"));
+		assert.deepEqual(replayed, res);
 
 		// When a review brief hits turn_limit during inspection, RunnerBriefRuntime runs a bounded wrap-up pass
 		// on the same conversation so the reviewer still writes `.pig/review.json` instead of discarding its work.
@@ -565,7 +356,7 @@ test("RunnerBriefRuntime runs parallel commit-split review briefs locally, verif
 			fauxAssistantMessage("Wrap-up complete."),
 		]);
 		const wrappedRes = await runtime.runBrief({
-			...makeReviewBrief("job-42:a1:wrapup-test", repo.commit1Sha, "Wrapup"),
+			...reviewBrief("job-42:a1:wrapup-test"),
 			maxTurns: 1,
 		});
 		assert.equal(wrappedRes.kind, "review");
@@ -646,7 +437,7 @@ test("RunnerBriefRuntime runs parallel commit-split review briefs locally, verif
 	}
 });
 
-test("end-to-end brief review and work jobs run over multi-slot outbound RunnerBridge with commit split and synthesis", async () => {
+test("end-to-end review and work jobs run over the outbound RunnerBridge", async () => {
 	const repo = await createMultiCommitRepo();
 	const wsRoot = mkdtempSync(join(tmpdir(), "pig-e2e-brief-"));
 
@@ -720,42 +511,13 @@ test("end-to-end brief review and work jobs run over multi-slot outbound RunnerB
 	const transport = new OutboundRunnerClient(bridge);
 
 	try {
-		// 1. Review job: DO splits 2 commits into 2 parallel sub-briefs, runner runs both, DO synthesizes and posts 1 review.
-		doFaux.setResponses([
-			// Split planner response
-			fauxAssistantMessage(
-				JSON.stringify({
-					split: true,
-					reason: "Two independent module commits",
-					groups: [
-						{ title: "Module A", commits: [repo.commit1Sha], focus: "Check a.ts" },
-						{ title: "Module B", commits: [repo.commit2Sha], focus: "Check b.ts" },
-					],
-				}),
-			),
-			// Synthesis response
-			fauxAssistantMessage(
-				JSON.stringify({
-					summary: "Synthesized review across Module A and Module B.",
-					verdict: "comment",
-					findings: [
-						{
-							path: "a.ts",
-							line: 2,
-							side: "RIGHT",
-							severity: "issue",
-							body: "Verify a2 constant.",
-						},
-					],
-				}),
-			),
-		]);
+		// 1. Review job: one brief goes to the runner, which reviews the whole diff once.
 		runnerFaux.setResponses([
 			fauxAssistantMessage(
 				fauxToolCall("write", {
 					path: ".pig/review.json",
 					content: JSON.stringify({
-						summary: "Issue in A",
+						summary: "Reviewed modules A and B.",
 						verdict: "comment",
 						findings: [
 							{
@@ -770,19 +532,7 @@ test("end-to-end brief review and work jobs run over multi-slot outbound RunnerB
 				}),
 				{ stopReason: "toolUse" },
 			),
-			fauxAssistantMessage("A done"),
-			fauxAssistantMessage(
-				fauxToolCall("write", {
-					path: ".pig/review.json",
-					content: JSON.stringify({
-						summary: "B clean",
-						verdict: "approve",
-						findings: [],
-					}),
-				}),
-				{ stopReason: "toolUse" },
-			),
-			fauxAssistantMessage("B done"),
+			fauxAssistantMessage("Review done"),
 		]);
 
 		const postedReviews: { body: string; event: string; comments: unknown[] }[] = [];
@@ -913,37 +663,15 @@ test("end-to-end brief review and work jobs run over multi-slot outbound RunnerB
 				reviewInstructions: "Review carefully.",
 				workInstructions: "Code carefully.",
 				reviewDiff: "git-diff-tool" as const,
-				planReviewSplit: (input) =>
-					planReviewSplit(
-						{
-							models: doModels,
-							model: doModel,
-							logger: silentLogger(),
-							now: () => Date.now(),
-							signal: controller.signal,
-						},
-						input,
-					),
-				synthesizeReview: (input) =>
-					synthesizeSplitReview(
-						{
-							models: doModels,
-							model: doModel,
-							logger: silentLogger(),
-							now: () => Date.now(),
-							signal: controller.signal,
-						},
-						input,
-					),
 			},
 		};
 
 		const reviewOutcome = await runReviewJob(reviewContext);
 		assert.equal(postedReviews.length, 1);
 		assert.equal(postedReviews[0]?.comments.length, 1);
-		assert.match(postedReviews[0]?.body ?? "", /Synthesized review across Module A and Module B/);
+		assert.match(postedReviews[0]?.body ?? "", /Reviewed modules A and B/);
 		assert.deepEqual(deletedReactions, [777]);
-		assert.ok(events.some((event) => event.includes("Reviewing 2 commit groups in parallel")));
+		assert.ok(events.some((event) => event.includes("Starting Pi review")));
 		assert.equal(reviewOutcome.result.findings, 1);
 
 		// 2. Work job over the same runnerBrief path opens a PR from runner's pushed commit.
@@ -1328,7 +1056,7 @@ test("RunnerBriefRuntime runs sandboxed review with bash + submit_review and clo
 	}
 });
 
-test("SecretMasker.addTemporary reference-counts transient tokens and cancels sibling sub-briefs on transport failure", async () => {
+test("SecretMasker.addTemporary reference-counts transient tokens and a brief transport failure surfaces", async () => {
 	const masker = new SecretMasker(["permanent-secret-1234"]);
 	const release1 = masker.addTemporary("ephemeral-token-abcd");
 	const release2 = masker.addTemporary("ephemeral-token-abcd");
@@ -1339,54 +1067,33 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 	assert.equal(masker.mask("tok=ephemeral-token-abcd"), "tok=ephemeral-token-abcd");
 	assert.equal(masker.mask("perm=permanent-secret-1234"), "perm=[secret]");
 
-	// Verify sibling sub-brief cancellation when one sub-brief rejects.
+	// A transport failure surfaces as the job error instead of a silently degraded review.
 	const cancelledBriefs: string[] = [];
 	const octokit = {
 		pulls: {
 			get: async () => ({
 				data: {
-					number: 50,
-					title: "Multi commit PR",
-					body: "",
+					number: 51,
 					state: "open",
 					merged: false,
 					draft: false,
+					title: "Transport failure PR",
+					body: "",
 					user: { login: "alice" },
 					base: { ref: "main", sha: "1111111111111111111111111111111111111111" },
 					head: { ref: "feat", sha: "3333333333333333333333333333333333333333" },
 				},
 			}),
 			listFiles: async () => ({
-				data: [
-					{ filename: "a.ts", status: "modified", additions: 5, deletions: 1 },
-					{ filename: "b.ts", status: "modified", additions: 5, deletions: 1 },
-				],
-			}),
-			listCommits: async () => ({
-				data: [
-					{ sha: "2222222222222222222222222222222222222222", commit: { message: "feat: A" } },
-					{ sha: "3333333333333333333333333333333333333333", commit: { message: "feat: B" } },
-				],
+				data: [{ filename: "a.ts", status: "modified", additions: 5, deletions: 1 }],
 			}),
 			listReviews: async () => ({ data: [] }),
 		},
 	} as unknown as Octokit;
 
-	const controller = new AbortController();
-	const request: ReviewJobRequest = {
-		kind: "review",
-		origin: "github",
-		auto: false,
-		headSha: null,
-		focus: null,
-		actor: "alice",
-		source: { type: "pull_request", number: 50, title: "Multi commit PR" },
-		trigger: { commentId: 1, commentBody: "@pig review", commentAuthor: "alice", reviewComment: null },
-		receivedAt: Date.now(),
-	};
 	const context: CodingJobContext = {
 		job: {
-			id: "job-sibling",
+			id: "job-transport",
 			installationId: 1,
 			repo: "acme/app",
 			kind: "review",
@@ -1394,7 +1101,17 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 			maxAttempts: 2,
 			createdAt: Date.now(),
 		},
-		request,
+		request: {
+			kind: "review",
+			origin: "github",
+			auto: false,
+			headSha: null,
+			focus: null,
+			actor: "alice",
+			source: { type: "pull_request", number: 51, title: "Transport failure PR" },
+			trigger: { commentId: 1, commentBody: "@pig review", commentAuthor: "alice", reviewComment: null },
+			receivedAt: Date.now(),
+		},
 		repoInfo: {
 			owner: "acme",
 			name: "app",
@@ -1407,7 +1124,7 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 		appSlug: "pig",
 		appId: 1,
 		logger: silentLogger(),
-		signal: controller.signal,
+		signal: new AbortController().signal,
 		checkpoint: null,
 		setCheckpoint: async () => {},
 		updateProgress: async () => {},
@@ -1418,20 +1135,8 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 		now: () => Date.now(),
 		settings: { model: { provider: "faux", modelId: "faux-1" }, thinking: null, timeoutMs: 30_000 },
 		brief: {
-			runReviewBrief: async (brief) => {
-				if (brief.briefId.endsWith(":g1")) {
-					throw new Error("g1 transport timeout");
-				}
-				await new Promise((resolve) => setTimeout(resolve, 40));
-				return {
-					kind: "review",
-					briefId: brief.briefId,
-					status: "aborted",
-					error: "cancelled",
-					retryable: false,
-					review: null,
-					finalText: "",
-				};
+			runReviewBrief: async () => {
+				throw new Error("transient runner disconnect");
 			},
 			runWorkBrief: async () => {
 				throw new Error("unused");
@@ -1456,186 +1161,11 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 			reviewInstructions: "Review",
 			workInstructions: "Work",
 			reviewDiff: "git-diff-tool" as const,
-			planReviewSplit: async () => ({
-				split: true,
-				mode: "commits",
-				reason: "two commits",
-				groups: [
-					{
-						title: "G1",
-						commits: [{ sha: "2222222222222222222222222222222222222222", message: "feat: A" }],
-						focus: "A",
-					},
-					{
-						title: "G2",
-						commits: [{ sha: "3333333333333333333333333333333333333333", message: "feat: B" }],
-						focus: "B",
-					},
-				],
-			}),
 		},
 	};
 
-	await assert.rejects(() => runReviewJob(context), /g1 transport timeout/);
-	assert.deepEqual(cancelledBriefs, ["job-sibling:a1:g2"]);
-
-	// Partial sub-review resilience: if one group hits turn_limit while another succeeds,
-	// synthesize the successful group and explicitly note the omitted group in the review body.
-	let postedReviewBody = "";
-	const partialOctokit = {
-		pulls: {
-			get: async () => ({
-				data: {
-					number: 51,
-					state: "open",
-					merged: false,
-					draft: false,
-					title: "Partial split PR",
-					body: "",
-					user: { login: "alice" },
-					base: { ref: "main", sha: "1111111111111111111111111111111111111111" },
-					head: { ref: "feat", sha: "3333333333333333333333333333333333333333" },
-				},
-			}),
-			listFiles: async () => ({
-				data: [
-					{ filename: "a.ts", status: "modified", additions: 5, deletions: 1 },
-					{ filename: "b.ts", status: "modified", additions: 5, deletions: 1 },
-				],
-			}),
-			listCommits: async () => ({
-				data: [
-					{ sha: "2222222222222222222222222222222222222222", commit: { message: "feat: A" } },
-					{ sha: "3333333333333333333333333333333333333333", commit: { message: "feat: B" } },
-				],
-			}),
-			listReviews: async () => ({ data: [] }),
-			createReview: async (params: { body?: string }) => {
-				postedReviewBody = params.body ?? "";
-				return { data: { id: 99, html_url: "https://github.com/acme/app/pull/51#pullrequestreview-99" } };
-			},
-		},
-	} as unknown as Octokit;
-
-	const partialContext: CodingJobContext = {
-		...context,
-		octokit: partialOctokit,
-		brief: {
-			...context.brief!,
-			runReviewBrief: async (brief) => {
-				if (brief.briefId.endsWith(":g1")) {
-					return {
-						kind: "review",
-						briefId: brief.briefId,
-						status: "failed",
-						reason: "turn_limit",
-						error: "hit turn limit",
-						retryable: false,
-						review: null,
-						finalText: "",
-					};
-				}
-				return {
-					kind: "review",
-					briefId: brief.briefId,
-					status: "done",
-					error: null,
-					retryable: false,
-					review: { summary: "Group 2 looks clean.", verdict: "approve", findings: [] },
-					finalText: "done",
-					diffIndex: {
-						files: [{ path: "b.ts", rightLines: [1, 2], leftLines: [1] }],
-						additions: 2,
-						deletions: 1,
-						truncated: false,
-					},
-				};
-			},
-		},
-	};
-	const outcome = await runReviewJob(partialContext);
-	assert.equal(outcome.summary, "Reviewed pull request #51: 0 inline findings, 0 not posted inline.");
-	assert.match(postedReviewBody, /Group 2 looks clean\./);
-	assert.match(postedReviewBody, /1 sub-review group\(s\) did not complete/);
-	assert.match(postedReviewBody, /G1 \(turn_limit\)/);
-
-	// In-place transient retry: when g1 hits a 503 while g2 succeeds, only g1 retries as :r1.
-	const seenBriefIds: string[] = [];
-	const transientRecoverContext: CodingJobContext = {
-		...partialContext,
-		brief: {
-			...partialContext.brief!,
-			runReviewBrief: async (brief) => {
-				seenBriefIds.push(brief.briefId);
-				if (brief.briefId.endsWith(":g1")) {
-					return {
-						kind: "review",
-						briefId: brief.briefId,
-						status: "failed",
-						error: "503 upstream temporary failure",
-						retryable: true,
-						review: null,
-						finalText: "",
-					};
-				}
-				return {
-					kind: "review",
-					briefId: brief.briefId,
-					status: "done",
-					error: null,
-					retryable: false,
-					review: { summary: `${brief.briefId} ok.`, verdict: "approve", findings: [] },
-					finalText: "done",
-					diffIndex: {
-						files: [{ path: "b.ts", rightLines: [1, 2], leftLines: [1] }],
-						additions: 2,
-						deletions: 1,
-						truncated: false,
-					},
-				};
-			},
-		},
-	};
-	const recovered = await runReviewJob(transientRecoverContext);
-	assert.equal(recovered.summary, "Reviewed pull request #51: 0 inline findings, 0 not posted inline.");
-	assert.deepEqual(seenBriefIds, ["job-sibling:a1:g1", "job-sibling:a1:g2", "job-sibling:a1:g1:r1"]);
-
-	// Retryable sub-review failure that still fails after :r1 retry must NOT be silently downgraded.
-	const retryableContext: CodingJobContext = {
-		...partialContext,
-		brief: {
-			...partialContext.brief!,
-			runReviewBrief: async (brief) => {
-				if (brief.briefId.includes(":g1")) {
-					return {
-						kind: "review",
-						briefId: brief.briefId,
-						status: "failed",
-						error: "transient runner disconnect",
-						retryable: true,
-						review: null,
-						finalText: "",
-					};
-				}
-				return {
-					kind: "review",
-					briefId: brief.briefId,
-					status: "done",
-					error: null,
-					retryable: false,
-					review: { summary: "Group 2 ok.", verdict: "approve", findings: [] },
-					finalText: "done",
-					diffIndex: {
-						files: [{ path: "b.ts", rightLines: [1, 2], leftLines: [1] }],
-						additions: 2,
-						deletions: 1,
-						truncated: false,
-					},
-				};
-			},
-		},
-	};
-	await assert.rejects(() => runReviewJob(retryableContext), /transient runner disconnect/);
+	await assert.rejects(() => runReviewJob(context), /transient runner disconnect/);
+	assert.deepEqual(cancelledBriefs, []);
 });
 
 test("RunnerBriefRuntime enforces the maxConcurrentBriefs cap", async () => {

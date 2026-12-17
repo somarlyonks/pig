@@ -59,9 +59,6 @@ async function fetchPullRequestDiff(
  * Executes a brief in this process: one durable conversation plus the Git
  * choreography PiG owns. Mirrors the runner's brief result contract exactly, so
  * handlers cannot tell which host ran the attempt.
- *
- * A review brief is single-pass and shares the one prepared checkout, so this
- * runner must not be given a split plan until it prepares a checkout per group.
  */
 export class LocalBriefRunner implements BriefRunner {
 	readonly remoteUrl: string;

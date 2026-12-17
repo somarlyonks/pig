@@ -1,5 +1,3 @@
-import type { ReviewResult } from "../agent/contract.ts";
-import type { ReviewSplitPlan, ReviewSplitPlanInput, ReviewSynthesisInput } from "../agent/review-split.ts";
 import type { BriefRunner, BriefRunnerOptions } from "../jobs/brief.ts";
 import type { PromptCacheMetrics } from "./prompt-cache.ts";
 import {
@@ -12,9 +10,8 @@ import {
 
 /**
  * A brief executed by the remote coding runner. The Durable Object stays the
- * authority for authorization, checkpoints, split planning, synthesis, and
- * GitHub writes; the runner only runs the agent loop and returns a normalized
- * result.
+ * authority for authorization, checkpoints, and GitHub writes; the runner only
+ * runs the agent loop and returns a normalized result.
  */
 export class RemoteBriefRunner implements BriefRunner {
 	readonly remoteUrl: string;
@@ -22,8 +19,6 @@ export class RemoteBriefRunner implements BriefRunner {
 	readonly reviewInstructions: string;
 	readonly workInstructions: string;
 	readonly reviewDiff = "git-diff-tool" as const;
-	planReviewSplit?: (input: ReviewSplitPlanInput) => Promise<ReviewSplitPlan>;
-	synthesizeReview?: (input: ReviewSynthesisInput) => Promise<ReviewResult>;
 	private readonly options: BriefRunnerOptions;
 	private readonly transport;
 
@@ -37,8 +32,6 @@ export class RemoteBriefRunner implements BriefRunner {
 		this.model = serializeBriefModel(options.model, options.thinking);
 		this.reviewInstructions = options.instructions.review;
 		this.workInstructions = options.instructions.work;
-		if (options.planReviewSplit) this.planReviewSplit = options.planReviewSplit;
-		if (options.synthesizeReview) this.synthesizeReview = options.synthesizeReview;
 	}
 
 	async getGitToken(): Promise<string> {

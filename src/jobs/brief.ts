@@ -2,12 +2,6 @@ import type { Octokit } from "@octokit/rest";
 import type { Context } from "@earendil-works/chord/context";
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { Extension, Harness, TaskId } from "@earendil-works/pi-durable";
-import type { ReviewResult } from "../agent/contract.ts";
-import type {
-	ReviewSplitPlan,
-	ReviewSplitPlanInput,
-	ReviewSynthesisInput,
-} from "../agent/review-split.ts";
 
 import type { RepositoryInfo } from "../github/repo.ts";
 import type { Logger } from "../logger.ts";
@@ -68,8 +62,6 @@ export interface BriefRunner {
 	cancelBrief(briefId: string): Promise<void>;
 	/** Present only when the brief travels to another host that has to clone. */
 	getGitToken?(): Promise<string>;
-	planReviewSplit?(input: ReviewSplitPlanInput): Promise<ReviewSplitPlan>;
-	synthesizeReview?(input: ReviewSynthesisInput): Promise<ReviewResult>;
 	recordCacheMetrics?(metrics: PromptCacheMetrics): Promise<void>;
 }
 
@@ -120,9 +112,6 @@ export interface BriefRunnerOptions {
 	getGitToken(): Promise<string>;
 	addEvent(level: string, message: string): Promise<void>;
 	recordCacheMetrics(metrics: PromptCacheMetrics): Promise<void>;
-	/** Split planning runs on the Durable Object side, never in an execution host. */
-	planReviewSplit?(input: ReviewSplitPlanInput): Promise<ReviewSplitPlan>;
-	synthesizeReview?(input: ReviewSynthesisInput): Promise<ReviewResult>;
 	/**
 	 * The agent loop to run for a brief. Defaults to one durable conversation in
 	 * this process; tests and embedders can substitute it.

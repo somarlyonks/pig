@@ -13,8 +13,6 @@ import {
 	type TaskId,
 	type TaskRuntime,
 } from "@earendil-works/pi-durable";
-import { resolveGatewayDecisionEndpoint } from "../agent/decision.ts";
-import { planReviewSplit, synthesizeSplitReview } from "../agent/review-split.ts";
 import type { AppConfig } from "../config.ts";
 import { fetchRepository, splitRepository, type RepositoryInfo } from "../github/repo.ts";
 import type { RepoConfigLoader } from "../github/repo-config.ts";
@@ -372,11 +370,6 @@ function buildBriefRunner(
 		return null;
 	}
 	const jobId = jobKey(task.id);
-	const decisionEndpoint = resolveGatewayDecisionEndpoint(
-		deps.config.decisionModel,
-		deps.config.modelGateway ?? null,
-		deps.decisionFetch,
-	);
 	const hasWebTools = Boolean(deps.config.deepseekApiKey || deps.config.exaApiKey);
 	const transportMode = Boolean(deps.runnerTransport?.runBrief);
 	return deps.briefRunnerFactory({
@@ -408,29 +401,6 @@ function buildBriefRunner(
 				return undefined;
 			}, context);
 		},
-		planReviewSplit: (input) =>
-			planReviewSplit(
-				{
-					models: deps.models,
-					model,
-					decisionEndpoint,
-					logger: deps.logger,
-					now: () => runtime.now(),
-					signal: runtime.signal,
-				},
-				input,
-			),
-		synthesizeReview: (input) =>
-			synthesizeSplitReview(
-				{
-					models: deps.models,
-					model,
-					logger: deps.logger,
-					now: () => runtime.now(),
-					signal: runtime.signal,
-				},
-				input,
-			),
 		...(deps.runnerTransport ? { transport: deps.runnerTransport } : {}),
 	});
 }
@@ -796,17 +766,9 @@ async function abortPhase(
 		resolvedIntentKind === "review"
 	) {
 		if (deps.runnerTransport?.cancelBrief) {
-			const baseBriefId = briefIdFor(input.repo, jobKey(task.id), task.state.checkpoint.attempt);
-			const candidates = [
-				baseBriefId,
-				...[1, 2, 3, 4].flatMap((index) => [
-					`${baseBriefId}:g${index}`,
-					`${baseBriefId}:g${index}:r1`,
-				]),
-			];
-			await Promise.allSettled(
-				candidates.map((briefId) => deps.runnerTransport!.cancelBrief!(briefId)),
-			);
+			// One attempt runs one brief, so one cancellation is the whole fan-out.
+			const briefId = briefIdFor(input.repo, jobKey(task.id), task.state.checkpoint.attempt);
+			await Promise.allSettled([deps.runnerTransport.cancelBrief(briefId)]);
 		}
 		if (!deps.runnerTransport?.runBrief && deps.workspaceFactory) {
 			try {

@@ -38,9 +38,9 @@ export const RunnerCallDoc = defineDoc<RunnerCallDocValue>({
 });
 
 /**
- * Multi-slot pending call table so a Durable Object can dispatch parallel
- * sub-briefs and out-of-band cancellations concurrently without losing
- * at-most-once delivery tracking across restarts.
+ * Multi-slot pending call table so a Durable Object can have a running brief and
+ * an out-of-band cancellation in flight at once without losing at-most-once
+ * delivery tracking across restarts.
  */
 export interface RunnerCallQueueDocValue {
 	[key: string]: JsonValue;
