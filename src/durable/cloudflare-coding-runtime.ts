@@ -137,6 +137,8 @@ export async function createCloudflareCodingRuntime(
 				remoteUrl: remoteUrlForRepo(workspaceOptions.input.repo),
 			}),
 		toolExtensions: { work: workTools, review: reviewTools },
+		runnerTransport: options.runner,
+		remoteUrlForRepo,
 	});
 	registry.install({ name: "pig.jobs", tasks: [jobTask] });
 	harness.resume();
