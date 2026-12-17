@@ -14,9 +14,11 @@ import {
 	OutboundRunnerClient,
 	RunnerBridge,
 	RunnerCallDoc,
+	RunnerCallQueueDoc,
 	emptyRunnerCall,
 	staleCall,
-	takeCallForDispatch,
+	staleQueuedCalls,
+	takeNextCallForDispatch,
 	type RunnerCall,
 	type RunnerCallDocValue,
 } from "../durable/outbound-runner.ts";
@@ -33,6 +35,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 	#runnerBridge: RunnerBridge | null = null;
 	#alarms: AlarmScheduler;
 	#dispatchQueue: Promise<void> = Promise.resolve();
+	#dispatchSocketCursor = 0;
 
 	constructor(ctx: DurableObjectState, env: CloudflareEnv) {
 		super(ctx, env);
@@ -60,47 +63,91 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		} else if ((runnerUrl && !runnerToken) || (!runnerUrl && runnerToken)) {
 			throw new Error("Set both PIG_RUNNER_URL and PIG_RUNNER_TOKEN, or neither");
 		}
-		// The pending call lives in the Harness storage, not in this instance's
-		// memory: a replacement instance has to know a call was already handed out.
-		const readCall = async (): Promise<RunnerCallDocValue | null> =>
-			(await this.#requireRuntime().harness.snapshot(RunnerCallDoc, BACKGROUND_CONTEXT)) ?? null;
-		const writeCall = async (value: RunnerCallDocValue | null): Promise<void> => {
-			const harness = this.#requireRuntime().harness;
-			await harness.commit(async (tx) => {
-				const doc = await tx.doc(RunnerCallDoc);
-				Object.assign(doc, value ?? {
-					callId: "",
-					operation: "",
-					workspaceId: null,
-					args: {},
-					createdAt: 0,
-					deliveredAt: null,
-				} satisfies RunnerCallDocValue);
-				return undefined;
-			}, BACKGROUND_CONTEXT);
-		};
+		// Pending calls live in the Harness storage, not in this instance's
+		// memory: a replacement instance has to know which calls were already handed out.
+		// Short-lived GitHub installation tokens stay in memory only and are never
+		// persisted at rest in Durable Object SQLite.
+		const ephemeralSecrets = new Map<string, { gitToken?: string; token?: string }>();
 		const bridge = new RunnerBridge({
 			now: () => Date.now(),
 			persist: async (call: RunnerCall) => {
-				await writeCall({
-					callId: call.id,
-					operation: call.operation,
-					workspaceId: call.workspaceId,
-					args: call.args as never,
-					createdAt: Date.now(),
-					deliveredAt: null,
-				});
+				const persistedArgs = JSON.parse(JSON.stringify(call.args ?? {})) as Record<
+					string,
+					unknown
+				>;
+				const secrets: { gitToken?: string; token?: string } = {};
+				if (typeof persistedArgs.gitToken === "string" && persistedArgs.gitToken) {
+					secrets.gitToken = persistedArgs.gitToken;
+					persistedArgs.gitToken = "";
+				}
+				if (typeof persistedArgs.token === "string" && persistedArgs.token) {
+					secrets.token = persistedArgs.token;
+					persistedArgs.token = "";
+				}
+				if (secrets.gitToken !== undefined || secrets.token !== undefined) {
+					ephemeralSecrets.set(call.id, secrets);
+				}
+				const harness = this.#requireRuntime().harness;
+				await harness.commit(async (tx) => {
+					const doc = await tx.doc(RunnerCallQueueDoc);
+					const current = JSON.parse(JSON.stringify(doc.calls ?? {})) as Record<
+						string,
+						RunnerCallDocValue
+					>;
+					current[call.id] = {
+						callId: call.id,
+						operation: call.operation,
+						workspaceId: call.workspaceId,
+						args: persistedArgs as never,
+						createdAt: Date.now(),
+						deliveredAt: null,
+					};
+					doc.calls = current;
+					return undefined;
+				}, BACKGROUND_CONTEXT);
 			},
 			clear: async (callId: string) => {
-				const doc = await readCall();
-				if (doc?.callId === callId) await writeCall(null);
+				ephemeralSecrets.delete(callId);
+				const harness = this.#requireRuntime().harness;
+				await harness.commit(async (tx) => {
+					const doc = await tx.doc(RunnerCallQueueDoc);
+					if (!(callId in doc.calls)) return undefined;
+					const next = JSON.parse(JSON.stringify(doc.calls ?? {})) as Record<
+						string,
+						RunnerCallDocValue
+					>;
+					delete next[callId];
+					doc.calls = next;
+					return undefined;
+				}, BACKGROUND_CONTEXT);
 			},
 			claim: async (): Promise<RunnerCall | null> => {
-				const doc = await readCall();
-				const call = takeCallForDispatch(doc);
-				if (!call || !doc) return null;
-				await writeCall({ ...doc, deliveredAt: Date.now() });
-				return call;
+				const harness = this.#requireRuntime().harness;
+				const claimed = await harness.commit(async (tx) => {
+					const doc = await tx.doc(RunnerCallQueueDoc);
+					const call = takeNextCallForDispatch(doc);
+					if (!call) return null;
+					const next = JSON.parse(JSON.stringify(doc.calls ?? {})) as Record<
+						string,
+						RunnerCallDocValue
+					>;
+					const existing = next[call.id];
+					if (!existing) return null;
+					next[call.id] = {
+						...existing,
+						deliveredAt: Date.now(),
+					};
+					doc.calls = next;
+					return call;
+				}, BACKGROUND_CONTEXT);
+				if (!claimed) return null;
+				const secrets = ephemeralSecrets.get(claimed.id);
+				if (secrets) {
+					ephemeralSecrets.delete(claimed.id);
+					if (secrets.gitToken !== undefined) claimed.args.gitToken = secrets.gitToken;
+					if (secrets.token !== undefined) claimed.args.token = secrets.token;
+				}
+				return claimed;
 			},
 			onCallPersisted: () => {
 				void this.#dispatchPendingToWebSocket();
@@ -150,23 +197,46 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 	 */
 	async #dropInheritedRunnerCall(): Promise<void> {
 		const harness = this.#requireRuntime().harness;
-		const doc = await harness.snapshot(RunnerCallDoc, BACKGROUND_CONTEXT);
-		if (!doc || emptyRunnerCall(doc)) return;
-		const pending = staleCall(doc);
-		if (pending?.delivered) {
+		const legacyDoc = await harness.snapshot(RunnerCallDoc, BACKGROUND_CONTEXT);
+		const queueDoc = await harness.snapshot(RunnerCallQueueDoc, BACKGROUND_CONTEXT);
+		const hasLegacy = Boolean(legacyDoc && !emptyRunnerCall(legacyDoc));
+		const staleQueue = staleQueuedCalls(queueDoc ?? null);
+		if (!hasLegacy && staleQueue.length === 0) return;
+
+		const pendingLegacy = hasLegacy ? staleCall(legacyDoc ?? null) : null;
+		if (pendingLegacy?.delivered) {
 			console.warn("Dropping a runner call with an unknown outcome", {
-				callId: pending.callId,
-				operation: pending.operation,
+				callId: pendingLegacy.callId,
+				operation: pendingLegacy.operation,
 			});
 		}
+		for (const item of staleQueue) {
+			if (item.delivered) {
+				console.warn("Dropping a runner call with an unknown outcome", {
+					callId: item.callId,
+					operation: item.operation,
+				});
+			} else {
+				console.info("Dropping an undelivered runner call after DO restart", {
+					callId: item.callId,
+					operation: item.operation,
+				});
+			}
+		}
 		await harness.commit(async (tx) => {
-			const value = await tx.doc(RunnerCallDoc);
-			value.callId = "";
-			value.operation = "";
-			value.workspaceId = null;
-			value.args = {};
-			value.createdAt = 0;
-			value.deliveredAt = null;
+			if (hasLegacy) {
+				const value = await tx.doc(RunnerCallDoc);
+				value.callId = "";
+				value.operation = "";
+				value.workspaceId = null;
+				value.args = {};
+				value.createdAt = 0;
+				value.deliveredAt = null;
+			}
+			if (staleQueue.length > 0) {
+				const queue = await tx.doc(RunnerCallQueueDoc);
+				queue.calls = {};
+			}
 			return undefined;
 		}, BACKGROUND_CONTEXT);
 	}
@@ -188,23 +258,28 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		const run = async () => {
 			const bridge = this.#runnerBridge;
 			if (!bridge) return;
-			const sockets = this.#openRunnerSockets();
-			const target = sockets[sockets.length - 1];
-			if (!target) return;
-			const call = await bridge.poll();
-			if (!call) return;
-			try {
-				target.send(JSON.stringify({ type: "call", call }));
-			} catch (error) {
-				console.warn("Could not push runner call over WebSocket", {
-					callId: call.id,
-					operation: call.operation,
-					error: error instanceof Error ? error.message : String(error),
-				});
+			for (;;) {
+				const sockets = this.#openRunnerSockets();
+				if (sockets.length === 0) return;
+				const target = sockets[this.#dispatchSocketCursor % sockets.length];
+				this.#dispatchSocketCursor += 1;
+				if (!target) return;
+				const call = await bridge.poll();
+				if (!call) return;
 				try {
-					target.close(1011, "send failed");
-				} catch {
-					// ignore
+					target.send(JSON.stringify({ type: "call", call }));
+				} catch (error) {
+					console.warn("Could not push runner call over WebSocket", {
+						callId: call.id,
+						operation: call.operation,
+						error: error instanceof Error ? error.message : String(error),
+					});
+					try {
+						target.close(1011, "send failed");
+					} catch {
+						// ignore
+					}
+					return;
 				}
 			}
 		};

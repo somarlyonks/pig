@@ -1,4 +1,5 @@
 import type { CheckoutRequest, CommitOptions, PushOptions } from "./workspace.ts";
+import type { RunnerBriefRequest, RunnerBriefResult } from "./runner-brief.ts";
 
 export interface RemoteRunnerConfig {
 	baseUrl: string;
@@ -89,6 +90,8 @@ export interface RunnerTransport {
 	resetConfig(workspaceId: string, repo: string): Promise<unknown>;
 	remove(workspaceId: string, path: string): Promise<unknown>;
 	cleanup(workspaceId: string): Promise<unknown>;
+	runBrief?(brief: RunnerBriefRequest, signal?: AbortSignal): Promise<RunnerBriefResult>;
+	cancelBrief?(briefId: string): Promise<unknown>;
 }
 
 export class RemoteRunnerClient implements RunnerTransport {
@@ -100,7 +103,7 @@ export class RemoteRunnerClient implements RunnerTransport {
 		this.token = config.token;
 	}
 
-	private async call<T>(path: string, body: unknown): Promise<T> {
+	private async call<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
 		const response = await fetch(`${this.baseUrl}${path}`, {
 			method: "POST",
 			headers: {
@@ -108,6 +111,7 @@ export class RemoteRunnerClient implements RunnerTransport {
 				authorization: `Bearer ${this.token}`,
 			},
 			body: JSON.stringify(body),
+			...(signal ? { signal } : {}),
 		});
 		const text = await response.text();
 		if (!response.ok) {
@@ -189,5 +193,13 @@ export class RemoteRunnerClient implements RunnerTransport {
 
 	cleanup(workspaceId: string): Promise<unknown> {
 		return this.call(`/workspaces/${workspaceId}/cleanup`, {});
+	}
+
+	runBrief(brief: RunnerBriefRequest, signal?: AbortSignal): Promise<RunnerBriefResult> {
+		return this.call<RunnerBriefResult>("/briefs", brief, signal);
+	}
+
+	cancelBrief(briefId: string): Promise<unknown> {
+		return this.call(`/briefs/${encodeURIComponent(briefId)}/cancel`, { briefId });
 	}
 }
