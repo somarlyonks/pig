@@ -123,11 +123,11 @@ export function staleCall(doc: RunnerCallDocValue | null): { callId: string; ope
 }
 
 export interface RunnerBridgeOptions {
-	/** Ask PiG's storage to remember the call so a poll can pick it up. */
+	/** Ask PiG's storage to remember the call before it is pushed. */
 	persist(call: RunnerCall): Promise<void>;
 	/** Clear the slot once the call settled. */
 	clear(callId: string): Promise<void>;
-	/** Read the pending call for a poll, marking it delivered. */
+	/** Take a pending call for the push, marking it delivered. */
 	claim(): Promise<RunnerCall | null>;
 	now: () => number;
 	timeoutMs?: number;
@@ -139,8 +139,8 @@ export interface RunnerBridgeOptions {
 const DEFAULT_TIMEOUT_MS = 180_000;
 
 /**
- * Bridges tool calls to a runner that polls us instead of listening. Each call
- * gets an id, is persisted, handed to the runner through a poll, and settled by
+ * Bridges brief calls to a runner that connects to us. Each call gets an id, is
+ * persisted before hand-off, pushed over the runner's WebSocket, and settled by
  * the runner's completion request.
  */
 export class RunnerBridge {
@@ -149,7 +149,6 @@ export class RunnerBridge {
 		string,
 		{ resolve: (value: unknown) => void; reject: (error: Error) => void }
 	>();
-	private readonly callWaiters = new Set<() => void>();
 	private counter = 0;
 
 	constructor(options: RunnerBridgeOptions) {
@@ -174,7 +173,6 @@ export class RunnerBridge {
 			this.waiters.delete(id);
 			throw error instanceof Error ? error : new Error(String(error));
 		}
-		this.wakeCallWaiters();
 		this.options.onCallPersisted?.();
 		const timeoutMs = options?.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -206,34 +204,13 @@ export class RunnerBridge {
 		}
 	}
 
-	async poll(): Promise<RunnerCall | null> {
+	/** Take one pending call for the WebSocket push, stamping it delivered. */
+	async claimNextCall(): Promise<RunnerCall | null> {
 		const call = await this.options.claim();
 		if (call) {
 			await this.options.crashHooks?.afterClaimBeforeReturn?.(call);
 		}
 		return call;
-	}
-
-	/**
-	 * Wait for a call without spinning: the poll wakes as soon as this instance
-	 * persists one, and otherwise when the wait elapses.
-	 */
-	async waitForCall(waitMs: number): Promise<void> {
-		if (waitMs <= 0) return;
-		await new Promise<void>((resolve) => {
-			const done = () => {
-				clearTimeout(timer);
-				this.callWaiters.delete(done);
-				resolve();
-			};
-			const timer = setTimeout(done, waitMs);
-			this.callWaiters.add(done);
-		});
-	}
-
-	private wakeCallWaiters(): void {
-		for (const wake of [...this.callWaiters]) wake();
-		this.callWaiters.clear();
 	}
 
 	async complete(callId: string, result: unknown, error: string | null): Promise<boolean> {

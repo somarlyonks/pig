@@ -568,7 +568,7 @@ test("outbound runner crash after claim never dispatches the delivered call agai
 	// Prevent unhandled rejection when the simulated DO drops the waiter.
 	pending.catch(() => {});
 
-	await assert.rejects(() => bridge.poll(), /simulated DO crash/);
+	await assert.rejects(() => bridge.claimNextCall(), /simulated DO crash/);
 
 	// The durable slot recorded deliveredAt before the crash:
 	assert.deepEqual(staleCall(stored), {

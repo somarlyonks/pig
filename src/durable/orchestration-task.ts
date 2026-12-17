@@ -206,7 +206,7 @@ function buildContext(
 }
 
 export const CODING_NEEDS_HOST_MESSAGE =
-	"PiG has no coding execution host here, so it cannot change code or review a pull request. Set PIG_RUNNER_URL and PIG_RUNNER_TOKEN, or run the Node host.";
+	"PiG has no coding execution host here, so it cannot change code or review a pull request. Add PIG_RUNNER_TOKEN to this Worker and run the coding runner, or run the Node host.";
 
 function runHandler(request: JobRequest, context: OrchestrationContext): Promise<JobOutcome> {
 	switch (request.kind) {

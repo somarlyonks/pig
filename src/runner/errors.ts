@@ -1,9 +1,4 @@
-/** Settings a runner process needs to locate its workspace root. */
-export interface RunnerConfig {
-	workspaceRoot: string;
-	remoteUrlForRepo?: (repo: string) => string;
-}
-
+/** A runner-side failure that carries the HTTP status to answer with. */
 export class RunnerError extends Error {
 	readonly status: number;
 

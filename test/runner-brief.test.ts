@@ -694,7 +694,7 @@ test("end-to-end brief review and work jobs run over multi-slot outbound RunnerB
 		onCallPersisted: () => {
 			void (async () => {
 				for (;;) {
-					const call = await bridge.poll();
+					const call = await bridge.claimNextCall();
 					if (!call) return;
 					void (async () => {
 						try {
@@ -1638,8 +1638,7 @@ test("SecretMasker.addTemporary reference-counts transient tokens and cancels si
 	await assert.rejects(() => runReviewJob(retryableContext), /transient runner disconnect/);
 });
 
-test("RunnerBriefRuntime enforces maxConcurrentBriefs cap and /briefs validates malformed payloads", async () => {
-	const { startRunnerServer } = await import("../src/runner/server.ts");
+test("RunnerBriefRuntime enforces the maxConcurrentBriefs cap", async () => {
 	const repo = await createMultiCommitRepo();
 	const wsRoot = mkdtempSync(join(tmpdir(), "pig-cap-runtime-"));
 	const fauxA = fauxProvider({ provider: "faux-cap-a", models: [{ id: "m-a" }] });
@@ -1681,26 +1680,7 @@ test("RunnerBriefRuntime enforces maxConcurrentBriefs cap and /briefs validates 
 		sandbox: countingSandbox,
 		maxConcurrentBriefs: 1,
 	});
-	const runner = await startRunnerServer({
-		port: 0,
-		token: "runner-token",
-		workspaceRoot: wsRoot,
-		briefRuntime: runtime,
-		logger: silentLogger(),
-	});
-
 	try {
-		// Malformed /briefs payload returns 400 immediately.
-		const badRes = await fetch(`http://127.0.0.1:${runner.port}/briefs`, {
-			method: "POST",
-			headers: {
-				authorization: "Bearer runner-token",
-				"content-type": "application/json",
-			},
-			body: JSON.stringify({ kind: "unknown" }),
-		});
-		assert.equal(badRes.status, 400);
-
 		const makeDoneResponses = (summary: string) => [
 			fauxAssistantMessage(
 				fauxToolCall("submit_review", { summary, verdict: "approve", findings: [] }),
@@ -1745,7 +1725,6 @@ test("RunnerBriefRuntime enforces maxConcurrentBriefs cap and /briefs validates 
 		assert.equal(peakSandboxes, 1);
 		assert.equal(activeSandboxes, 0);
 	} finally {
-		await runner.close();
 		await runtime.close();
 		rmSync(repo.root, { recursive: true, force: true });
 		rmSync(wsRoot, { recursive: true, force: true });

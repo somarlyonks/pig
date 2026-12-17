@@ -107,11 +107,11 @@ test("carries a brief to a polling runner and back", async () => {
 	const pending = runner.runBrief(brief);
 	await tick();
 
-	const call = await bridge.poll();
+	const call = await bridge.claimNextCall();
 	assert.ok(call, "the runner should receive the call");
 	assert.equal(call.operation, "run-brief");
 	assert.equal((call.args as { briefId?: string }).briefId, "job-1:a1");
-	assert.equal(await bridge.poll(), null, "the same call is never delivered twice");
+	assert.equal(await bridge.claimNextCall(), null, "the same call is never delivered twice");
 
 	await bridge.complete(
 		call.id,
@@ -134,7 +134,7 @@ test("surfaces a runner error to the caller", async () => {
 
 	const pending = runner.runBrief(reviewBrief());
 	await tick();
-	const call = await bridge.poll();
+	const call = await bridge.claimNextCall();
 	assert.ok(call);
 	assert.equal(call.operation, "run-brief");
 	await bridge.complete(call.id, null, "git diff failed");
@@ -146,14 +146,43 @@ test("cancels a brief through the same bridge", async () => {
 	const bridge = new RunnerBridge({ ...store, now: () => 1_000 });
 	const runner = new OutboundRunnerClient(bridge);
 
-	const pending = runner.cancelBrief("job-2:a1:g1");
+	const pending = runner.cancelBrief("job-2:a1");
 	await tick();
-	const call = await bridge.poll();
+	const call = await bridge.claimNextCall();
 	assert.ok(call);
 	assert.equal(call.operation, "cancel-brief");
-	assert.deepEqual(call.args, { briefId: "job-2:a1:g1" });
+	assert.deepEqual(call.args, { briefId: "job-2:a1" });
 	await bridge.complete(call.id, { ok: true }, null);
 	assert.deepEqual(await pending, { ok: true });
+});
+
+test("cancels a running brief exactly once when the caller's signal aborts", async () => {
+	const persisted: string[] = [];
+	const calls: RunnerCall[] = [];
+	const bridge = new RunnerBridge({
+		now: () => 1_000,
+		persist: async (call) => {
+			persisted.push(call.operation);
+			calls.push(call);
+		},
+		clear: async () => undefined,
+		claim: async () => null,
+	});
+	const runner = new OutboundRunnerClient(bridge);
+	const controller = new AbortController();
+
+	// The call is persisted before it is ever dispatched, so no claim is needed here.
+	const pending = runner.runBrief(workBrief(), controller.signal);
+	pending.catch(() => {});
+	await tick();
+	controller.abort();
+	await tick();
+	await tick();
+
+	assert.deepEqual(persisted, ["run-brief", "cancel-brief"]);
+	await assert.rejects(pending, /was cancelled/);
+	// Settle the queued cancellation so its wait does not outlive the assertion.
+	for (const call of calls) await bridge.complete(call.id, { cancelled: true }, null);
 });
 
 test("times out when the runner never answers", async () => {
@@ -224,20 +253,6 @@ test("a call that cannot be persisted fails immediately", async () => {
 	assert.equal(bridge.pending, 0);
 });
 
-test("a waiting poll wakes as soon as a call is persisted", async () => {
-	const store = slot();
-	const bridge = new RunnerBridge({ ...store, now: () => 1_000 });
-	const waiting = bridge.waitForCall(5_000);
-	const started = Date.now();
-	const pending = bridge.call("run-brief", { briefId: "b" });
-	const call = await bridge.poll();
-	assert.ok(call);
-	await bridge.complete(call.id, { ok: true }, null);
-	await pending;
-	await waiting;
-	assert.ok(Date.now() - started < 1_000, "the poll should not wait out its timeout");
-});
-
 test("notifies onCallPersisted immediately after persisting a call", async () => {
 	const store = slot();
 	let persistedNotifications = 0;
@@ -246,7 +261,7 @@ test("notifies onCallPersisted immediately after persisting a call", async () =>
 		now: () => 1_000,
 		onCallPersisted: () => {
 			persistedNotifications += 1;
-			void bridge.poll().then((call) => {
+			void bridge.claimNextCall().then((call) => {
 				if (call) return bridge.complete(call.id, { ok: true }, null);
 			});
 		},

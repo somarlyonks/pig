@@ -4,7 +4,7 @@ import {
 	RunnerBriefRuntime,
 	type RunnerBriefExecutorHandle,
 } from "./brief-runtime.ts";
-import { RunnerError } from "./config.ts";
+import { RunnerError } from "./errors.ts";
 
 export interface RunnerSocket {
 	readonly readyState: number;

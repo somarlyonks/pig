@@ -69,8 +69,8 @@ async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Resp
 }
 
 /**
- * The outbound runner connects to or polls the Worker because a Durable Object
- * has no address of its own; the repository decides which DO receives the call.
+ * The outbound runner reports to the Worker because a Durable Object has no
+ * address of its own; the repository decides which DO receives the result.
  */
 async function handleRunner(request: Request, env: CloudflareEnv, path: string): Promise<Response> {
 	const expected = env.PIG_RUNNER_TOKEN?.trim();
@@ -186,7 +186,7 @@ const worker: ExportedHandler<CloudflareEnv> = {
 				}
 				return await handleRunnerConnect(request, env, url);
 			}
-			if (url.pathname === "/api/runner/poll" || url.pathname === "/api/runner/complete") {
+			if (url.pathname === "/api/runner/complete") {
 				if (request.method !== "POST") {
 					return json({ error: "method not allowed" }, 405);
 				}

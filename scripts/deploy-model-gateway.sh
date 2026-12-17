@@ -27,7 +27,7 @@ cd "$(dirname "$0")/.."
 GATEWAY_PROVIDER="gateway"
 # A deploy deletes every Worker var missing from wrangler.jsonc. These carry the
 # live deployment's behavior, so the script refuses to deploy without them.
-REQUIRED_VARS="PIG_APP_SLUG PIG_TABLE_PREFIX PIG_ALLOWED_ACTORS PIG_RUNNER_TRANSPORT PIG_MODEL"
+REQUIRED_VARS="PIG_APP_SLUG PIG_TABLE_PREFIX PIG_ALLOWED_ACTORS PIG_MODEL"
 MODE="apply"
 PROBE=1
 

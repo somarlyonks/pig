@@ -9,7 +9,6 @@ import {
 	type DurableRuntime,
 } from "../durable/orchestration-runtime.ts";
 import { dispatchIdempotencyKey, type DispatchPlanInput } from "../dispatch/plan.ts";
-import { RemoteRunnerClient, type RunnerBriefTransport } from "../durable/remote-runner.ts";
 import {
 	OutboundRunnerClient,
 	RunnerBridge,
@@ -50,19 +49,9 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		const config = cloudflareConfig(this.env);
 		const clients = createGitHubClients(config, logger);
 		seedProviderEnv(this.env);
-		const runnerUrl = this.env.PIG_RUNNER_URL?.trim();
+		// The runner opens the connection to this Worker; the presence of its token
+		// is the only switch between full mode and orchestration-only mode.
 		const runnerToken = this.env.PIG_RUNNER_TOKEN?.trim();
-		const wantsOutbound =
-			(this.env.PIG_RUNNER_TRANSPORT ?? "").trim().toLowerCase() === "outbound";
-		// An outbound runner needs the token (it authenticates the polls) but has no
-		// URL to call; an inbound one needs both, because PiG calls it.
-		if (wantsOutbound) {
-			if (!runnerToken) {
-				throw new Error("PIG_RUNNER_TRANSPORT=outbound needs PIG_RUNNER_TOKEN");
-			}
-		} else if ((runnerUrl && !runnerToken) || (!runnerUrl && runnerToken)) {
-			throw new Error("Set both PIG_RUNNER_URL and PIG_RUNNER_TOKEN, or neither");
-		}
 		// Pending calls live in the Harness storage, not in this instance's
 		// memory: a replacement instance has to know which calls were already handed out.
 		// Short-lived GitHub installation tokens stay in memory only and are never
@@ -152,13 +141,8 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				void this.#dispatchPendingToWebSocket();
 			},
 		});
-		const runner: RunnerBriefTransport | null =
-			!wantsOutbound && runnerUrl && runnerToken
-				? new RemoteRunnerClient({ baseUrl: runnerUrl, token: runnerToken })
-				: wantsOutbound
-					? new OutboundRunnerClient(bridge)
-					: null;
-		this.#runnerBridge = wantsOutbound ? bridge : null;
+		const runner = runnerToken ? new OutboundRunnerClient(bridge) : null;
+		this.#runnerBridge = runnerToken ? bridge : null;
 		const storage = await openDoStorage(this.ctx, config.tablePrefix);
 		const runtime = runner
 			? await createCloudflareCodingRuntime({
@@ -262,7 +246,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				const target = sockets[this.#dispatchSocketCursor % sockets.length];
 				this.#dispatchSocketCursor += 1;
 				if (!target) return;
-				const call = await bridge.poll();
+				const call = await bridge.claimNextCall();
 				if (!call) return;
 				try {
 					target.send(JSON.stringify({ type: "call", call }));
@@ -351,24 +335,6 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				};
 				const result = await runtime.admit(input);
 				return Response.json(result.body, { status: result.status });
-			}
-			if (request.method === "POST" && url.pathname === "/runner/poll") {
-				const bridge = this.#runnerBridge;
-				if (!bridge) {
-					return Response.json({ error: "this PiG does not accept an outbound runner" }, { status: 404 });
-				}
-				const body = (await request.json().catch(() => ({}))) as { waitMs?: number };
-				const waitMs = Math.min(Math.max(Number(body.waitMs ?? 20_000), 0), 25_000);
-				const deadline = Date.now() + waitMs;
-				for (;;) {
-					const call = await bridge.poll();
-					if (call) return Response.json({ call });
-					const remaining = deadline - Date.now();
-					if (remaining <= 0) return Response.json({ call: null });
-					// Wait for this instance to persist a call instead of polling a
-					// timer, so an idle runner costs the Durable Object nothing.
-					await bridge.waitForCall(remaining);
-				}
 			}
 			if (request.method === "POST" && url.pathname === "/runner/complete") {
 				const bridge = this.#runnerBridge;

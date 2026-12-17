@@ -89,13 +89,13 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 
 ## Mode switching
 
-Cloudflare without `PIG_RUNNER_URL` + `PIG_RUNNER_TOKEN` uses `pig.orchestration`:
+Cloudflare without `PIG_RUNNER_TOKEN` uses `pig.orchestration`:
 - control work, and natural-language mentions are classified and answered (model calls need no execution host)
 - manual work/review become a notice
 - automatic reviews are ignored
 - no model calls
 
-With both runner settings, it uses `pig.job` and the full handlers. Enabling/disabling the runner changes the active task kind; jobs of the other kind remain in DO storage but are not shown by the active admin view.
+With `PIG_RUNNER_TOKEN`, it uses `pig.job` and the full handlers; the runner itself reaches the Worker over a WebSocket per repository, so the Worker needs no runner URL. Enabling/disabling the runner changes the active task kind; jobs of the other kind remain in DO storage but are not shown by the active admin view.
 
 ## Non-goals in v1
 

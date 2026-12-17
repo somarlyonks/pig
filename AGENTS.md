@@ -83,7 +83,7 @@ Keep skills in sync when architecture, deployment, or debugging knowledge change
 - `src/cloudflare/` must never import `src/ilink/relay/` (Node-only HTTP server, `media-crypto.ts`, CLIs). Verify with `npm run cf:dry-run`.
 - WeChat → GitHub tools (`src/ilink/github-tools.ts`) must pass deterministic dispatch keys (`ilink:<taskId>:<callId>`) and the operator-configured actor login to `RepoDurableObject`; `RepoDurableObject` remains the sole authority for GitHub credentials and permission checks.
 - Remote workspace IDs must include the repository and task ID; never key runner checkouts by task ID alone across repositories.
-- The runner transport is declared, never negotiated: `inbound` listens and is called; `outbound` opens no port and connects to the Worker, which routes calls to the repository's Durable Object. Both transports must share one operation and brief implementation (`src/runner/operations.ts`, `src/runner/brief-runtime.ts`).
+- The runner only calls the Worker; the Worker never dials it. One Hibernating WebSocket per repository carries briefs and cancellations, and `POST /api/runner/complete` returns results. Do not add an inbound transport or an HTTP poll loop back; `PIG_RUNNER_TOKEN` on the Worker is the only full-mode switch.
 - The runner authenticates with `PIG_RUNNER_TOKEN`, validates every path inside the checkout, uses the sanitized shell environment, and receives only short-lived GitHub installation tokens for clone/push.
 - Do not send model provider keys, the App private key, or admin secrets to the runner or its shell.
 - The runner is a trusted execution host. Keep it behind HTTPS and isolate it from unrelated secrets and data.
