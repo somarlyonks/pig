@@ -4,13 +4,9 @@ import {
 	extractJsonObject,
 	parseReviewContent,
 	parseReviewRecord,
-	parseWorkContent,
-	parseWorkRecord,
 	type ReviewResult,
-	type WorkResult,
 } from "../agent/contract.ts";
 import { parseDiff, truncateDiff, type DiffIndex } from "../diff.ts";
-import { sanitizeCommitMessage } from "../git-text.ts";
 import type {
 	BriefRunner,
 	BriefRunnerOptions,
@@ -18,6 +14,7 @@ import type {
 	ReviewPreparationInput,
 } from "../jobs/brief.ts";
 import type { AgentRunResult } from "../jobs/context.ts";
+import { collectWorkResult } from "../jobs/work-artifact.ts";
 import { runDurableAgent } from "./agent.ts";
 import {
 	serializeBriefModel,
@@ -219,92 +216,14 @@ export class LocalBriefRunner implements BriefRunner {
 				};
 			}
 
-			const workResult: WorkResult | null =
-				parseWorkContent(await workspace.readTextFile(".pig/result.json")) ??
-				parseWorkRecord(extractJsonObject(run.finalText));
-
-			// Nothing to report means the agent never finished its own task, even if
-			// it touched files. Publishing that would push a commit no checkpoint
-			// describes.
-			if (!workResult && run.finalText.trim() === "") {
-				return {
-					...emptyWorkResult(brief.briefId, baseSha),
-					status: "failed",
-					error: "Pi finished without producing a result.",
-					retryable: true,
-				};
-			}
-
-			if ((await workspace.headCommit()) !== baseSha) {
-				await workspace.resetSoftTo(baseSha);
-			}
-			await workspace.removePath(".pig");
-			await workspace.resetConfig();
-
-			let changedPaths = await workspace.listChangedPaths();
-			let revertedWorkflows: string[] = [];
-			if (!brief.allowWorkflowChanges) {
-				const guard = await workspace.revertWorkflowChanges(changedPaths);
-				revertedWorkflows = guard.reverted;
-				changedPaths = await workspace.listChangedPaths();
-			}
-
-			const finish = (commitSha: string | null, pushed: boolean): WorkBriefResult => ({
-				kind: "work",
-				briefId: brief.briefId,
-				status: "done",
-				error: null,
-				retryable: false,
+			// Awaited so a rejection reaches the catch below instead of escaping it.
+			return await collectWorkResult({
+				workspace,
+				brief,
 				baseSha,
 				finalText: run.finalText,
-				workResult,
-				changedPaths: commitSha ? changedPaths : [],
-				revertedWorkflows,
-				commitSha,
-				pushed,
 				...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 			});
-
-			if (changedPaths.length === 0) {
-				return finish(null, false);
-			}
-
-			const commitSha = await workspace.commitAll({
-				message: sanitizeCommitMessage(
-					workResult?.commitMessage ?? (workResult?.title || brief.fallbackCommitTitle),
-					`PiG: ${brief.fallbackPrTitle}`,
-				),
-				name: brief.commitAuthor.name,
-				email: brief.commitAuthor.email,
-			});
-			if (!commitSha) {
-				return finish(null, false);
-			}
-
-			try {
-				await workspace.pushBranch({ branch: brief.localBranch, force: brief.target !== "head" });
-			} catch (pushError) {
-				const message = describeError(pushError);
-				const staleHead = brief.target === "head" && isNonFastForwardPushError(message);
-				return {
-					kind: "work",
-					briefId: brief.briefId,
-					status: "failed",
-					error: staleHead
-						? "The pull request branch changed while PiG was working; retrying from the new head."
-						: message,
-					retryable: true,
-					baseSha,
-					finalText: run.finalText,
-					workResult,
-					changedPaths,
-					revertedWorkflows,
-					commitSha,
-					pushed: false,
-					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
-				};
-			}
-			return finish(commitSha, true);
 		} catch (error) {
 			if (signal.aborted) {
 				return {
@@ -361,10 +280,6 @@ export class LocalBriefRunner implements BriefRunner {
 			options.context,
 		);
 	}
-}
-
-function isNonFastForwardPushError(message: string): boolean {
-	return /non-fast-forward|fetch first|rejected/i.test(message);
 }
 
 function emptyWorkResult(briefId: string, baseSha: string): WorkBriefResult {

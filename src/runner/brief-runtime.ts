@@ -30,12 +30,12 @@ import {
 	extractJsonObject,
 	parseReviewContent,
 	parseReviewRecord,
-	parseWorkContent,
-	parseWorkRecord,
 	type ReviewResult,
 } from "../agent/contract.ts";
 import { parseDiff } from "../diff.ts";
 import { assistantText } from "../durable/agent.ts";
+import { RepoWorkspace } from "../durable/repo-workspace.ts";
+import { collectWorkResult } from "../jobs/work-artifact.ts";
 import { summarizePromptCache, wrapModelsWithCacheRetention } from "../durable/prompt-cache.ts";
 import {
 	RUNNER_MODEL_PROXY_PREFIX,
@@ -56,17 +56,10 @@ import {
 } from "../durable/tools.ts";
 import {
 	checkoutFromMirror,
-	commitAll,
 	diffRange,
 	diffScoped,
 	headCommit,
-	listChangedPaths,
-	pushBranch,
 	repositoryUrl,
-	resetLocalGitConfig,
-	resetSoftTo,
-	revertWorkflowChanges,
-	sanitizeCommitMessage,
 	syncRepoMirror,
 	withGitAskpass,
 } from "../git.ts";
@@ -628,12 +621,6 @@ function writeRepoContextFile(repoDir: string, relativePath: string, content: st
 
 function describeError(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
-}
-
-function isNonFastForwardPushError(message: string): boolean {
-	return /non-fast-forward|fetch first|failed to push some refs|cannot lock ref|rejected/i.test(
-		message,
-	);
 }
 
 interface ActiveBriefControl {
@@ -1633,124 +1620,20 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				};
 			}
 
-			const workResult =
-				parseWorkContent(readOptionalText(join(repoDir, ".pig/result.json"))) ??
-				parseWorkRecord(extractJsonObject(run.finalText));
-
-			if ((await headCommit(repoDir, control.controller.signal)) !== baseSha) {
-				await resetSoftTo(repoDir, baseSha, control.controller.signal);
-			}
-			rmSync(join(repoDir, ".pig"), { recursive: true, force: true });
-			resetLocalGitConfig(repoDir, brief.repo);
-
-			let changedPaths = await listChangedPaths(repoDir, control.controller.signal);
-			let revertedWorkflows: string[] = [];
-			if (!brief.allowWorkflowChanges) {
-				const guard = await revertWorkflowChanges(
+			// Awaited: the finally block below deletes this brief's checkout.
+			return await collectWorkResult({
+				workspace: new RepoWorkspace({
 					repoDir,
-					changedPaths,
-					control.controller.signal,
-				);
-				revertedWorkflows = guard.reverted;
-				changedPaths = await listChangedPaths(repoDir, control.controller.signal);
-			}
-
-			if (changedPaths.length === 0) {
-				return {
-					kind: "work",
-					briefId: brief.briefId,
-					status: "done",
-					error: null,
-					retryable: false,
-					baseSha,
-					finalText: run.finalText,
-					workResult,
-					changedPaths: [],
-					revertedWorkflows,
-					commitSha: null,
-					pushed: false,
-					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
-				};
-			}
-
-			const commitMessage = sanitizeCommitMessage(
-				workResult?.commitMessage ?? (workResult?.title || brief.fallbackCommitTitle),
-				`PiG: ${brief.fallbackPrTitle}`,
-			);
-			const commitSha = await commitAll({
-				cwd: repoDir,
-				message: commitMessage,
-				name: brief.commitAuthor.name,
-				email: brief.commitAuthor.email,
-				signal: control.controller.signal,
-			});
-
-			if (!commitSha) {
-				return {
-					kind: "work",
-					briefId: brief.briefId,
-					status: "done",
-					error: null,
-					retryable: false,
-					baseSha,
-					finalText: run.finalText,
-					workResult,
-					changedPaths: [],
-					revertedWorkflows,
-					commitSha: null,
-					pushed: false,
-					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
-				};
-			}
-
-			try {
-				await withGitAskpass(async (askpassPath) => {
-					await pushBranch({
-						cwd: repoDir,
-						branch: brief.localBranch,
-						force: brief.target !== "head",
-						remoteUrl,
-						auth: { token: brief.gitToken, askpassPath },
-						signal: control.controller.signal,
-					});
-				});
-			} catch (pushError) {
-				const message = describeError(pushError);
-				const staleHead = brief.target === "head" && isNonFastForwardPushError(message);
-				return {
-					kind: "work",
-					briefId: brief.briefId,
-					status: "failed",
-					error: staleHead
-						? "The pull request branch changed while PiG was working; retrying from the new head."
-						: message,
-					retryable: true,
-					baseSha,
-					finalText: run.finalText,
-					workResult,
-					changedPaths,
-					revertedWorkflows,
-					commitSha,
-					pushed: false,
-					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
-				};
-			}
-
-			return {
-				kind: "work",
-				briefId: brief.briefId,
-				status: "done",
-				error: null,
-				retryable: false,
+					fullName: brief.repo,
+					remoteUrl,
+					signal: control.controller.signal,
+					getGitToken: async () => brief.gitToken,
+				}),
+				brief,
 				baseSha,
 				finalText: run.finalText,
-				workResult,
-				changedPaths,
-				revertedWorkflows,
-				commitSha,
-				pushed: true,
 				...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
-			};
+			});
 		} catch (error) {
 			if (control.controller.signal.aborted) {
 				return {

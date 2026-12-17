@@ -690,9 +690,6 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 	}
 
 	const result = briefResult.workResult;
-	if (!result && !briefResult.finalText.trim()) {
-		throw new TransientJobError("Pi finished without producing a result.");
-	}
 
 	if (target !== "new" && anchor.type === "pull_request") {
 		await assertPullRequestStillAtHead(

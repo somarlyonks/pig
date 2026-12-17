@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join } from "node:path";
 import type { ConversationId, Tx } from "@earendil-works/pi-durable";
-import { isSafeRepositoryPath } from "../diff.ts";
 import {
 	commitAll,
 	headCommit,
@@ -14,6 +13,7 @@ import {
 	revertWorkflowChanges,
 	withGitAskpass,
 } from "../git.ts";
+import { resolveCheckoutPath } from "./repo-workspace.ts";
 import type {
 	Checkout,
 	CheckoutRequest,
@@ -134,26 +134,14 @@ export class LocalJobWorkspace implements JobWorkspace {
 		await resetSoftTo(this.repoDir, sha, this.signal);
 	}
 
-	private resolvePath(path: string): string {
-		if (!isSafeRepositoryPath(path)) {
-			throw new Error(`Unsafe workspace path: ${path}`);
-		}
-		const absolute = resolve(this.repoDir, path);
-		const root = resolve(this.repoDir) + sep;
-		if (!absolute.startsWith(root)) {
-			throw new Error(`Workspace path escapes the checkout: ${path}`);
-		}
-		return absolute;
-	}
-
 	async writeFile(path: string, content: string | Uint8Array): Promise<void> {
-		const absolute = this.resolvePath(path);
+		const absolute = resolveCheckoutPath(this.repoDir, path);
 		mkdirSync(dirname(absolute), { recursive: true });
 		writeFileSync(absolute, content);
 	}
 
 	async readTextFile(path: string): Promise<string | null> {
-		const absolute = this.resolvePath(path);
+		const absolute = resolveCheckoutPath(this.repoDir, path);
 		try {
 			return readFileSync(absolute, "utf8");
 		} catch (error) {
@@ -163,7 +151,7 @@ export class LocalJobWorkspace implements JobWorkspace {
 	}
 
 	async removePath(path: string): Promise<void> {
-		rmSync(this.resolvePath(path), { recursive: true, force: true });
+		rmSync(resolveCheckoutPath(this.repoDir, path), { recursive: true, force: true });
 	}
 
 	async listChangedPaths(): Promise<string[]> {

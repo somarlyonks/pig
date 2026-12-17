@@ -54,6 +54,7 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 - Host-neutral job lifecycle: `src/durable/job-task.ts`
 - Model runtime and `PIG_MODEL` resolution: `src/durable/models.ts`; OpenAI-compatible endpoint declaration: `src/durable/model-gateway.ts`
 - Coding execution port: `src/jobs/brief.ts`; in-process runner: `src/durable/local-brief.ts`; remote runner: `src/durable/remote-brief.ts`
+- Work artifact rules (result parsing, `.pig` stripping, workflow revert, commit message, force policy, stale-head retry): `src/jobs/work-artifact.ts`, run over a `WorkArtifactWorkspace`. A `JobWorkspace` satisfies it; the runner's checkout does too through `src/durable/repo-workspace.ts`.
 - Workspace contract: `src/durable/workspace.ts`
 - Node workspace: `src/durable/local-workspace.ts`
 - Remote workspace/tools/protocol: `src/durable/remote-workspace.ts`, `remote-tools.ts`, `remote-runner.ts`
