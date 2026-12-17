@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, a
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { isSafeRepositoryPath } from "./diff.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -333,6 +334,256 @@ export async function pushBranch(options: {
 		signal: options.signal,
 		timeoutMs: 15 * 60 * 1000,
 	});
+}
+
+const mirrorLocks = new Map<string, Promise<void>>();
+
+async function withMirrorLock<T>(mirrorDir: string, operation: () => Promise<T>): Promise<T> {
+	const key = resolve(mirrorDir);
+	const previous = mirrorLocks.get(key) ?? Promise.resolve();
+	let release!: () => void;
+	const current = new Promise<void>((resolvePromise) => {
+		release = resolvePromise;
+	});
+	const chained = previous.then(() => current);
+	mirrorLocks.set(key, chained);
+	await previous;
+	try {
+		return await operation();
+	} finally {
+		release();
+		if (mirrorLocks.get(key) === chained) {
+			mirrorLocks.delete(key);
+		}
+	}
+}
+
+export async function syncRepoMirror(options: {
+	mirrorDir: string;
+	remoteUrl: string;
+	refs: string[];
+	auth: GitAuth;
+	signal?: AbortSignal;
+}): Promise<void> {
+	for (const ref of options.refs) {
+		assertSafeGitRef(ref);
+	}
+	await withMirrorLock(options.mirrorDir, async () => {
+		if (!existsSync(join(options.mirrorDir, "HEAD"))) {
+			mkdirSync(options.mirrorDir, { recursive: true });
+			await runGit(["init", "--bare", "-q"], {
+				cwd: options.mirrorDir,
+				signal: options.signal,
+			});
+		}
+		for (const ref of options.refs) {
+			// Store each fetched ref under a deterministic local mirror ref so
+			// concurrent worktrees/checkouts can resolve them without racing on FETCH_HEAD.
+			const safeLocal = ref.replace(/[^A-Za-z0-9/_.-]/g, "_").replace(/^\/+/, "");
+			const targetRef = safeLocal.startsWith("refs/")
+				? safeLocal
+				: `refs/pig-mirror/${safeLocal}`;
+			await runGit(
+				["fetch", "--no-tags", "--force", options.remoteUrl, `${ref}:${targetRef}`],
+				{
+					cwd: options.mirrorDir,
+					auth: options.auth,
+					signal: options.signal,
+				},
+			);
+		}
+	});
+}
+
+export async function checkoutFromMirror(options: {
+	mirrorDir: string;
+	dir: string;
+	fullName: string;
+	ref: string;
+	/** Additional mirror refs (e.g. PR base branch) to fetch so git diff/log/blame work locally inside the checkout. */
+	extraRefs?: string[];
+	detached?: boolean;
+	localBranch?: string;
+	remoteUrl?: string | undefined;
+	signal?: AbortSignal;
+}): Promise<void> {
+	assertSafeGitRef(options.ref);
+	for (const extra of options.extraRefs ?? []) {
+		assertSafeGitRef(extra);
+	}
+	if (!options.detached) {
+		if (!options.localBranch) {
+			throw new Error("localBranch is required when checking out a branch");
+		}
+		assertSafeGitRef(options.localBranch);
+	}
+	const toMirrorRef = (ref: string): string => {
+		const safeLocal = ref.replace(/[^A-Za-z0-9/_.-]/g, "_").replace(/^\/+/, "");
+		return safeLocal.startsWith("refs/") ? safeLocal : `refs/pig-mirror/${safeLocal}`;
+	};
+	const mirrorRef = toMirrorRef(options.ref);
+	mkdirSync(options.dir, { recursive: true });
+	await runGit(["init", "-q"], { cwd: options.dir, signal: options.signal });
+	await runGit(["remote", "add", "origin", options.remoteUrl ?? repositoryUrl(options.fullName)], {
+		cwd: options.dir,
+		signal: options.signal,
+	});
+	for (const extra of options.extraRefs ?? []) {
+		const srcRef = toMirrorRef(extra);
+		const branchName = extra.replace(/^refs\/heads\//, "");
+		const refspec =
+			branchName && !branchName.startsWith("refs/")
+				? `+${srcRef}:refs/remotes/origin/${branchName}`
+				: srcRef;
+		await runGit(["fetch", "--no-tags", options.mirrorDir, refspec], {
+			cwd: options.dir,
+			signal: options.signal,
+		});
+	}
+	await runGit(["fetch", "--no-tags", options.mirrorDir, mirrorRef], {
+		cwd: options.dir,
+		signal: options.signal,
+	});
+	if (options.detached) {
+		await runGit(["checkout", "-q", "--detach", "FETCH_HEAD"], {
+			cwd: options.dir,
+			signal: options.signal,
+		});
+	} else {
+		await runGit(["checkout", "-q", "-B", options.localBranch!, "FETCH_HEAD"], {
+			cwd: options.dir,
+			signal: options.signal,
+		});
+	}
+	addLocalExclude(options.dir);
+}
+
+export async function diffRange(options: {
+	cwd: string;
+	base: string;
+	head: string;
+	signal?: AbortSignal;
+}): Promise<string> {
+	assertSafeGitRef(options.base);
+	assertSafeGitRef(options.head);
+	const threeDot = await runGit(
+		["diff", "--no-color", "--no-ext-diff", `${options.base}...${options.head}`],
+		{ cwd: options.cwd, signal: options.signal, allowFailure: true },
+	);
+	if (threeDot.code === 0) {
+		return threeDot.stdout;
+	}
+	const twoDot = await runGit(
+		["diff", "--no-color", "--no-ext-diff", options.base, options.head],
+		{ cwd: options.cwd, signal: options.signal },
+	);
+	return twoDot.stdout;
+}
+
+export interface ScopedDiffOptions {
+	cwd: string;
+	base: string;
+	head: string;
+	path?: string | undefined;
+	commit?: string | undefined;
+	statOnly?: boolean | undefined;
+	contextLines?: number | undefined;
+	offset?: number | undefined;
+	limit?: number | undefined;
+	signal?: AbortSignal | undefined;
+}
+
+export interface ScopedDiffResult {
+	output: string;
+	totalLines: number;
+	returnedLines: number;
+	truncated: boolean;
+}
+
+const MAX_SCOPED_DIFF_CHARS = 48_000;
+const DEFAULT_SCOPED_DIFF_LINES = 500;
+const MAX_SCOPED_DIFF_LINES = 1_000;
+
+/**
+ * Read-only, shell-free Git diff/show query for review agents. Never executes
+ * hooks, external diff drivers, or repository code.
+ */
+export async function diffScoped(options: ScopedDiffOptions): Promise<ScopedDiffResult> {
+	assertSafeGitRef(options.base);
+	assertSafeGitRef(options.head);
+	const cleanedPath = options.path?.trim().replace(/^\.\//, "") || undefined;
+	if (cleanedPath !== undefined && !isSafeRepositoryPath(cleanedPath)) {
+		throw new Error(`Unsafe repository path: ${options.path}`);
+	}
+	const commit = options.commit?.trim() || undefined;
+	if (commit !== undefined) {
+		assertSafeGitRef(commit);
+	}
+	const contextLines =
+		options.contextLines === undefined
+			? 3
+			: Math.max(0, Math.min(20, Math.floor(options.contextLines)));
+
+	let raw = "";
+	if (commit) {
+		const args = [
+			"show",
+			"--no-color",
+			"--no-ext-diff",
+			"--format=medium",
+			...(options.statOnly ? ["--stat"] : [`-U${contextLines}`, "--patch"]),
+			commit,
+			...(cleanedPath ? ["--", cleanedPath] : []),
+		];
+		const res = await runGit(args, { cwd: options.cwd, signal: options.signal });
+		raw = res.stdout;
+	} else {
+		const commonArgs = [
+			"diff",
+			"--no-color",
+			"--no-ext-diff",
+			...(options.statOnly ? ["--stat"] : [`-U${contextLines}`]),
+		];
+		const pathArgs = cleanedPath ? ["--", cleanedPath] : [];
+		const threeDot = await runGit(
+			[...commonArgs, `${options.base}...${options.head}`, ...pathArgs],
+			{ cwd: options.cwd, signal: options.signal, allowFailure: true },
+		);
+		if (threeDot.code === 0) {
+			raw = threeDot.stdout;
+		} else {
+			const twoDot = await runGit(
+				[...commonArgs, options.base, options.head, ...pathArgs],
+				{ cwd: options.cwd, signal: options.signal },
+			);
+			raw = twoDot.stdout;
+		}
+	}
+
+	if (!raw) {
+		return { output: "", totalLines: 0, returnedLines: 0, truncated: false };
+	}
+
+	const lines = raw.split("\n");
+	const totalLines = lines.length;
+	const offset = Math.max(1, Math.floor(options.offset ?? 1));
+	const limit = Math.max(
+		1,
+		Math.min(MAX_SCOPED_DIFF_LINES, Math.floor(options.limit ?? DEFAULT_SCOPED_DIFF_LINES)),
+	);
+	const slice = lines.slice(offset - 1, offset - 1 + limit);
+	let text = slice.join("\n");
+	let truncated = offset - 1 + slice.length < totalLines;
+	if (text.length > MAX_SCOPED_DIFF_CHARS) {
+		text = text.slice(0, MAX_SCOPED_DIFF_CHARS);
+		truncated = true;
+	}
+	return {
+		output: text,
+		totalLines,
+		returnedLines: slice.length,
+		truncated,
+	};
 }
 
 export { branchSlug, sanitizeCommitMessage } from "./git-text.ts";

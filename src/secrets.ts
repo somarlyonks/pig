@@ -64,6 +64,8 @@ interface MaskableToolResult {
  */
 export class SecretMasker {
 	private readonly valuesSet = new Set<string>();
+	private readonly permanentValues = new Set<string>();
+	private readonly temporaryCounts = new Map<string, number>();
 	private readonly dynamicSources: Array<() => readonly string[]> = [];
 	private values: string[] = [];
 	private pattern: RegExp | null = null;
@@ -79,9 +81,41 @@ export class SecretMasker {
 		if (!value) return;
 		const trimmed = value.trim();
 		if (!isMaskableSecret(trimmed)) return;
+		this.permanentValues.add(trimmed);
 		if (this.valuesSet.has(trimmed)) return;
 		this.valuesSet.add(trimmed);
 		this.dirty = true;
+	}
+
+	/**
+	 * Registers a short-lived secret (such as a per-brief GitHub installation
+	 * token) with reference counting so concurrent briefs sharing a token stay
+	 * masked until the last one releases it, without growing the masker forever.
+	 */
+	addTemporary(value: string | null | undefined): () => void {
+		if (!value) return () => {};
+		const trimmed = value.trim();
+		if (!isMaskableSecret(trimmed)) return () => {};
+		const prev = this.temporaryCounts.get(trimmed) ?? 0;
+		this.temporaryCounts.set(trimmed, prev + 1);
+		if (!this.valuesSet.has(trimmed)) {
+			this.valuesSet.add(trimmed);
+			this.dirty = true;
+		}
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			const current = this.temporaryCounts.get(trimmed) ?? 0;
+			if (current <= 1) {
+				this.temporaryCounts.delete(trimmed);
+				if (!this.permanentValues.has(trimmed) && this.valuesSet.delete(trimmed)) {
+					this.dirty = true;
+				}
+			} else {
+				this.temporaryCounts.set(trimmed, current - 1);
+			}
+		};
 	}
 
 	addMany(values: readonly (string | null | undefined)[]): void {

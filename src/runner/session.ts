@@ -1,4 +1,9 @@
+import type { RunnerBriefRequest } from "../durable/runner-brief.ts";
 import type { Logger } from "../logger.ts";
+import {
+	RunnerBriefRuntime,
+	type RunnerBriefExecutorHandle,
+} from "./brief-runtime.ts";
 import {
 	RunnerError,
 	createWorkspace,
@@ -32,6 +37,8 @@ export interface RunnerSessionOptions {
 	pingIntervalMs?: number;
 	pongTimeoutMs?: number;
 	remoteUrlForRepo?: (repo: string) => string;
+	/** Optional pre-opened brief runtime (used in tests or custom wiring). */
+	briefRuntime?: RunnerBriefExecutorHandle;
 }
 
 interface RunnerCall {
@@ -145,7 +152,21 @@ function parseCallEnvelope(text: string, repo: string): RunnerCall | null {
 	};
 }
 
-async function executeCall(config: RunnerConfig, call: RunnerCall): Promise<unknown> {
+async function executeCall(
+	config: RunnerConfig,
+	call: RunnerCall,
+	getBriefRuntime: () => Promise<RunnerBriefExecutorHandle>,
+): Promise<unknown> {
+	if (call.operation === "run-brief") {
+		const runtime = await getBriefRuntime();
+		return runtime.runBrief(call.args as unknown as RunnerBriefRequest);
+	}
+	if (call.operation === "cancel-brief") {
+		const runtime = await getBriefRuntime();
+		const briefId = typeof call.args.briefId === "string" ? call.args.briefId : "";
+		if (!briefId) throw new RunnerError(400, "briefId is required");
+		return runtime.cancelBrief(briefId);
+	}
 	if (call.operation === "create-workspace") {
 		return createWorkspace(config, call.args);
 	}
@@ -171,6 +192,30 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 		workspaceRoot: options.workspaceRoot,
 		...(options.remoteUrlForRepo ? { remoteUrlForRepo: options.remoteUrlForRepo } : {}),
 	};
+	const ownedBriefState: { runtime: RunnerBriefExecutorHandle | null } = { runtime: null };
+	let openingBriefRuntime: Promise<RunnerBriefExecutorHandle> | null = null;
+	const getBriefRuntime = async (): Promise<RunnerBriefExecutorHandle> => {
+		if (options.briefRuntime) return options.briefRuntime;
+		if (ownedBriefState.runtime) return ownedBriefState.runtime;
+		if (!openingBriefRuntime) {
+			openingBriefRuntime = RunnerBriefRuntime.open({
+				workspaceRoot: options.workspaceRoot,
+				pigUrl: baseUrl,
+				token: options.token,
+				logger: options.logger,
+				...(options.remoteUrlForRepo ? { remoteUrlForRepo: options.remoteUrlForRepo } : {}),
+			})
+				.then((runtime) => {
+					ownedBriefState.runtime = runtime;
+					return runtime;
+				})
+				.catch((error) => {
+					openingBriefRuntime = null;
+					throw error;
+				});
+		}
+		return openingBriefRuntime;
+	};
 	const authHeader = `Bearer ${options.token}`;
 	const postHeaders = {
 		authorization: authHeader,
@@ -187,7 +232,7 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 		let result: unknown = null;
 		let error: string | null = null;
 		try {
-			result = await executeCall(config, call);
+			result = await executeCall(config, call, getBriefRuntime);
 		} catch (caught) {
 			error = describe(caught);
 			options.logger.warn("Runner operation failed", {
@@ -221,6 +266,7 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 		const wsUrl = runnerWebSocketUrl(baseUrl, repo);
 		let backoff = 1_000;
 		let execChain: Promise<void> = Promise.resolve();
+		const concurrentTasks = new Set<Promise<void>>();
 
 		while (!options.signal.aborted) {
 			let opened = false;
@@ -304,6 +350,21 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 						}
 						const call = parseCallEnvelope(text, repo);
 						if (!call) return;
+						if (call.operation === "run-brief" || call.operation === "cancel-brief") {
+							const task = handleCall(call)
+								.catch((caught) => {
+									options.logger.error("Unexpected runner brief handler error", {
+										repo,
+										callId: call.id,
+										error: describe(caught),
+									});
+								})
+								.finally(() => {
+									concurrentTasks.delete(task);
+								});
+							concurrentTasks.add(task);
+							return;
+						}
 						execChain = execChain
 							.then(() => handleCall(call))
 							.catch((caught) => {
@@ -343,7 +404,28 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 		}
 
 		await execChain;
+		await Promise.allSettled([...concurrentTasks]);
 	}
 
-	await Promise.all(options.repos.map((repo) => runRepoSocket(repo)));
+	let closingOwnedRuntime: Promise<void> | null = null;
+	const closeOwnedBriefRuntime = (): Promise<void> => {
+		if (closingOwnedRuntime) return closingOwnedRuntime;
+		const runtime = ownedBriefState.runtime;
+		ownedBriefState.runtime = null;
+		openingBriefRuntime = null;
+		if (!runtime) return Promise.resolve();
+		closingOwnedRuntime = runtime.close().catch(() => undefined);
+		return closingOwnedRuntime;
+	};
+	const onSessionAbort = () => {
+		void closeOwnedBriefRuntime();
+	};
+	options.signal.addEventListener("abort", onSessionAbort, { once: true });
+
+	try {
+		await Promise.all(options.repos.map((repo) => runRepoSocket(repo)));
+	} finally {
+		options.signal.removeEventListener("abort", onSessionAbort);
+		await closeOwnedBriefRuntime();
+	}
 }
