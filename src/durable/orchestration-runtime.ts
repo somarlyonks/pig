@@ -147,12 +147,7 @@ export async function createOrchestrationRuntime(
 			listJobsForRepo(harness, ORCHESTRATION_TASK_NAME, repo, limit),
 		getJobByCommandKey: (key) =>
 			findJobByCommandKey(harness, ORCHESTRATION_TASK_NAME, key),
-		getJob: async (id, repo) => {
-			const detail = await getJobDetail(harness, ORCHESTRATION_TASK_NAME, id);
-			if (!detail) return null;
-			if (repo !== undefined && detail.repo !== repo) return null;
-			return detail;
-		},
+		getJob: (id, repo) => getJobDetail(harness, ORCHESTRATION_TASK_NAME, id, repo),
 		activeJobs: () => countActiveJobs(harness, ORCHESTRATION_TASK_NAME),
 		nextAlarm: async (now = Date.now()) => {
 			const inspection = await harness.inspect(BACKGROUND_CONTEXT);

@@ -4,6 +4,7 @@ import type { IlinkGitHubBridge } from "../ilink/github-tools.ts";
 import { handleIlinkDoRequest } from "../ilink/http.ts";
 import { createIlinkRuntime, type IlinkRuntime } from "../ilink/runtime.ts";
 import { OutboundRelaySender, OutboxBridge, RelaySender } from "../ilink/sender.ts";
+import { repoKey } from "../repositories.ts";
 import { createIlinkWebTools, resolveWebToolsOptions } from "../ilink/web-tools.ts";
 import {
 	AlarmScheduler,
@@ -33,7 +34,7 @@ export class IlinkDurableObject extends DurableObject<CloudflareEnv> {
 
 	#createGitHubBridge(actor: string): IlinkGitHubBridge {
 		const repos = this.env.REPOS;
-		const stubFor = (repo: string) => repos.get(repos.idFromName(repo));
+		const stubFor = (repo: string) => repos.get(repos.idFromName(repoKey(repo)));
 		return {
 			actor,
 			listJobs: async (repo, limit) => {

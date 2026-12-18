@@ -51,6 +51,7 @@ import {
 	shouldReportFailure,
 } from "./failure.ts";
 import { jobKey, readJobDoc } from "./job-docs.ts";
+import { repoKey } from "../repositories.ts";
 import { ProgressComment } from "./progress.ts";
 import {
 	JOB_TASK_NAME,
@@ -612,7 +613,10 @@ async function runPhase(
 				if (!state.chained) {
 					let waited = false;
 					await runtime.commit(async (tx, current) => {
-						const repoDoc = await tx.doc(RepoDoc, task.input.repo, null);
+						// The chain tail is keyed by the repository, so an intent recorded
+						// under an older spelling of the name has to attach to the same chain
+						// as the jobs admitted after the key became canonical.
+						const repoDoc = await tx.doc(RepoDoc, repoKey(task.input.repo), null);
 						const predecessor = repoDoc.tailTaskId;
 						const previous =
 							predecessor !== null && predecessor !== Number(task.id)

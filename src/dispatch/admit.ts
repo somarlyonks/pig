@@ -5,6 +5,7 @@ import {
 	type DispatchInput,
 	type WebhookResult,
 } from "../durable/admission.ts";
+import { servesRepo } from "../repositories.ts";
 import { dispatchRepository, type DispatchPlanInput } from "./plan.ts";
 
 export async function resolveInstallationId(
@@ -35,14 +36,13 @@ export async function dispatchCommand<S extends { phase: string }, R>(options: {
 	if (allowed.length > 0 && !allowed.includes(options.input.actor.toLowerCase())) {
 		return { status: 403, body: { error: "actor not allowed" } };
 	}
-	const served = options.deps.servedRepos ?? [];
-	const target = dispatchRepository(options.input.params);
-	if (served.length > 0 && target !== null && !served.includes(target.toLowerCase())) {
-		return { status: 403, body: { error: "repo not served by this PiG" } };
-	}
 	const repo = dispatchRepository(options.input.params);
 	if (!repo) {
 		return { status: 400, body: { error: "params.repo must be owner/name" } };
+	}
+	const served = options.deps.servedRepos ?? [];
+	if (served.length > 0 && !servesRepo(served, repo)) {
+		return { status: 403, body: { error: "repo not served by this PiG" } };
 	}
 	const installationId = await resolveInstallationId(options.app, repo);
 	if (installationId === null) {
