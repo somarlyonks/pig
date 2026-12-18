@@ -142,12 +142,12 @@ validate_env_file() {
 		fail "PIG_RUNNER_WORKSPACE_ROOT in $ENV_FILE must be omitted or under /data/ (got: $workspace_root)"
 	fi
 
-	# The runner only connects out, so both the Worker URL and the repository
-	# list are always required.
+	# The runner only connects out and takes its repository list from the Worker,
+	# so the URL and the token are all it needs.
 	url="$(read_env_value "$ENV_FILE" "PIG_RUNNER_URL" || true)"
 	[ -n "$url" ] || fail "PIG_RUNNER_URL is required in $ENV_FILE"
-	repos="$(read_env_value "$ENV_FILE" "PIG_RUNNER_REPOS" || true)"
-	[ -n "$repos" ] || fail "PIG_RUNNER_REPOS is required in $ENV_FILE"
+	token="$(read_env_value "$ENV_FILE" "PIG_RUNNER_TOKEN" || true)"
+	[ -n "$token" ] || fail "PIG_RUNNER_TOKEN is required in $ENV_FILE"
 }
 
 ensure_volume() {
@@ -191,14 +191,14 @@ cmd_init_env() {
 		{
 			printf '# Extracted from .env by scripts/runner-container.sh init-env\n'
 			printf '# Keep ONLY PIG_RUNNER_* settings here.\n'
-			grep -E '^[[:space:]]*(export[[:space:]]+)?PIG_RUNNER_(URL|REPOS|TOKEN|WORKSPACE_ROOT|MAX_BRIEFS)=' "$REPO_ROOT/.env" \
+			grep -E '^[[:space:]]*(export[[:space:]]+)?PIG_RUNNER_(URL|TOKEN|WORKSPACE_ROOT|MAX_BRIEFS)=' "$REPO_ROOT/.env" \
 				| sed -E 's/^[[:space:]]*export[[:space:]]+//' || true
 		} >"$ENV_FILE"
 		if ! grep -q '^PIG_RUNNER_TOKEN=' "$ENV_FILE"; then
 			cp "$REPO_ROOT/.env.runner.example" "$ENV_FILE"
 			chmod 600 "$ENV_FILE"
 			printf 'No PIG_RUNNER_TOKEN found in .env; copied template to %s.\n' "$ENV_FILE"
-			printf 'Please fill in PIG_RUNNER_URL, PIG_RUNNER_REPOS, and PIG_RUNNER_TOKEN.\n'
+			printf 'Please fill in PIG_RUNNER_URL and PIG_RUNNER_TOKEN.\n'
 			return 0
 		fi
 		chmod 600 "$ENV_FILE"
