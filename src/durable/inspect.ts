@@ -6,6 +6,7 @@ import type {
 	JobSummaryStatus,
 } from "../jobs/context.ts";
 import type { JobKind, JobRequest } from "../jobs/types.ts";
+import { repoKey } from "../repositories.ts";
 import { commandDocKey } from "./admission.ts";
 import { CommandDoc, JobDoc } from "./docs.ts";
 import { readJobDoc } from "./job-docs.ts";
@@ -118,6 +119,14 @@ function toSummary(
 	};
 }
 
+/**
+ * A record's repository compared by key. A record that carries no repository
+ * matches nothing, so one malformed record cannot break a whole listing.
+ */
+function repoMatches(recorded: unknown, key: string): boolean {
+	return typeof recorded === "string" && repoKey(recorded) === key;
+}
+
 export async function listJobsForRepo(
 	harness: Harness,
 	taskName: string,
@@ -128,10 +137,11 @@ export async function listJobsForRepo(
 		(tx) => tx.scanTasks({ kind: taskName, order: "descending" }, 300),
 		BACKGROUND_CONTEXT,
 	);
+	const key = repoKey(repo);
 	const jobs: JobSummary[] = [];
 	for (const record of page.items) {
 		const input = taskInput(record);
-		if (input.repo !== repo) continue;
+		if (!repoMatches(input.repo, key)) continue;
 		const doc = await readJobDoc(harness, record.id, BACKGROUND_CONTEXT);
 		jobs.push(toSummary(record, doc));
 		if (jobs.length >= limit) break;
@@ -154,12 +164,14 @@ export async function getJobDetail(
 	harness: Harness,
 	taskName: string,
 	id: string,
+	repo?: string,
 ): Promise<JobDetail | null> {
 	const taskId = Number(id);
 	if (!Number.isInteger(taskId) || taskId <= 0) return null;
 	const record = await harness.getTask(taskId as TaskId, BACKGROUND_CONTEXT);
 	if (!record || record.kind !== taskName) return null;
 	const input = taskInput(record);
+	if (repo !== undefined && !repoMatches(input.repo, repoKey(repo))) return null;
 	const doc = await harness.snapshot(JobDoc, String(record.id), BACKGROUND_CONTEXT);
 	return {
 		job: toSummary(record, doc),
@@ -200,13 +212,14 @@ export async function cancelJobsForRepo(
 	exceptTaskId: TaskId,
 ): Promise<{ cancelled: number; running: number }> {
 	const inspection = await harness.inspect(BACKGROUND_CONTEXT);
+	const key = repoKey(repo);
 	let cancelled = 0;
 	let running = 0;
 	for (const item of inspection.tasks) {
 		const record = item.record;
 		if (record.kind !== taskName) continue;
 		const input = taskInput(record);
-		if (input.repo !== repo || record.id === exceptTaskId) continue;
+		if (!repoMatches(input.repo, key) || record.id === exceptTaskId) continue;
 		if (record.state.status === "terminal" || record.state.status === "completing") {
 			continue;
 		}

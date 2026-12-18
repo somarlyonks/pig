@@ -328,7 +328,7 @@ interface TestHarness {
 	workspaceRoot: string;
 	run(
 		request: JobRequest,
-		options?: { maxAttempts?: number; previousTaskId?: number | null },
+		options?: { maxAttempts?: number; previousTaskId?: number | null; repo?: string },
 	): Promise<TaskId<JobTaskResult>>;
 	sleeper(): Promise<TaskId<null>>;
 	close(): Promise<void>;
@@ -436,7 +436,7 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 	const run: TestHarness["run"] = async (request, runOptions = {}) => {
 		const input: JobTaskInput = {
 			installationId: 42,
-			repo: REPO.full_name,
+			repo: runOptions.repo ?? REPO.full_name,
 			request,
 			idempotencyKey: `test-${Math.random()}`,
 			maxAttempts: runOptions.maxAttempts ?? 1,
@@ -1191,6 +1191,61 @@ test("SubQ work intent late-chains behind an active repo job and reuses cached i
 			1,
 			"waking after waiting must reuse the checkpointed intent instead of calling SubQ again",
 		);
+	} finally {
+		await app.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("an intent recorded under an older spelling joins the canonical repository chain", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-legacy-chain-"));
+	const { bare } = await prepareRemote(root, false);
+	const app = await setup({
+		remoteUrl: bare,
+		decisionModel: "gateway/subq/subq-snap-1.3",
+		decisionFetch: (async () =>
+			Response.json({
+				answers: {
+					intent: { choice: "work", confidence: 0.94 },
+					needs_code_change: { noul: 0.91 },
+				},
+			})) as typeof globalThis.fetch,
+		responses: [fauxAssistantMessage("No changes needed.")],
+	});
+	try {
+		// A task created before the repository key was canonical carries GitHub's
+		// spelling. Its chain tail still has to land on the key, or the next job for
+		// this repository would serialize against a different document.
+		const id = await app.run(
+			{
+				...intentRequest("add a test for edge cases"),
+				source: { type: "issue", number: 7, title: "An issue" },
+			},
+			{ repo: "Acme/App" },
+		);
+
+		const deadline = Date.now() + 5_000;
+		let chained = false;
+		while (Date.now() < deadline) {
+			const current = await app.harness.getTask(id, BACKGROUND_CONTEXT);
+			const checkpoint = current?.state.checkpoint as { chained?: boolean } | null;
+			if (checkpoint?.chained === true) {
+				chained = true;
+				break;
+			}
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		assert.equal(chained, true, "the resolved work intent joins the repository chain");
+
+		const keyed = await app.harness.snapshot(RepoDoc, "acme/app", BACKGROUND_CONTEXT);
+		assert.equal(keyed?.tailTaskId, Number(id));
+		const legacy = await app.harness.snapshot(RepoDoc, "Acme/App", BACKGROUND_CONTEXT);
+		assert.equal(
+			legacy?.tailTaskId ?? null,
+			null,
+			"the older spelling must not own a chain of its own",
+		);
+		await app.harness.abortTask(id, BACKGROUND_CONTEXT);
 	} finally {
 		await app.close();
 		rmSync(root, { recursive: true, force: true });

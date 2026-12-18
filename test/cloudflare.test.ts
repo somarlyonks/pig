@@ -29,13 +29,20 @@ test("verifies webhook signatures with WebCrypto", async () => {
 	);
 });
 
-test("extracts the repository name from a webhook payload", () => {
+test("extracts the repository key from a webhook payload", () => {
 	assert.equal(
 		extractRepository({ repository: { full_name: "acme/app" } }),
 		"acme/app",
 	);
+	// The payload is routed by the same key admission stores, so the extraction
+	// folds it rather than handing the Durable Object a second spelling.
+	assert.equal(
+		extractRepository({ repository: { full_name: "Acme/APP" } }),
+		"acme/app",
+	);
 	assert.equal(extractRepository({ repository: {} }), null);
 	assert.equal(extractRepository({ repository: { full_name: "invalid" } }), null);
+	assert.equal(extractRepository({ repository: { full_name: "../.." } }), null);
 	assert.equal(extractRepository(null), null);
 	assert.equal(extractRepository("text"), null);
 });

@@ -1,5 +1,6 @@
 import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
 import type { DispatchPlanInput } from "../dispatch/plan.ts";
+import { isRepositoryName, repoKey } from "../repositories.ts";
 
 /**
  * Direct bridge from `IlinkDurableObject` to `RepoDurableObject`. Inside
@@ -21,9 +22,7 @@ function textResult(text: string, isError = false) {
 }
 
 function validRepo(raw: unknown): string | null {
-	if (typeof raw !== "string") return null;
-	const trimmed = raw.trim();
-	return /^[^/\s]+\/[^/\s]+$/.test(trimmed) ? trimmed : null;
+	return isRepositoryName(raw) ? repoKey(raw) : null;
 }
 
 function dispatchKeyFor(taskId: number, callId: string): string {

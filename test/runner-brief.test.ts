@@ -108,6 +108,10 @@ test("briefIdFor is the one key a dispatch, a cached result, and a cancellation 
 	// repository's Durable Object, so the repository has to be part of the key.
 	assert.notEqual(briefIdFor("acme/app", "1", 1), briefIdFor("acme/other", "1", 1));
 	assert.notEqual(briefIdFor("acme/app_x", "1", 1), briefIdFor("acme_app/x", "1", 1));
+
+	// One repository has one key: spelling the same repository differently must not
+	// reach a second cached result or a second checkout.
+	assert.equal(briefIdFor("Acme/App", "1", 1), briefIdFor("acme/app", "1", 1));
 });
 
 test("Worker model proxy authenticates runner token, blocks traversal, injects gateway secret, and streams", async () => {

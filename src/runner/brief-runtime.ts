@@ -64,6 +64,7 @@ import {
 	withGitAskpass,
 } from "../git.ts";
 import type { Logger } from "../logger.ts";
+import { repoDigest } from "../repositories.ts";
 import { createSecretMaskingHook, SecretMasker, collectSecretsFromEnv } from "../secrets.ts";
 import { RunnerError } from "./errors.ts";
 import {
@@ -520,12 +521,6 @@ export interface RunnerBriefExecutorHandle {
 	close(): Promise<void>;
 }
 
-function repoHexKey(repo: string): string {
-	return Array.from(new TextEncoder().encode(repo), (byte) =>
-		byte.toString(16).padStart(2, "0"),
-	).join("");
-}
-
 function safeBriefDirName(briefId: string): string {
 	const sanitized = briefId.replace(/[^A-Za-z0-9._-]/g, "_");
 	if (!sanitized || sanitized === "." || sanitized === "..") {
@@ -907,7 +902,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 	}
 
 	private mirrorDirFor(repo: string): string {
-		return join(this.workspaceRoot, "_mirrors", `${repoHexKey(repo)}.git`);
+		return join(this.workspaceRoot, "_mirrors", `${repoDigest(repo)}.git`);
 	}
 
 	private briefDirFor(briefId: string): string {

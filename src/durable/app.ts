@@ -131,12 +131,7 @@ export async function openPigApp(config: AppConfig, logger: Logger): Promise<Pig
 			}),
 		listJobs: (repo, limit) => listJobsForRepo(harness, JOB_TASK_NAME, repo, limit),
 		getJobByCommandKey: (key) => findJobByCommandKey(harness, JOB_TASK_NAME, key),
-		getJob: async (id, repo) => {
-			const detail = await getJobDetail(harness, JOB_TASK_NAME, id);
-			if (!detail) return null;
-			if (repo !== undefined && detail.repo !== repo) return null;
-			return detail;
-		},
+		getJob: (id, repo) => getJobDetail(harness, JOB_TASK_NAME, id, repo),
 		activeJobs: () => countActiveJobs(harness, JOB_TASK_NAME),
 		closed: harness.closed,
 		shutdown: () => harness.close(BACKGROUND_CONTEXT),

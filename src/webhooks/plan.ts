@@ -5,6 +5,8 @@ import type {
 	PullRequestAnchor,
 	TriggerContext,
 } from "../jobs/types.ts";
+import { servesRepo } from "../repositories.ts";
+import { extractRepository } from "./extract.ts";
 import { parseMentionCommand, type ParsedCommand } from "./commands.ts";
 
 export interface AdmissionPlan {
@@ -35,7 +37,7 @@ function actorAllowed(allowedActors: readonly string[], login: string): boolean 
 /** An empty list means "every repository this installation covers". */
 function repoServed(servedRepos: readonly string[], repo: string): boolean {
 	if (servedRepos.length === 0) return true;
-	return servedRepos.includes(repo.toLowerCase());
+	return servesRepo(servedRepos, repo);
 }
 
 const MAX_THREAD_BODY_EXCERPT = 4000;
@@ -66,18 +68,12 @@ function asNumber(value: unknown): number | null {
 }
 
 function resolveRepository(payload: Record<string, unknown>): RepositoryWebhook | null {
-	const repository = asRecord(payload.repository);
-	const installation = asRecord(payload.installation);
-	const fullName = asString(repository?.full_name);
-	const installationId = asNumber(installation?.id);
-	if (!fullName || installationId === null) {
+	const repo = extractRepository(payload);
+	const installationId = asNumber(asRecord(payload.installation)?.id);
+	if (repo === null || installationId === null) {
 		return null;
 	}
-	const slash = fullName.indexOf("/");
-	if (slash <= 0) {
-		return null;
-	}
-	return { installationId, repo: fullName };
+	return { installationId, repo };
 }
 
 function isBot(login: string, type: string | null, appSlug: string): boolean {

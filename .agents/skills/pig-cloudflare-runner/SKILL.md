@@ -97,7 +97,7 @@ Required:
 - Optional `PIG_RUNNER_MAX_BRIEFS` (default `4`) to cap concurrent microVMs/briefs on the host
 - Optional `PIG_RUNNER_SANDBOX=apple-container` + `PIG_RUNNER_SANDBOX_IMAGE=pig-runner:latest` for per-brief microVM sandboxing (offline `--network none` `:ro` microVM for review `bash`; ephemeral `:rw` microVM for work `bash` keeping default container networking for build/install tools with zero secrets; host file tools strictly checkout-bounded via `isPathInsideCheckout`)
 
-Runner checkout key = **the brief id** (`<jobId>:a<attempt>`), sanitized into a directory under `PIG_RUNNER_WORKSPACE_ROOT`. The checkout is per brief, removed when the brief settles, and rebuilt from the mirror on every attempt.
+Runner checkout key = **the brief id** (`<repoDigest>-<jobId>:a<attempt>`, `briefIdFor`), sanitized into a directory under `PIG_RUNNER_WORKSPACE_ROOT`. The repository is part of the key because one runner serves several repositories whose task ids count up independently; `repoDigest` (truncated SHA-256 of the canonical name) also names the bare mirror at `_mirrors/<repoDigest>.git`. The checkout is per brief, removed when the brief settles, and rebuilt from the mirror on every attempt.
 
 Runner security:
 - path validation inside the checkout (`isSafeRepositoryPath` + prefix check)

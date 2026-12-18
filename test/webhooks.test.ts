@@ -311,6 +311,27 @@ test("ignores automatic reviews for authors outside the allowlist", () => {
 	);
 });
 
+test("admits a repository under its canonical key whatever the payload spells", () => {
+	// A webhook carries GitHub's canonical `full_name`, but the same repository can
+	// also be claimed by a console or a runner with a different spelling; one
+	// canonical key is what keeps those from splitting into two sets of state.
+	const plan = planWebhook(
+		"issue_comment",
+		{
+			...issueCommentPayload({ body: "@pig help" }),
+			repository: { full_name: "Acme/APP" },
+		},
+		"pig",
+		Date.now(),
+		[],
+		["acme/app"],
+	);
+	assert.equal(plan.kind, "admit");
+	if (plan.kind !== "admit") return;
+	assert.equal(plan.admission.repo, "acme/app");
+	assert.match(plan.admission.idempotencyKey, /acme\/app/);
+});
+
 test("ignores a repository this instance does not serve", () => {
 	const served = ["acme/app"];
 	const mine = planWebhook(

@@ -53,8 +53,26 @@ test("validates dispatch keys", () => {
 
 test("reads the repository from params", () => {
 	assert.equal(dispatchRepository({ repo: "acme/app" }), "acme/app");
+	assert.equal(dispatchRepository({ repo: " Acme/App " }), "acme/app");
 	assert.equal(dispatchRepository({ repo: "acme" }), null);
 	assert.equal(dispatchRepository({}), null);
+	// A name is a name on every path: `.` and `..` satisfy the character classes
+	// but name no repository, and a model-produced claim reaches this one.
+	assert.equal(dispatchRepository({ repo: "../.." }), null);
+	assert.equal(dispatchRepository({ repo: "./app" }), null);
+});
+
+test("a claimed repository is admitted under its canonical key", () => {
+	// A console holds no GitHub credential, so its `repo` string is whatever a
+	// person typed; the key that routes and chains the job must not depend on it.
+	assert.equal(dispatchRepository({ repo: "Acme/App" }), "acme/app");
+	const admission = admitted(
+		planDispatch(
+			input({ params: { repo: "Acme/App", instructions: "Add a test" } }),
+			42,
+		),
+	);
+	assert.equal(admission.repo, "acme/app");
 });
 
 test("a work command without an anchor asks PiG to create one", () => {

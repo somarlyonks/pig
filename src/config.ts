@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { parseModelGateway, type ModelGatewayConfig } from "./durable/model-gateway.ts";
 import { normalizePrivateKey } from "./github/private-key.ts";
 import { isLogLevel, type LogLevel } from "./logger.ts";
+import { parseRepoList } from "./repositories.ts";
 
 export interface AppConfig {
 	appId: number;
@@ -124,9 +125,11 @@ export function parseAllowedActors(raw: string | undefined): string[] {
 		.filter((login) => login !== "");
 }
 
+/**
+ * The repositories this instance serves. An empty list means "every repository
+ * this installation covers", so an unparseable entry fails at startup: silently
+ * dropping it would turn one typo into an instance that serves everything.
+ */
 export function parseServedRepos(raw: string | undefined): string[] {
-	return (raw ?? "")
-		.split(",")
-		.map((repo) => repo.trim().toLowerCase())
-		.filter((repo) => repo.includes("/"));
+	return parseRepoList(raw, "PIG_REPOS");
 }

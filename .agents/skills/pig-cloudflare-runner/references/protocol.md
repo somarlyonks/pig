@@ -26,7 +26,7 @@ Two operations exist:
 | Operation | `args` | Result |
 |---|---|---|
 | `run-brief` | a `WorkBriefRequest` or `ReviewBriefRequest` (`src/durable/runner-brief.ts`) | the matching `*BriefResult` |
-| `cancel-brief` | `{ "briefId": "<repo-key>-<jobId>:a<attempt>" }` | `{ "cancelled": boolean }` |
+| `cancel-brief` | `{ "briefId": "<repoDigest>-<jobId>:a<attempt>" }` | `{ "cancelled": boolean }` |
 
 Any other operation is rejected; the runner reports the error instead of
 executing it.
@@ -40,11 +40,16 @@ willing to wait: the work already happened, so a lost report must never re-run i
 
 ## Brief ids
 
-A brief id is `<hex of owner/name>-<taskId>:a<attempt>` (`briefIdFor` in
-`src/jobs/brief.ts`). The repository is part of the key because one runner serves
-several repositories while a task id only counts up inside one repository's
-Durable Object: without it, two repositories would share an in-flight entry, a
-cached outcome, and a checkout directory.
+A brief id is `<repoDigest>-<taskId>:a<attempt>` (`briefIdFor` in
+`src/jobs/brief.ts`), where `repoDigest` is the first 32 hex characters of
+SHA-256 over the canonical repository name (`repoKey`, so the name lowercased).
+The repository is part of the key because one runner serves several
+repositories while a task id only counts up inside one repository's Durable
+Object: without it, two repositories would share an in-flight entry, a cached
+outcome, and a checkout directory. `repoDigest` also names the bare mirror
+(`_mirrors/<repoDigest>.git`), and it is a digest rather than the name so that
+neither a brief id nor a mirror path carries the repository name or grows past
+a filename limit.
 
 ## Delivery guarantees
 

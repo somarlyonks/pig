@@ -7,6 +7,7 @@ import {
 	ilinkDoRequest,
 	routeIlinkRequest,
 } from "../ilink/http.ts";
+import { isRepositoryName, repoKey } from "../repositories.ts";
 import { extractRepository } from "../webhooks/extract.ts";
 import { verifyWebhookSignatureWebCrypto } from "../webhooks/verify-webcrypto.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
@@ -36,8 +37,14 @@ function isAdmin(request: Request, token: string | undefined): boolean {
 	return tokenEquals(authorization.slice("Bearer ".length).trim(), token);
 }
 
+/**
+ * Every repository-scoped route resolves its object here, so the canonical key
+ * is applied at the one place that can route to the wrong object: a webhook
+ * carries GitHub's `full_name`, while a console dispatch, an admin query, or a
+ * runner's configured repo list carries whatever spelling its caller chose.
+ */
 function stubFor(env: CloudflareEnv, repo: string) {
-	return env.REPOS.get(env.REPOS.idFromName(repo));
+	return env.REPOS.get(env.REPOS.idFromName(repoKey(repo)));
 }
 
 async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Response> {
@@ -80,8 +87,8 @@ async function handleRunner(request: Request, env: CloudflareEnv, path: string):
 		return json({ error: "unauthorized" }, 401);
 	}
 	const body = (await request.json().catch(() => null)) as { repo?: unknown } | null;
-	const repo = typeof body?.repo === "string" ? body.repo : "";
-	if (!repo.includes("/")) return json({ error: "repo is required" }, 400);
+	const repo = body?.repo;
+	if (!isRepositoryName(repo)) return json({ error: "repo must be owner/name" }, 400);
 	return stubFor(env, repo).fetch(`https://pig-do${path}`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
@@ -99,8 +106,8 @@ async function handleRunnerConnect(request: Request, env: CloudflareEnv, url: UR
 	if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
 		return json({ error: "expected WebSocket upgrade" }, 426);
 	}
-	const repo = url.searchParams.get("repo")?.trim() ?? "";
-	if (!repo.includes("/")) return json({ error: "repo query parameter is required" }, 400);
+	const repo = url.searchParams.get("repo");
+	if (!isRepositoryName(repo)) return json({ error: "repo must be owner/name" }, 400);
 	return stubFor(env, repo).fetch(new Request("https://pig-do/runner/connect", request));
 }
 
@@ -133,6 +140,7 @@ async function handleAdmin(request: Request, env: CloudflareEnv, url: URL): Prom
 			400,
 		);
 	}
+	if (!isRepositoryName(repo)) return json({ error: "repo must be owner/name" }, 400);
 	const stub = stubFor(env, repo);
 	const dispatchKey = url.searchParams.get("dispatchKey");
 	if (url.pathname === "/api/jobs" && dispatchKey !== null) {

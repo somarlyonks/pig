@@ -7,6 +7,7 @@ import type {
 	WorkSource,
 	WorkTarget,
 } from "../jobs/types.ts";
+import { isRepositoryName, repoKey } from "../repositories.ts";
 import type { AdmissionPlan } from "../webhooks/plan.ts";
 
 export const MAX_DISPATCH_KEY_LENGTH = 200;
@@ -14,7 +15,6 @@ const MAX_INSTRUCTIONS_LENGTH = 20_000;
 
 const DISPATCH_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const ACTOR_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
-const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 const EMPTY_TRIGGER: TriggerContext = {
 	commentId: null,
@@ -51,8 +51,7 @@ export function dispatchIdempotencyKey(dispatchKey: string): string {
 
 export function dispatchRepository(params: Record<string, unknown>): string | null {
 	const repo = readString(params, "repo");
-	if (!repo || !REPOSITORY_PATTERN.test(repo)) return null;
-	return repo;
+	return isRepositoryName(repo) ? repoKey(repo) : null;
 }
 
 function reject(status: number, error: string): DispatchPlan {

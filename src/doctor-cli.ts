@@ -3,13 +3,22 @@ import { createModelRuntime } from "./durable/models.ts";
 import { resolveInstallationId } from "./dispatch/admit.ts";
 import { createGitHubClients } from "./github/app.ts";
 import { createLogger } from "./logger.ts";
+import { isRepositoryName, repoKey } from "./repositories.ts";
 import { failedChecks, formatChecks, runDoctor } from "./doctor.ts";
 
 async function main(): Promise<void> {
-	const repos = process.argv
+	const arguments_ = process.argv
 		.slice(2)
 		.map((argument) => argument.trim())
-		.filter((argument) => argument.includes("/"));
+		.filter((argument) => argument !== "");
+	const invalid = arguments_.filter((argument) => !isRepositoryName(argument));
+	if (invalid.length > 0) {
+		process.stderr.write(
+			`✗ repository argument must be owner/name: ${invalid.join(", ")}\n`,
+		);
+		process.exit(1);
+	}
+	const repos = [...new Set(arguments_.map((argument) => repoKey(argument)))];
 
 	let config;
 	try {

@@ -5,6 +5,7 @@ import type { Extension, Harness, TaskId } from "@earendil-works/pi-durable";
 
 import type { RepositoryInfo } from "../github/repo.ts";
 import type { Logger } from "../logger.ts";
+import { repoDigest } from "../repositories.ts";
 
 import type { JobWorkspace } from "../durable/workspace.ts";
 import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
@@ -65,13 +66,6 @@ export interface BriefRunner {
 	recordCacheMetrics?(metrics: PromptCacheMetrics): Promise<void>;
 }
 
-/** Hex of the repository name, so two repositories can never sanitize to one key. */
-function repoKey(repo: string): string {
-	return Array.from(new TextEncoder().encode(repo), (byte) =>
-		byte.toString(16).padStart(2, "0"),
-	).join("");
-}
-
 /**
  * The runner's key for one attempt's brief. The Durable Object dispatches, caches
  * results, and cancels by this id, so it is built here and nowhere else: a
@@ -82,12 +76,12 @@ function repoKey(repo: string): string {
  * counts up inside one repository's Durable Object. The repository therefore has
  * to be part of the key.
  *
- * `repo` is the string admission stored (`input.repo` / `job.repo`), never
- * GitHub's `full_name`: the cancellation path only knows the former, and a
- * casing difference would cancel a brief the runner never saw.
+ * `repo` is the string admission stored (`input.repo` / `job.repo`), which is
+ * already canonical; it still goes through `repoDigest`, so a caller that spells a
+ * repository differently cannot address a second cache entry or checkout.
  */
 export function briefIdFor(repo: string, jobId: string, attempt: number): string {
-	return `${repoKey(repo)}-${jobId}:a${attempt}`;
+	return `${repoDigest(repo)}-${jobId}:a${attempt}`;
 }
 
 /** Everything a host needs to build a `BriefRunner` for one job attempt. */

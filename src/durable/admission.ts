@@ -7,6 +7,7 @@ import {
 	planDispatch,
 	type DispatchPlanInput,
 } from "../dispatch/plan.ts";
+import { repoKey } from "../repositories.ts";
 import { planWebhook, type AdmissionPlan } from "../webhooks/plan.ts";
 import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc } from "./docs.ts";
 import type { JobTaskInput } from "./task-types.ts";
@@ -111,11 +112,16 @@ async function commitAdmission<S extends { phase: string }, R>(
 			if (options.expiresAt !== null && options.now > options.expiresAt) {
 				return { duplicate: false, taskId: null, expired: true };
 			}
-			const repoDoc = await tx.doc(RepoDoc, admission.repo, null);
+			// The key is folded here rather than trusting the plan: everything a job
+			// derives from its repository — the chain document, the task record, the
+			// brief id, the checkout name — hangs off this one value, and folding on
+			// read is only for records written before the key was canonical.
+			const repo = repoKey(admission.repo);
+			const repoDoc = await tx.doc(RepoDoc, repo, null);
 			const previousTaskId = admission.chained ? repoDoc.tailTaskId : null;
 			const taskInput: JobTaskInput = {
 				installationId: admission.installationId,
-				repo: admission.repo,
+				repo,
 				request: admission.request,
 				idempotencyKey: admission.idempotencyKey,
 				maxAttempts: admission.maxAttempts,

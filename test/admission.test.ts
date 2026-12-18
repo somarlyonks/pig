@@ -9,13 +9,18 @@ import {
 	type TaskId,
 } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { CommandDoc, JobDoc } from "../src/durable/docs.ts";
+import { CommandDoc, JobDoc, RepoDoc } from "../src/durable/docs.ts";
 import {
 	admitDispatch,
 	admitWebhook,
 	type AdmissionDecision,
 	type DispatchInput,
 } from "../src/durable/admission.ts";
+import {
+	cancelJobsForRepo,
+	getJobDetail,
+	listJobsForRepo,
+} from "../src/durable/inspect.ts";
 import type { AdmissionPlan } from "../src/webhooks/plan.ts";
 import type { JobTaskInput } from "../src/durable/job-task.ts";
 import type { Logger } from "../src/logger.ts";
@@ -382,6 +387,122 @@ test("a host can turn a console coding command into a notice", async () => {
 		);
 		const input = record?.input as unknown as JobTaskInput;
 		assert.equal(input.request.kind, "control");
+	} finally {
+		await app.harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("an admin read finds a job whatever spelling names its repository", async () => {
+	const app = await setup();
+	try {
+		const payload = {
+			...issueComment("@pig fix the parser"),
+			repository: { full_name: "Acme/App" },
+		};
+		const admitted = await app.admit({
+			event: "issue_comment",
+			deliveryId: "delivery-1",
+			payload,
+		});
+		assert.equal(admitted.status, 202);
+		const jobId = String(admitted.body.jobId);
+
+		// The listing folds the query, and the single-job read is the same query over
+		// one record: two spellings must not disagree about what this instance has.
+		for (const spelling of ["Acme/App", "acme/app", "ACME/APP"]) {
+			const detail = await getJobDetail(app.harness, "probe.job", jobId, spelling);
+			assert.equal(detail?.repo, "acme/app");
+			const listed = await listJobsForRepo(app.harness, "probe.job", spelling, 10);
+			assert.equal(listed.length, 1);
+		}
+		assert.equal(await getJobDetail(app.harness, "probe.job", jobId, "acme/other"), null);
+		assert.equal((await listJobsForRepo(app.harness, "probe.job", "acme/other", 10)).length, 0);
+	} finally {
+		await app.harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("a job admitted before the key was canonical is still reachable", async () => {
+	const app = await setup();
+	try {
+		const admitted = await app.dispatch(consoleWork("console-legacy"));
+		assert.equal(admitted.status, 202);
+		const currentId = Number(admitted.body.jobId) as TaskId;
+
+		// A record written before this change carries GitHub's spelling, not the key.
+		const record = await app.harness.getTask(currentId, BACKGROUND_CONTEXT);
+		if (!record) throw new Error("expected the admitted task");
+		const legacyId = await app.harness.commit(
+			(tx) =>
+				tx.createTask(
+					Probe,
+					{ ...(record.input as unknown as JobTaskInput), repo: "Acme/App" },
+					{ ownership: { kind: "conversation" }, conversationId: app.rootId as never },
+				),
+			BACKGROUND_CONTEXT,
+		);
+
+		// Reading folds both sides, so an older spelling cannot hide a running job.
+		const listed = await listJobsForRepo(app.harness, "probe.job", "acme/app", 10);
+		assert.deepEqual(
+			listed.map((job) => job.id).sort(),
+			[String(currentId), String(legacyId)].sort(),
+		);
+		assert.equal(
+			(await getJobDetail(app.harness, "probe.job", String(legacyId), "acme/app"))?.repo,
+			"Acme/App",
+		);
+
+		// Cancelling by repository reaches it too, which is what a sibling intent
+		// cancel relies on: it passes the record's own repo string.
+		const cancelled = await cancelJobsForRepo(
+			app.harness,
+			"probe.job",
+			"acme/app",
+			currentId,
+		);
+		assert.ok(cancelled.cancelled + cancelled.running > 0);
+	} finally {
+		await app.harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("a plan carrying another spelling still creates one canonical chain", async () => {
+	// `filterAdmission` is the one seam that hands admission a plan it did not
+	// build, so it is where an unfolded repository reaches the write path.
+	const app = await setup((admission) => ({ ...admission, repo: "Acme/App" }));
+	try {
+		const admitted = await app.admit({
+			event: "issue_comment",
+			deliveryId: "delivery-1",
+			payload: issueComment("@pig fix the parser"),
+		});
+		assert.equal(admitted.status, 202);
+		const jobId = Number(admitted.body.jobId);
+
+		// Writes fold as well as reads, so neither the chain tail nor the task record
+		// can end up under a second spelling even when a plan arrives unfolded.
+		const record = await app.harness.getTask(jobId as TaskId, BACKGROUND_CONTEXT);
+		assert.equal((record?.input as unknown as JobTaskInput | null)?.repo, "acme/app");
+		const chained = await app.harness.snapshot(RepoDoc, "acme/app", BACKGROUND_CONTEXT);
+		assert.equal(chained?.tailTaskId, jobId);
+		const legacy = await app.harness.snapshot(RepoDoc, "Acme/App", BACKGROUND_CONTEXT);
+		assert.equal(legacy?.tailTaskId ?? null, null);
+
+		// A record with no repository at all is skipped, not fatal.
+		await app.harness.commit(
+			(tx) =>
+				tx.createTask(Probe, { repo: undefined } as never, {
+					ownership: { kind: "conversation" },
+					conversationId: app.rootId as never,
+				}),
+			BACKGROUND_CONTEXT,
+		);
+		const listed = await listJobsForRepo(app.harness, "probe.job", "acme/app", 10);
+		assert.deepEqual(
+			listed.map((job) => job.id),
+			[String(jobId)],
+		);
 	} finally {
 		await app.harness.close(BACKGROUND_CONTEXT);
 	}

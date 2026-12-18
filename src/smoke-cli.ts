@@ -3,6 +3,7 @@ import { loadConfig } from "./config.ts";
 import { openPigApp } from "./durable/app.ts";
 import { resolveInstallationId } from "./dispatch/admit.ts";
 import { createGitHubClients } from "./github/app.ts";
+import { isRepositoryName, repoKey } from "./repositories.ts";
 import { fetchRepository, splitRepository } from "./github/repo.ts";
 import { createLogger } from "./logger.ts";
 import { startHttpServer } from "./server.ts";
@@ -40,7 +41,7 @@ function parseArgs(argv: string[]): Args {
 		}
 		positional.push(argument);
 	}
-	const repo = positional[0]?.includes("/") ? positional[0] : null;
+	const repo = isRepositoryName(positional[0]) ? repoKey(positional[0]) : null;
 	const anchorRaw = positional[1];
 	const anchor = anchorRaw && /^\d+$/.test(anchorRaw) ? Number(anchorRaw) : null;
 	return { repo, anchor, actor, mode, instructions };
