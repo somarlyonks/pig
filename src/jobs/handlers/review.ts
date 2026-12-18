@@ -7,32 +7,21 @@ import {
 	type ReviewResult,
 } from "../../agent/contract.ts";
 import {
-	mergeReviewsDeterministically,
-	type ReviewCommitGroup,
-	type ReviewCommitInfo,
-	type ReviewSubResult,
-} from "../../agent/review-split.ts";
-import {
 	isValidReviewLocation,
 	isSafeRepositoryPath,
 	parseDiff,
-	summarizeDiff,
-	truncateDiff,
 	type DiffIndex,
 } from "../../diff.ts";
-import type { PromptCacheMetrics } from "../../durable/prompt-cache.ts";
 import {
 	deserializeDiffIndex,
 	type ReviewBriefRequest,
 	type ReviewBriefResult,
 } from "../../durable/runner-brief.ts";
-import { assertAgentSucceeded } from "../agents.ts";
 import { skippedOutcome, type CodingJobContext, type JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
 import type { ReviewJobRequest } from "../types.ts";
+import { briefIdFor } from "../brief.ts";
 
-const MAX_DIFF_PARSE_BYTES = 5 * 1024 * 1024;
-const MAX_DIFF_PROMPT_BYTES = 512 * 1024;
 const MAX_FILES = 300;
 const BASE_REVIEW_TURNS = 40;
 const MAX_REVIEW_TURNS = 160;
@@ -97,63 +86,6 @@ async function fetchChangedFiles(
 		if (data.length < 100) break;
 	}
 	return files.slice(0, MAX_FILES);
-}
-
-const MAX_COMMITS = 250;
-
-async function fetchPullCommits(
-	octokit: Octokit,
-	owner: string,
-	repo: string,
-	pullNumber: number,
-): Promise<ReviewCommitInfo[]> {
-	if (typeof octokit.pulls?.listCommits !== "function") return [];
-	try {
-		const commits: ReviewCommitInfo[] = [];
-		for (let page = 1; page <= 3 && commits.length < MAX_COMMITS; page += 1) {
-			const { data } = await octokit.pulls.listCommits({
-				owner,
-				repo,
-				pull_number: pullNumber,
-				per_page: 100,
-				page,
-			});
-			for (const commit of data) {
-				if (typeof commit.sha === "string" && commit.sha !== "") {
-					commits.push({
-						sha: commit.sha,
-						message: commit.commit?.message ?? "",
-					});
-				}
-			}
-			if (data.length < 100) break;
-		}
-		return commits.slice(0, MAX_COMMITS);
-	} catch {
-		return [];
-	}
-}
-
-function mergeCacheMetrics(
-	items: readonly (PromptCacheMetrics | undefined)[],
-): PromptCacheMetrics | null {
-	let merged: PromptCacheMetrics | null = null;
-	for (const entry of items) {
-		if (!entry || entry.requests <= 0) continue;
-		if (!merged) {
-			merged = { ...entry };
-			continue;
-		}
-		merged.requests += entry.requests;
-		merged.inputTokens += entry.inputTokens;
-		merged.outputTokens += entry.outputTokens;
-		merged.cacheReadTokens += entry.cacheReadTokens;
-		merged.cacheWriteTokens += entry.cacheWriteTokens;
-		merged.costUsd += entry.costUsd;
-		merged.missedRequests += entry.missedRequests;
-		merged.missedCostUsd += entry.missedCostUsd;
-	}
-	return merged;
 }
 
 function normalizePath(path: string, knownPaths: Set<string>): string | null {
@@ -283,47 +215,26 @@ function buildReviewPrompt(options: {
 	changedFiles: ChangedFile[];
 	diffSummary: string;
 	diffTruncated: boolean;
-	commitGroup?: ReviewCommitGroup;
 	useGitDiffTool?: boolean;
 }): string {
 	const { context, request } = options;
 	const focus = request.focus?.trim();
 	const inlineContext = request.trigger.reviewComment;
-	const group = options.commitGroup;
 	const useGitDiff = options.useGitDiffTool === true;
 	const changed = options.changedFiles
 		.map((file) => `- ${file.filename} (${file.status}, +${file.additions}/-${file.deletions})`)
 		.join("\n");
-	const groupLines: string[] = [];
-	if (group) {
-		groupLines.push("", `Assigned review group: ${group.title}`);
-		if (group.commits.length > 0) {
-			groupLines.push("Commits assigned to you:");
-			for (const commit of group.commits) {
-				groupLines.push(
-					`- ${commit.sha.slice(0, 10)} ${(commit.message.split("\n")[0] ?? "").trim()}`,
-				);
-			}
-		}
-		if (group.focus) {
-			groupLines.push(`Group focus: ${group.focus}`);
-		}
-		groupLines.push("");
-	}
-	const groupSection = groupLines.join("\n");
 	const contextSection = useGitDiff
 		? `The checkout in the current directory is the PR head. Use the read-only \`git_diff\` tool directly against the local repository mirror (call multiple \`git_diff({ path })\` / \`read\` calls in parallel instead of reading one file per turn):
 - \`git_diff({ path: "relative/path.ts" })\` — exact PR diff for one file or directory (supports \`contextLines\`, \`offset\`, \`limit\`, \`statOnly\`)
 - \`git_diff({ commit: "<sha>" })\` — patch for a specific commit
-- \`.pig/context/pr.json\` — PR metadata, changed file list, and assigned scope`
+- \`.pig/context/pr.json\` — PR metadata and the changed file list`
 		: `The checkout in the current directory is the PR head. Context files:
 - .pig/context/pr.diff — unified diff
 - .pig/context/pr.json — PR metadata and changed file list`;
 
 	const rule1 = useGitDiff
-		? group && group.commits.length > 0
-			? "Focus strictly on your assigned commits. Inspect them first and avoid re-reviewing diffs belonging to other groups (check outside files only to verify a called interface or contract)."
-			: "Inspect the changed files in parallel batches (multiple files per turn rather than one by one), then verify findings by reading surrounding code. Do not speculate about code you have not checked."
+		? "Inspect the changed files in parallel batches (multiple files per turn rather than one by one), then verify findings by reading surrounding code. Do not speculate about code you have not checked."
 		: "Read the diff first, then verify findings by reading the surrounding code. Do not speculate about code you have not checked.";
 
 	return `You are PiG, a rigorous senior code reviewer for the GitHub repository ${context.repoInfo.fullName}.
@@ -334,7 +245,7 @@ Base branch: ${options.baseRef}
 Head commit: ${options.headSha}
 Changed files: ${options.changedFiles.length}
 Diff summary: ${options.diffSummary}${options.diffTruncated ? " (the diff written for the prompt is truncated; inspect files for the remainder)" : ""}
-${groupSection}
+
 ${contextSection}
 
 Pull request description:
@@ -563,119 +474,6 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 	}
 }
 
-async function executeReview(
-	context: CodingJobContext,
-	request: ReviewJobRequest,
-	pullRequest: {
-		number: number;
-		title: string;
-		body: string | null;
-		user: { login: string } | null;
-		base: { ref: string; sha?: string };
-		head: { sha: string; ref: string };
-	},
-): Promise<JobOutcome> {
-	if (context.runnerBrief && pullRequest.base.sha) {
-		return executeReviewViaRunnerBrief(context, request, {
-			...pullRequest,
-			base: { ref: pullRequest.base.ref, sha: pullRequest.base.sha },
-		});
-	}
-	const { owner, name: repo } = context.repoInfo;
-
-	const diffResponse = await context.octokit.request(
-		"GET /repos/{owner}/{repo}/pulls/{pull_number}",
-		{
-			owner,
-			repo,
-			pull_number: pullRequest.number,
-			headers: { accept: "application/vnd.github.diff" },
-		},
-	);
-	const diffText = typeof diffResponse.data === "string" ? diffResponse.data : "";
-	if (!diffText) {
-		throw new TransientJobError("GitHub returned an empty diff for this pull request.");
-	}
-	if (new TextEncoder().encode(diffText).byteLength > MAX_DIFF_PARSE_BYTES) {
-		if (request.auto) {
-			return skippedOutcome("The pull request diff is too large for an automatic review.");
-		}
-		throw new PermanentJobError("The pull request diff is too large to review.");
-	}
-
-	const changedFiles = await fetchChangedFiles(context.octokit, owner, repo, pullRequest.number);
-	const diffIndex = parseDiff(diffText);
-	const diffForPrompt = truncateDiff(diffText, MAX_DIFF_PROMPT_BYTES);
-
-	const { repoDir } = await context.workspace.prepareCheckout({
-		ref: `pull/${pullRequest.number}/head`,
-		detached: true,
-		depth: 10,
-	});
-
-	const diffNote = diffForPrompt.truncated
-		? "\n\n... diff truncated for prompt size. Read the changed files for the remainder.\n"
-		: "\n";
-	await context.workspace.writeFile(".pig/context/pr.diff", diffForPrompt.text + diffNote);
-	await context.workspace.writeFile(
-		".pig/context/pr.json",
-		JSON.stringify(
-			{
-				number: pullRequest.number,
-				title: pullRequest.title,
-				body: (pullRequest.body ?? "").slice(0, 20_000),
-				author: pullRequest.user?.login ?? null,
-				base: pullRequest.base.ref,
-				head: pullRequest.head.ref,
-				headSha: pullRequest.head.sha,
-				changedFiles,
-			},
-			null,
-			2,
-		),
-	);
-
-	const prompt = buildReviewPrompt({
-		context,
-		request,
-		prNumber: pullRequest.number,
-		title: pullRequest.title,
-		body: pullRequest.body ?? "",
-		author: pullRequest.user?.login ?? "unknown",
-		baseRef: pullRequest.base.ref,
-		headSha: pullRequest.head.sha,
-		changedFiles,
-		diffSummary: summarizeDiff(diffIndex),
-		diffTruncated: diffForPrompt.truncated,
-	});
-
-	await context.addEvent("info", "Starting Pi review");
-	const budget = reviewTurnBudget(changedFiles.length);
-	const agentResult = await context.agent({
-		cwd: repoDir,
-		prompt,
-		tools: "review",
-		timeoutMs: context.settings.timeoutMs,
-		maxTurns: budget,
-		signal: context.signal,
-		onLog: (message) => void context.addEvent("debug", message),
-	});
-	if (agentResult.reason === "turn_limit") {
-		// Name the size and the remedy: "turn_limit" alone tells nobody anything.
-		throw new PermanentJobError(reviewTurnLimitMessage(changedFiles.length, budget));
-	}
-	assertAgentSucceeded(agentResult);
-
-	const parsed =
-		parseReviewContent(await context.workspace.readTextFile(".pig/review.json")) ??
-		parseReviewRecord(extractJsonObject(agentResult.finalText));
-	if (!parsed) {
-		throw new TransientJobError("Pi did not produce a valid review result.");
-	}
-
-	return finalizeReview(context, request, pullRequest, parsed, diffIndex);
-}
-
 function assertReviewBriefSucceeded(
 	briefResult: ReviewBriefResult,
 	changedFilesCount: number,
@@ -688,7 +486,7 @@ function assertReviewBriefSucceeded(
 		throw new PermanentJobError(reviewTurnLimitMessage(changedFilesCount, budget));
 	}
 	if (briefResult.status !== "done") {
-		const message = briefResult.error ?? "Runner could not finish this review brief.";
+		const message = briefResult.error ?? "Pi could not finish this review.";
 		if (briefResult.retryable) {
 			throw new TransientJobError(message);
 		}
@@ -696,7 +494,7 @@ function assertReviewBriefSucceeded(
 	}
 }
 
-async function executeReviewViaRunnerBrief(
+async function executeReview(
 	context: CodingJobContext,
 	request: ReviewJobRequest,
 	pullRequest: {
@@ -708,43 +506,66 @@ async function executeReviewViaRunnerBrief(
 		head: { sha: string; ref: string };
 	},
 ): Promise<JobOutcome> {
-	const runnerBrief = context.runnerBrief!;
+	const brief = context.brief;
 	const { owner, name: repo } = context.repoInfo;
-	const [changedFiles, commits] = await Promise.all([
-		fetchChangedFiles(context.octokit, owner, repo, pullRequest.number),
-		fetchPullCommits(context.octokit, owner, repo, pullRequest.number),
-	]);
+	const changedFiles = await fetchChangedFiles(context.octokit, owner, repo, pullRequest.number);
 
 	const totalAdditions = changedFiles.reduce((sum, file) => sum + file.additions, 0);
 	const totalDeletions = changedFiles.reduce((sum, file) => sum + file.deletions, 0);
 	const diffSummary = `${changedFiles.length} file${changedFiles.length === 1 ? "" : "s"}, +${totalAdditions}/-${totalDeletions}`;
 
-	const splitPlan =
-		commits.length >= 2 && runnerBrief.planReviewSplit
-			? await runnerBrief.planReviewSplit({
-					repo: context.repoInfo.fullName,
-					prNumber: pullRequest.number,
-					title: pullRequest.title,
-					body: pullRequest.body ?? "",
-					commits,
-					changedFiles,
-					focus: request.focus,
-				})
-			: { split: false, groups: [], reason: "Single-pass review." };
+	const preparation = brief.prepareReview
+		? await brief.prepareReview({
+				prNumber: pullRequest.number,
+				baseRef: pullRequest.base.ref,
+				baseSha: pullRequest.base.sha,
+				headRef: pullRequest.head.ref,
+				headSha: pullRequest.head.sha,
+				title: pullRequest.title,
+				body: pullRequest.body ?? "",
+				author: pullRequest.user?.login ?? "unknown",
+				focus: request.focus,
+				inlineContext: request.trigger.reviewComment,
+				changedFiles,
+			})
+		: ({ status: "ready", diffTruncated: false } as const);
+	if (preparation.status === "diff_too_large") {
+		if (request.auto) {
+			return skippedOutcome("The pull request diff is too large for an automatic review.");
+		}
+		throw new PermanentJobError("The pull request diff is too large to review.");
+	}
 
-	const gitToken = await runnerBrief.getGitToken();
 	const budget = reviewTurnBudget(changedFiles.length);
-	const baseBriefId = `${context.job.id}:a${context.job.attempts}`;
-
-	const groups: (ReviewCommitGroup | null)[] =
-		splitPlan.split && splitPlan.groups.length >= 2 ? splitPlan.groups : [null];
-	const briefs: ReviewBriefRequest[] = groups.map((group, index) => {
-		const briefId = group ? `${baseBriefId}:g${index + 1}` : baseBriefId;
-		const groupScopeSize = group ? Math.max(group.commits.length, 1) : changedFiles.length;
-		const briefBudget = group
-			? Math.min(budget, Math.max(20, 12 + groupScopeSize * 2, Math.round(budget / groups.length) + 4))
-			: budget;
-		const prompt = buildReviewPrompt({
+	// Keyed by the admitted repository string (`job.repo`), the same one the
+	// cancellation path uses: `repoInfo.fullName` is GitHub's casing, which need
+	// not match what admission stored.
+	const briefId = briefIdFor(context.job.repo, context.job.id, context.job.attempts);
+	const reviewBrief: ReviewBriefRequest = {
+		kind: "review",
+		briefId,
+		jobId: context.job.id,
+		repo: context.repoInfo.fullName,
+		attempt: context.job.attempts,
+		remoteUrl: brief.remoteUrl,
+		gitToken: brief.getGitToken ? await brief.getGitToken() : "",
+		prNumber: pullRequest.number,
+		baseRef: pullRequest.base.ref,
+		baseSha: pullRequest.base.sha,
+		headRef: pullRequest.head.ref,
+		headSha: pullRequest.head.sha,
+		title: pullRequest.title,
+		body: pullRequest.body ?? "",
+		author: pullRequest.user?.login ?? "unknown",
+		focus: request.focus,
+		inlineContext: request.trigger.reviewComment,
+		changedFiles,
+		maxFindings: context.config.review.maxFindings,
+		maxTurns: budget,
+		timeoutMs: context.settings.timeoutMs,
+		model: brief.model,
+		instructions: brief.reviewInstructions,
+		prompt: buildReviewPrompt({
 			context,
 			request,
 			prNumber: pullRequest.number,
@@ -755,246 +576,56 @@ async function executeReviewViaRunnerBrief(
 			headSha: pullRequest.head.sha,
 			changedFiles,
 			diffSummary,
-			diffTruncated: false,
-			useGitDiffTool: true,
-			...(group ? { commitGroup: group } : {}),
-		});
-		return {
-			kind: "review",
-			briefId,
-			jobId: context.job.id,
-			repo: context.repoInfo.fullName,
-			attempt: context.job.attempts,
-			remoteUrl: runnerBrief.remoteUrl,
-			gitToken,
-			prNumber: pullRequest.number,
-			baseRef: pullRequest.base.ref,
-			baseSha: pullRequest.base.sha,
-			headRef: pullRequest.head.ref,
-			headSha: pullRequest.head.sha,
-			title: pullRequest.title,
-			body: pullRequest.body ?? "",
-			author: pullRequest.user?.login ?? "unknown",
-			focus: request.focus,
-			inlineContext: request.trigger.reviewComment,
-			changedFiles,
-			...(group
-				? {
-						...(group.commits.length > 0 ? { commits: group.commits } : {}),
-						groupTitle: group.title,
-						groupFocus: group.focus || null,
-					}
-				: {}),
-			maxFindings: context.config.review.maxFindings,
-			maxTurns: briefBudget,
-			timeoutMs: context.settings.timeoutMs,
-			model: runnerBrief.model,
-			instructions: runnerBrief.reviewInstructions,
-			prompt,
-		};
-	});
-
-	await context.addEvent(
-		"info",
-		groups.length > 1
-			? `Dispatching ${groups.length} parallel commit-group review briefs to runner`
-			: "Dispatching review brief to runner",
-	);
-
-	const runBriefBatch = async (batch: ReviewBriefRequest[]): Promise<ReviewBriefResult[]> => {
-		const activeBriefIds = new Set(batch.map((brief) => brief.briefId));
-		const cancelRemaining = (excludeBriefId?: string) => {
-			for (const briefId of activeBriefIds) {
-				if (briefId === excludeBriefId) continue;
-				void runnerBrief.cancelBrief(briefId).catch(() => undefined);
-			}
-		};
-		const onAbort = () => cancelRemaining();
-		if (context.signal.aborted) {
-			onAbort();
-			context.signal.throwIfAborted();
-		}
-		context.signal.addEventListener("abort", onAbort, { once: true });
-		try {
-			const settled = await Promise.allSettled(
-				batch.map(async (brief) => {
-					try {
-						const result = await runnerBrief.runReviewBrief(brief, context.signal);
-						activeBriefIds.delete(brief.briefId);
-						return result;
-					} catch (error) {
-						activeBriefIds.delete(brief.briefId);
-						cancelRemaining(brief.briefId);
-						throw error;
-					}
-				}),
-			);
-			const firstRejected = settled.find(
-				(entry): entry is PromiseRejectedResult => entry.status === "rejected",
-			);
-			if (firstRejected) {
-				throw firstRejected.reason;
-			}
-			return settled.map(
-				(entry) => (entry as PromiseFulfilledResult<ReviewBriefResult>).value,
-			);
-		} finally {
-			context.signal.removeEventListener("abort", onAbort);
-		}
+			diffTruncated: preparation.diffTruncated,
+			useGitDiffTool: brief.reviewDiff === "git-diff-tool",
+		}),
 	};
 
-	const results = await runBriefBatch(briefs);
-	const allCacheMetrics: (PromptCacheMetrics | undefined)[] = results.map(
-		(item) => item.cacheMetrics,
-	);
+	await context.addEvent("info", "Starting Pi review");
+	// As for work: `runReviewBrief` cancels on abort, and `abortPhase` covers a
+	// restarted Durable Object.
+	const result: ReviewBriefResult = await brief.runReviewBrief(reviewBrief, context.signal);
 
-	// If a subset of parallel sub-reviews hit a transient error (e.g. upstream 503),
-	// retry only those failed sub-briefs in-place so completed sibling groups are preserved.
-	if (results.length > 1 && !context.signal.aborted) {
-		const retryIndices = results
-			.map((item, index) => (item.status === "failed" && item.retryable ? index : -1))
-			.filter((index) => index >= 0);
-		if (retryIndices.length > 0 && retryIndices.length < results.length) {
-			await context.addEvent(
-				"warn",
-				`Retrying ${retryIndices.length} transiently failed sub-review brief(s) in-place`,
-			);
-			const freshToken = await runnerBrief.getGitToken();
-			const retryBriefs = retryIndices.map((index) => ({
-				...briefs[index]!,
-				briefId: `${briefs[index]!.briefId}:r1`,
-				gitToken: freshToken,
-			}));
-			const retried = await runBriefBatch(retryBriefs);
-			for (let i = 0; i < retryIndices.length; i += 1) {
-				const targetIndex = retryIndices[i]!;
-				const retriedResult = retried[i]!;
-				results[targetIndex] = retriedResult;
-				allCacheMetrics.push(retriedResult.cacheMetrics);
-			}
-		}
+	if (result.cacheMetrics && brief.recordCacheMetrics) {
+		await brief.recordCacheMetrics(result.cacheMetrics).catch(() => undefined);
 	}
-
-	const mergedMetrics = mergeCacheMetrics(allCacheMetrics);
-	if (mergedMetrics && runnerBrief.recordCacheMetrics) {
-		await runnerBrief.recordCacheMetrics(mergedMetrics).catch(() => undefined);
-	}
-
-	if (results.some((item) => item.diffTooLarge)) {
+	if (result.diffTooLarge) {
 		if (request.auto) {
 			return skippedOutcome("The pull request diff is too large for an automatic review.");
 		}
 		throw new PermanentJobError("The pull request diff is too large to review.");
 	}
-
-	let parsed: ReviewResult;
-	if (results.length === 1) {
-		const singleItem = results[0]!;
-		assertReviewBriefSucceeded(singleItem, changedFiles.length, briefs[0]!.maxTurns);
-		if (!singleItem.review) {
-			throw new TransientJobError("Pi did not produce a valid review result.");
-		}
-		parsed = singleItem.review;
-	} else {
-		const abortedIndex = results.findIndex((item) => item.status === "aborted");
-		if (abortedIndex >= 0) {
-			const abortedItem = results[abortedIndex]!;
-			if (!context.signal.aborted) {
-				throw new TransientJobError(abortedItem.error ?? "A review sub-brief was aborted.");
-			}
-			assertReviewBriefSucceeded(
-				abortedItem,
-				changedFiles.length,
-				briefs[abortedIndex]?.maxTurns ?? budget,
-			);
-		}
-		const subResults: ReviewSubResult[] = [];
-		const skippedGroups: string[] = [];
-		const failedEntries: { item: ReviewBriefResult; maxTurns: number }[] = [];
-		for (let index = 0; index < results.length; index += 1) {
-			const group = groups[index];
-			const brief = briefs[index];
-			const item = results[index];
-			if (!group || !brief || !item) continue;
-			if (item.status === "done" && item.review) {
-				subResults.push({
-					groupTitle: group.title,
-					commits: group.commits,
-					review: item.review,
-				});
-				continue;
-			}
-			const reason =
-				item.status !== "done"
-					? item.reason ?? item.status
-					: "missing valid review payload";
-			skippedGroups.push(`${group.title} (${reason})`);
-			failedEntries.push({ item, maxTurns: brief.maxTurns });
-		}
-		const retryableFailure = failedEntries.find(
-			(entry) => entry.item.status !== "done" && entry.item.retryable,
-		);
-		if (retryableFailure) {
-			assertReviewBriefSucceeded(
-				retryableFailure.item,
-				changedFiles.length,
-				retryableFailure.maxTurns,
-			);
-		}
-		if (subResults.length === 0) {
-			for (const entry of failedEntries) {
-				assertReviewBriefSucceeded(entry.item, changedFiles.length, entry.maxTurns);
-			}
-			throw new TransientJobError("Pi did not produce valid sub-review results.");
-		}
-		if (skippedGroups.length > 0) {
-			await context.addEvent(
-				"warn",
-				`Proceeding with ${subResults.length}/${results.length} sub-reviews; skipped: ${skippedGroups.join("; ")}`,
-			);
-		}
-		await context.addEvent("info", `Synthesizing ${subResults.length} sub-reviews`);
-		parsed = runnerBrief.synthesizeReview
-			? await runnerBrief.synthesizeReview({
-					repo: context.repoInfo.fullName,
-					prNumber: pullRequest.number,
-					title: pullRequest.title,
-					focus: request.focus,
-					maxFindings: context.config.review.maxFindings,
-					subResults,
-				})
-			: mergeReviewsDeterministically(subResults, context.config.review.maxFindings);
-		if (skippedGroups.length > 0) {
-			parsed = {
-				...parsed,
-				verdict: parsed.verdict === "approve" ? "comment" : parsed.verdict,
-				summary: `${parsed.summary}\n\n_Note: ${skippedGroups.length} sub-review group(s) did not complete and were omitted: ${skippedGroups.join(", ")}._`,
-			};
-		}
+	assertReviewBriefSucceeded(result, changedFiles.length, budget);
+	if (!result.review) {
+		throw new TransientJobError("Pi did not produce a valid review result.");
 	}
 
-	const serializedIndex = results.find((item) => item.diffIndex)?.diffIndex ?? null;
-	let diffIndex: DiffIndex;
-	if (serializedIndex) {
-		diffIndex = deserializeDiffIndex(serializedIndex);
-	} else {
-		const diffResponse = await context.octokit.request(
-			"GET /repos/{owner}/{repo}/pulls/{pull_number}",
-			{
-				owner,
-				repo,
-				pull_number: pullRequest.number,
-				headers: { accept: "application/vnd.github.diff" },
-			},
-		);
-		const diffText = typeof diffResponse.data === "string" ? diffResponse.data : "";
-		if (!diffText) {
-			throw new TransientJobError("GitHub returned an empty diff for this pull request.");
-		}
-		diffIndex = parseDiff(diffText);
-	}
+	const diffIndex = result.diffIndex
+		? deserializeDiffIndex(result.diffIndex)
+		: await fetchDiffIndex(context, pullRequest.number);
 
-	return finalizeReview(context, request, pullRequest, parsed, diffIndex);
+	return finalizeReview(context, request, pullRequest, result.review, diffIndex);
+}
+
+/** The review brief normally returns the diff index; fall back to GitHub for a host that cannot. */
+async function fetchDiffIndex(
+	context: CodingJobContext,
+	pullNumber: number,
+): Promise<DiffIndex> {
+	const response = await context.octokit.request(
+		"GET /repos/{owner}/{repo}/pulls/{pull_number}",
+		{
+			owner: context.repoInfo.owner,
+			repo: context.repoInfo.name,
+			pull_number: pullNumber,
+			headers: { accept: "application/vnd.github.diff" },
+		},
+	);
+	const diffText = typeof response.data === "string" ? response.data : "";
+	if (!diffText) {
+		throw new TransientJobError("GitHub returned an empty diff for this pull request.");
+	}
+	return parseDiff(diffText);
 }
 
 async function finalizeReview(

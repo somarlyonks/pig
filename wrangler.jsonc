@@ -54,7 +54,6 @@
         "PIG_ILINK_TABLE_PREFIX": "ilink_",
         "PIG_ILINK_MEDIA_PUBLIC_URL": "https://pig.r2.somarl.com",
         "PIG_ALLOWED_ACTORS": "somarlyonks",
-        "PIG_RUNNER_TRANSPORT": "outbound",
         "PIG_MODEL": "gateway/opendesign/deepseek-v4.1-flash",
         "PIG_DECISION_MODEL": "gateway/subq/subq-snap-1.3",
         "PIG_THINKING": "high"

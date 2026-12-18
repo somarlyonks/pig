@@ -13,8 +13,6 @@ import {
 	type TaskId,
 	type TaskRuntime,
 } from "@earendil-works/pi-durable";
-import { resolveGatewayDecisionEndpoint } from "../agent/decision.ts";
-import { planReviewSplit, synthesizeSplitReview } from "../agent/review-split.ts";
 import type { AppConfig } from "../config.ts";
 import { fetchRepository, splitRepository, type RepositoryInfo } from "../github/repo.ts";
 import type { RepoConfigLoader } from "../github/repo-config.ts";
@@ -27,8 +25,8 @@ import type {
 	JobOutcome,
 	JobSummary,
 	OrchestrationContext,
-	RunnerBriefExecutor,
 } from "../jobs/context.ts";
+import { briefIdFor, type BriefRunner, type BriefRunnerFactory } from "../jobs/brief.ts";
 import {
 	PermanentJobError,
 	toJobError,
@@ -41,11 +39,9 @@ import { runWorkJob } from "../jobs/handlers/work.ts";
 import type { Logger } from "../logger.ts";
 import type { RepoConfig } from "../repo-config.ts";
 import { ModelResolutionError, resolveModel } from "./models.ts";
-import { runDurableAgent } from "./agent.ts";
 import { resolveIntentForJob } from "./intent-step.ts";
 import { JobDoc, RepoDoc, appendEvent, type JobDocValue } from "./docs.ts";
-import type { RunnerTransport } from "./remote-runner.ts";
-import { serializeBriefModel, type ReviewBriefResult, type WorkBriefResult } from "./runner-brief.ts";
+import type { RunnerBriefTransport } from "./remote-runner.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
 import type { JobCrashHooks } from "./crash-hooks.ts";
 import {
@@ -82,10 +78,13 @@ export interface JobTaskDeps {
 	harness: Harness;
 	listJobs(repo: string, limit: number): Promise<JobSummary[]>;
 	cancelRepoJobs(repo: string, exceptTaskId: TaskId): Promise<{ cancelled: number; running: number }>;
-	workspaceFactory: WorkspaceFactory;
-	toolExtensions: { work: Extension; review: Extension };
-	/** When set with `runBrief`, coding/review jobs run inside the runner's embedded pi-durable runtime. */
-	runnerTransport?: RunnerTransport;
+	/** Present on hosts that run short briefs in-process (the Node host). */
+	workspaceFactory?: WorkspaceFactory;
+	toolExtensions?: { work: Extension; review: Extension };
+	/** Builds the host's single coding execution path (in-process or remote). */
+	briefRunnerFactory: BriefRunnerFactory;
+	/** Present when briefs execute on a remote runner rather than in this process. */
+	runnerTransport?: RunnerBriefTransport;
 	remoteUrlForRepo?: (repo: string) => string;
 	decisionFetch?: typeof globalThis.fetch;
 	crashHooks?: JobCrashHooks;
@@ -356,65 +355,44 @@ function buildBaseContext(
 	return base;
 }
 
-function buildRunnerBriefExecutor(
+function buildBriefRunner(
 	deps: JobTaskDeps,
 	tokens: Map<number, { token: string; expiresAt: number }>,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
 	prepared: PreparedJob,
-): RunnerBriefExecutor | undefined {
-	const transport = deps.runnerTransport;
-	if (!transport?.runBrief || !prepared.resolvedModel) {
-		return undefined;
+	workspace: JobWorkspace | null,
+	base: OrchestrationContext,
+): BriefRunner | null {
+	const model = prepared.resolvedModel;
+	if (!model) {
+		return null;
 	}
-	const resolvedModel = prepared.resolvedModel;
 	const jobId = jobKey(task.id);
-	const decisionEndpoint = resolveGatewayDecisionEndpoint(
-		deps.config.decisionModel,
-		deps.config.modelGateway ?? null,
-		deps.decisionFetch,
-	);
-	const remoteUrl =
-		deps.remoteUrlForRepo?.(task.input.repo) ?? `https://github.com/${task.input.repo}.git`;
-	return {
-		runReviewBrief: (brief, signal) =>
-			transport.runBrief!(brief, signal) as Promise<ReviewBriefResult>,
-		runWorkBrief: (brief, signal) =>
-			transport.runBrief!(brief, signal) as Promise<WorkBriefResult>,
-		cancelBrief: async (briefId) => {
-			if (transport.cancelBrief) {
-				await transport.cancelBrief(briefId);
-			}
+	const hasWebTools = Boolean(deps.config.deepseekApiKey || deps.config.exaApiKey);
+	const transportMode = Boolean(deps.runnerTransport?.runBrief);
+	return deps.briefRunnerFactory({
+		logger: deps.logger,
+		harness: deps.harness,
+		octokit: prepared.octokit,
+		repoInfo: prepared.repoInfo,
+		jobId,
+		taskId: task.id,
+		attempt: task.state.checkpoint.attempt,
+		model,
+		thinking: prepared.settings.thinking,
+		instructions: {
+			work: jobInstructions("work", hasWebTools && !transportMode),
+			review: jobInstructions("review", hasWebTools && !transportMode),
 		},
+		...(deps.toolExtensions ? { toolExtensions: deps.toolExtensions } : {}),
+		workspace,
+		context,
+		remoteUrl:
+			deps.remoteUrlForRepo?.(task.input.repo) ?? `https://github.com/${task.input.repo}.git`,
 		getGitToken: () => getInstallationToken(deps, tokens, task.input.installationId),
-		remoteUrl,
-		model: serializeBriefModel(resolvedModel, prepared.settings.thinking),
-		reviewInstructions: jobInstructions("review", false),
-		workInstructions: jobInstructions("work", false),
-		planReviewSplit: (input) =>
-			planReviewSplit(
-				{
-					models: deps.models,
-					model: resolvedModel,
-					decisionEndpoint,
-					logger: deps.logger,
-					now: () => runtime.now(),
-					signal: runtime.signal,
-				},
-				input,
-			),
-		synthesizeReview: (input) =>
-			synthesizeSplitReview(
-				{
-					models: deps.models,
-					model: resolvedModel,
-					logger: deps.logger,
-					now: () => runtime.now(),
-					signal: runtime.signal,
-				},
-				input,
-			),
+		addEvent: base.addEvent,
 		recordCacheMetrics: async (metrics) => {
 			await runtime.commit(async (tx) => {
 				const doc = await tx.doc(JobDoc, jobId, null);
@@ -423,7 +401,8 @@ function buildRunnerBriefExecutor(
 				return undefined;
 			}, context);
 		},
-	};
+		...(deps.runnerTransport ? { transport: deps.runnerTransport } : {}),
+	});
 }
 
 function buildCodingContext(
@@ -434,48 +413,26 @@ function buildCodingContext(
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
 	prepared: PreparedJob,
-	workspace: JobWorkspace,
+	workspace: JobWorkspace | null,
 ): CodingJobContext {
-	const state = task.state.checkpoint;
-	const jobId = jobKey(task.id);
-	const runnerBrief = buildRunnerBriefExecutor(deps, tokens, task, runtime, context, prepared);
+	const brief = buildBriefRunner(
+		deps,
+		tokens,
+		task,
+		runtime,
+		context,
+		prepared,
+		workspace,
+		base,
+	);
+	if (!brief) {
+		throw new PermanentJobError("No model is configured for this repository.");
+	}
 	return {
 		...base,
-		workspace,
 		settings: prepared.settings,
-		...(runnerBrief ? { runnerBrief } : {}),
+		brief,
 		...(deps.crashHooks ? { crashHooks: deps.crashHooks } : {}),
-		agent: async (options) => {
-			if (!prepared.settings.model) {
-				return {
-					status: "failed",
-					finalText: "",
-					error: "No model is configured for this repository.",
-					retryable: false,
-				};
-			}
-			return runDurableAgent(
-				{
-					harness: deps.harness,
-					jobId,
-					taskId: task.id,
-					attempt: state.attempt,
-					model: prepared.settings.model,
-					thinking: prepared.settings.thinking,
-					maxTurns: options.maxTurns ?? (options.tools === "review" ? 40 : 120),
-					instructions: jobInstructions(
-						options.tools,
-						Boolean(deps.config.deepseekApiKey || deps.config.exaApiKey),
-					),
-					toolExtensions: deps.toolExtensions,
-					initConversation: (tx, conversationId) =>
-						workspace.initConversation(tx, conversationId),
-					logger: deps.logger,
-				},
-				options,
-				context,
-			);
-		},
 	};
 }
 
@@ -493,9 +450,6 @@ async function runHandler(
 	const base = buildBaseContext(deps, task, runtime, context, prepared, progress, request);
 	if (request.kind === "control") {
 		return runControlJob(base);
-	}
-	if (!workspace) {
-		throw new Error("Coding workspace is not available.");
 	}
 	const coding = buildCodingContext(
 		base,
@@ -578,18 +532,14 @@ async function handleFailure(
 			outcome: { status: "failed", error: { message } },
 		};
 	}, context);
-	await cleanupJobWorkspace(workspace, deps.logger, Boolean(deps.runnerTransport?.runBrief));
+	await cleanupJobWorkspace(workspace, deps.logger);
 }
 
 async function cleanupJobWorkspace(
 	workspace: JobWorkspace | null,
 	logger: Logger,
-	briefMode: boolean,
 ): Promise<void> {
 	if (!workspace) return;
-	// Brief-mode runs clean up their own isolated checkout inside the runner and
-	// never call `workspace.prepareCheckout()`, so skip the redundant remote RPC.
-	if (briefMode && workspace.mode === "remote" && workspace.repoPath === null) return;
 	try {
 		await workspace.cleanup();
 	} catch (error) {
@@ -722,7 +672,7 @@ async function runPhase(
 				}, context);
 			}
 		}
-		if (request.kind === "work" || request.kind === "review") {
+		if ((request.kind === "work" || request.kind === "review") && deps.workspaceFactory) {
 			workspace = await deps.workspaceFactory({
 				config: deps.config,
 				input: task.input,
@@ -770,7 +720,7 @@ async function runPhase(
 			repo: task.input.repo,
 			summary: outcome.summary,
 		});
-		await cleanupJobWorkspace(workspace, deps.logger, Boolean(deps.runnerTransport?.runBrief));
+		await cleanupJobWorkspace(workspace, deps.logger);
 	} catch (error) {
 		if (runtime.signal.aborted) {
 			return;
@@ -816,19 +766,11 @@ async function abortPhase(
 		resolvedIntentKind === "review"
 	) {
 		if (deps.runnerTransport?.cancelBrief) {
-			const baseBriefId = `${jobKey(task.id)}:a${task.state.checkpoint.attempt}`;
-			const candidates = [
-				baseBriefId,
-				...[1, 2, 3, 4].flatMap((index) => [
-					`${baseBriefId}:g${index}`,
-					`${baseBriefId}:g${index}:r1`,
-				]),
-			];
-			await Promise.allSettled(
-				candidates.map((briefId) => deps.runnerTransport!.cancelBrief!(briefId)),
-			);
+			// One attempt runs one brief, so one cancellation is the whole fan-out.
+			const briefId = briefIdFor(input.repo, jobKey(task.id), task.state.checkpoint.attempt);
+			await Promise.allSettled([deps.runnerTransport.cancelBrief(briefId)]);
 		}
-		if (!deps.runnerTransport?.runBrief) {
+		if (!deps.runnerTransport?.runBrief && deps.workspaceFactory) {
 			try {
 				const workspace = await deps.workspaceFactory({
 					config: deps.config,

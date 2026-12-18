@@ -28,24 +28,20 @@ import {
 	listJobsForRepo,
 } from "./inspect.ts";
 import { createJobTask } from "./job-task.ts";
+import { createRemoteBriefRunner } from "./remote-brief.ts";
 import { createModelRuntime } from "./models.ts";
 import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
-import type { RunnerTransport } from "./remote-runner.ts";
-import { createRemoteReviewTools, createRemoteWorkTools } from "./remote-tools.ts";
-import { resolveWebToolsOptions } from "./web-tools.ts";
-import { RemoteJobWorkspace } from "./remote-workspace.ts";
+import type { RunnerBriefTransport } from "./remote-runner.ts";
 import { JOB_TASK_NAME } from "./task-types.ts";
-import { SecretMasker, collectSecretsFromEnv } from "../secrets.ts";
 
 export interface CloudflareCodingRuntimeOptions {
 	storage: Storage;
 	config: AppConfig;
 	clients: GitHubClients;
 	logger: Logger;
-	runner: RunnerTransport;
+	runner: RunnerBriefTransport;
 	remoteUrlForRepo?: (repo: string) => string;
 	configLoader?: RepoConfigLoader;
-	webFetch?: typeof fetch;
 	now?: () => number;
 	onWake?: (wake: Wake) => void;
 	onReport?: (report: Report) => void;
@@ -76,22 +72,8 @@ export async function createCloudflareCodingRuntime(
 	const models = wrapModelsWithCacheRetention(createModelRuntime(config.modelGateway), "short");
 	const remoteUrlForRepo =
 		options.remoteUrlForRepo ?? ((repo: string) => `https://github.com/${repo}.git`);
-	const secrets = new SecretMasker(collectSecretsFromEnv(process.env));
-	secrets.addMany([
-		config.webhookSecret,
-		config.adminToken,
-		config.deepseekApiKey,
-		config.exaApiKey,
-		config.modelGateway?.apiKey,
-		...config.privateKey.split(/\r?\n/).filter((line) => !line.startsWith("-----")),
-	]);
-	const webTools = resolveWebToolsOptions(config, {
-		fetch: options.webFetch ?? ((input, init) => fetch(input, init)),
-	});
-	const workTools = createRemoteWorkTools(options.runner, { webTools, secrets });
-	const reviewTools = createRemoteReviewTools(options.runner, { webTools, secrets });
-	registry.install(workTools);
-	registry.install(reviewTools);
+	// The Durable Object never runs an agent conversation in full mode: briefs run
+	// on the runner, so no coding tool extension is installed here.
 	const onReport =
 		options.onReport ??
 		((report: Report) => {
@@ -130,13 +112,7 @@ export async function createCloudflareCodingRuntime(
 		listJobs: (repo, limit) => listJobsForRepo(harness, JOB_TASK_NAME, repo, limit),
 		cancelRepoJobs: (repo, except) =>
 			cancelJobsForRepo(harness, JOB_TASK_NAME, repo, except),
-		workspaceFactory: (workspaceOptions) =>
-			new RemoteJobWorkspace({
-				...workspaceOptions,
-				client: options.runner,
-				remoteUrl: remoteUrlForRepo(workspaceOptions.input.repo),
-			}),
-		toolExtensions: { work: workTools, review: reviewTools },
+		briefRunnerFactory: createRemoteBriefRunner,
 		runnerTransport: options.runner,
 		remoteUrlForRepo,
 	});

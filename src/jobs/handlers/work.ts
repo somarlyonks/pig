@@ -1,11 +1,6 @@
-import {
-	extractJsonObject,
-	parseWorkContent,
-	parseWorkRecord,
-} from "../../agent/contract.ts";
-import type { WorkBriefRequest } from "../../durable/runner-brief.ts";
-import { branchSlug, sanitizeCommitMessage } from "../../git-text.ts";
-import { assertAgentSucceeded } from "../agents.ts";
+import type { WorkBriefRequest, WorkBriefResult } from "../../durable/runner-brief.ts";
+import { briefIdFor } from "../brief.ts";
+import { branchSlug } from "../../git-text.ts";
 import type { CodingJobContext, JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
 import type { JobSource, WorkJobRequest, WorkTarget } from "../types.ts";
@@ -634,180 +629,24 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 				? `refs/pull/${anchor.number}/head`
 				: source.headRef;
 
-	if (context.runnerBrief) {
-		return executeWorkViaRunnerBrief({
-			context,
-			request,
-			anchor,
-			source,
-			target,
-			branch,
-			checkoutRef,
-		});
-	}
-
-	const { repoDir, baseSha } = await context.workspace.prepareCheckout({
-		ref: checkoutRef,
-		localBranch: branch,
-		depth: 30,
-	});
-
-	const prompt = buildWorkPrompt({ context, request, source, target });
-	await context.addEvent("info", "Starting Pi work");
-	const agentResult = await context.agent({
-		cwd: repoDir,
-		prompt,
-		tools: "work",
-		timeoutMs: context.settings.timeoutMs,
-		signal: context.signal,
-		onLog: (message) => void context.addEvent("debug", message),
-	});
-	assertAgentSucceeded(agentResult);
-
-	const result =
-		parseWorkContent(await context.workspace.readTextFile(".pig/result.json")) ??
-		parseWorkRecord(extractJsonObject(agentResult.finalText));
-	if (!result && !agentResult.finalText.trim()) {
-		throw new TransientJobError("Pi finished without producing a result.");
-	}
-
-	if (target !== "new" && anchor.type === "pull_request") {
-		const { data: latestPullRequest } = await context.octokit.pulls.get({
-			owner: context.repoInfo.owner,
-			repo: context.repoInfo.name,
-			pull_number: anchor.number,
-		});
-		if (latestPullRequest.state !== "open" || latestPullRequest.merged) {
-			throw new PermanentJobError("This pull request was closed or merged while PiG was working.");
-		}
-		if (latestPullRequest.head.sha !== baseSha) {
-			throw new TransientJobError(
-				"The pull request branch changed while PiG was working; retrying from the new head.",
-			);
-		}
-	}
-
-	if ((await context.workspace.headCommit()) !== baseSha) {
-		await context.workspace.resetSoftTo(baseSha);
-	}
-	await context.workspace.removePath(".pig");
-	await context.workspace.resetConfig();
-
-	let changedPaths = await context.workspace.listChangedPaths();
-	let revertedWorkflows: string[] = [];
-	if (!context.config.work.allowWorkflowChanges) {
-		const guard = await context.workspace.revertWorkflowChanges(changedPaths);
-		revertedWorkflows = guard.reverted;
-		changedPaths = await context.workspace.listChangedPaths();
-	}
-
-	const title =
-		truncateText(result?.title ?? source.title, 200).replace(/\s+/g, " ").trim() ||
-		`PiG changes for #${anchor.number}`;
-	const body = (result?.body ?? agentResult.finalText).trim().slice(0, 40_000);
-	const summary = truncateText(result?.summary ?? agentResult.finalText, 2000);
-	const commitMessage = sanitizeCommitMessage(
-		result?.commitMessage ?? (result?.title || source.title),
-		`PiG: ${source.title}`,
-	);
-	context.signal.throwIfAborted();
-	const commitAuthor =
-		changedPaths.length > 0 ? await resolveBotCommitAuthor(context) : null;
-	const commitSha =
-		changedPaths.length > 0 && commitAuthor
-			? await context.workspace.commitAll({
-					message: commitMessage,
-					name: commitAuthor.name,
-					email: commitAuthor.email,
-				})
-			: null;
-
-	const prBase =
-		target === "patch" ? source.headRef : context.repoInfo.defaultBranch;
-
-	if (!commitSha) {
-		const noChangeSummary = summary || "No changes were needed.";
-		await context.setCheckpoint({
-			status: "no_changes",
-			target,
-			branch,
-			anchorNumber: anchor.number,
-			baseRef: source.baseRef,
-			baseSha,
-			prBase,
-			summary: noChangeSummary,
-			revertedWorkflows,
-		} satisfies WorkCheckpoint);
-		return noChangesOutcome(request, branch, noChangeSummary, revertedWorkflows);
-	}
-
-	context.signal.throwIfAborted();
-	await context.workspace.pushBranch({
-		branch,
-		force: target !== "head",
-	});
-	await context.crashHooks?.afterPushBeforeCheckpoint?.({ branch, commitSha });
-
-	const pushed: WorkCheckpoint = {
-		status: "pushed",
-		target,
-		branch,
-		anchorNumber: anchor.number,
-		baseRef: source.baseRef,
-		baseSha,
-		prBase,
-		commitSha,
-		title,
-		body,
-		summary,
-		revertedWorkflows,
-	};
-	await context.setCheckpoint(pushed);
-	return finalizePushedWork(context, request, pushed);
-}
-
-async function executeWorkViaRunnerBrief(options: {
-	context: CodingJobContext;
-	request: WorkJobRequest;
-	anchor: ResolvedAnchor;
-	source: WorkSourceContext;
-	target: WorkTarget;
-	branch: string;
-	checkoutRef: string;
-}): Promise<JobOutcome> {
-	const { context, request, anchor, source, target, branch, checkoutRef } = options;
-	const runnerBrief = context.runnerBrief!;
-
-	if (target !== "new" && anchor.type === "pull_request") {
-		const { data: latestPullRequest } = await context.octokit.pulls.get({
-			owner: context.repoInfo.owner,
-			repo: context.repoInfo.name,
-			pull_number: anchor.number,
-		});
-		if (latestPullRequest.state !== "open" || latestPullRequest.merged) {
-			throw new PermanentJobError("This pull request was closed or merged while PiG was working.");
-		}
-		if (source.headSha && latestPullRequest.head.sha !== source.headSha) {
-			throw new TransientJobError(
-				"The pull request branch changed while PiG was working; retrying from the new head.",
-			);
-		}
-	}
-
+	const brief = context.brief;
 	const prompt = buildWorkPrompt({ context, request, source, target });
 	const [commitAuthor, gitToken] = await Promise.all([
 		resolveBotCommitAuthor(context),
-		runnerBrief.getGitToken(),
+		brief.getGitToken ? brief.getGitToken() : Promise.resolve(""),
 	]);
 
-	const briefId = `${context.job.id}:a${context.job.attempts}`;
-	const brief: WorkBriefRequest = {
+	// Keyed by the admitted repository string (`job.repo`), the same one the
+	// cancellation path uses: `repoInfo.fullName` is GitHub's casing, which need
+	// not match what admission stored.
+	const briefId = briefIdFor(context.job.repo, context.job.id, context.job.attempts);
+	const workBrief: WorkBriefRequest = {
 		kind: "work",
 		briefId,
 		jobId: context.job.id,
 		repo: context.repoInfo.fullName,
 		attempt: context.job.attempts,
-		remoteUrl: runnerBrief.remoteUrl,
+		remoteUrl: brief.remoteUrl,
 		gitToken,
 		checkoutRef,
 		localBranch: branch,
@@ -819,36 +658,31 @@ async function executeWorkViaRunnerBrief(options: {
 		fallbackPrTitle: source.title,
 		maxTurns: 120,
 		timeoutMs: context.settings.timeoutMs,
-		model: runnerBrief.model,
-		instructions: runnerBrief.workInstructions,
+		model: brief.model,
+		instructions: brief.workInstructions,
 		prompt,
 	};
 
-	await context.addEvent("info", "Dispatching work brief to runner");
-	const onAbort = () => {
-		void runnerBrief.cancelBrief(briefId).catch(() => undefined);
-	};
-	if (context.signal.aborted) {
-		onAbort();
-		context.signal.throwIfAborted();
-	}
-	context.signal.addEventListener("abort", onAbort, { once: true });
-
-	let briefResult;
-	try {
-		briefResult = await runnerBrief.runWorkBrief(brief, context.signal);
-	} finally {
-		context.signal.removeEventListener("abort", onAbort);
+	// Last cheap guard before an irreversible push: the brief commits and pushes on
+	// its own, so a pull request that closed, merged, or moved while this job was
+	// preparing must be caught here rather than after the commit lands.
+	if (target !== "new" && anchor.type === "pull_request") {
+		await assertPullRequestStillAtHead(context, anchor.number, source.headSha ?? null);
 	}
 
-	if (briefResult.cacheMetrics && runnerBrief.recordCacheMetrics) {
-		await runnerBrief.recordCacheMetrics(briefResult.cacheMetrics).catch(() => undefined);
+	await context.addEvent("info", "Starting Pi work");
+	// Cancellation is the transport's job: `runWorkBrief` cancels the brief when
+	// this signal aborts, and `abortPhase` covers a restarted Durable Object.
+	const briefResult: WorkBriefResult = await brief.runWorkBrief(workBrief, context.signal);
+
+	if (briefResult.cacheMetrics && brief.recordCacheMetrics) {
+		await brief.recordCacheMetrics(briefResult.cacheMetrics).catch(() => undefined);
 	}
 	if (briefResult.status === "aborted") {
 		throw new Error(briefResult.error ?? "The work brief was cancelled.");
 	}
 	if (briefResult.status !== "done") {
-		const message = briefResult.error ?? "Runner could not finish this work brief.";
+		const message = briefResult.error ?? "Pi could not finish this work request.";
 		if (briefResult.retryable) {
 			throw new TransientJobError(message);
 		}
@@ -856,32 +690,16 @@ async function executeWorkViaRunnerBrief(options: {
 	}
 
 	const result = briefResult.workResult;
-	if (!result && !briefResult.finalText.trim()) {
-		throw new TransientJobError("Pi finished without producing a result.");
-	}
 
 	if (target !== "new" && anchor.type === "pull_request") {
-		const { data: latestPullRequest } = await context.octokit.pulls.get({
-			owner: context.repoInfo.owner,
-			repo: context.repoInfo.name,
-			pull_number: anchor.number,
-		});
-		if (latestPullRequest.state !== "open" || latestPullRequest.merged) {
-			throw new PermanentJobError("This pull request was closed or merged while PiG was working.");
-		}
-		const expectedHead =
+		await assertPullRequestStillAtHead(
+			context,
+			anchor.number,
 			target === "head" && briefResult.pushed && briefResult.commitSha
 				? briefResult.commitSha
-				: briefResult.baseSha;
-		if (
-			expectedHead &&
-			latestPullRequest.head.sha !== expectedHead &&
-			latestPullRequest.head.sha !== briefResult.baseSha
-		) {
-			throw new TransientJobError(
-				"The pull request branch changed while PiG was working; retrying from the new head.",
-			);
-		}
+				: briefResult.baseSha,
+			briefResult.baseSha,
+		);
 	}
 
 	const title =
@@ -889,8 +707,7 @@ async function executeWorkViaRunnerBrief(options: {
 		`PiG changes for #${anchor.number}`;
 	const body = (result?.body ?? briefResult.finalText).trim().slice(0, 40_000);
 	const summary = truncateText(result?.summary ?? briefResult.finalText, 2000);
-	const prBase =
-		target === "patch" ? source.headRef : context.repoInfo.defaultBranch;
+	const prBase = target === "patch" ? source.headRef : context.repoInfo.defaultBranch;
 
 	if (!briefResult.commitSha || !briefResult.pushed) {
 		const noChangeSummary = summary || "No changes were needed.";
@@ -928,4 +745,32 @@ async function executeWorkViaRunnerBrief(options: {
 	};
 	await context.setCheckpoint(pushed);
 	return finalizePushedWork(context, request, pushed);
+}
+
+/**
+ * Rejects an attempt whose pull request moved under it. `acceptedHead` allows
+ * the commit this attempt just pushed; `originalHead` allows an untouched base.
+ */
+async function assertPullRequestStillAtHead(
+	context: CodingJobContext,
+	pullNumber: number,
+	acceptedHead: string | null,
+	originalHead?: string,
+): Promise<void> {
+	context.signal.throwIfAborted();
+	const { data } = await context.octokit.pulls.get({
+		owner: context.repoInfo.owner,
+		repo: context.repoInfo.name,
+		pull_number: pullNumber,
+	});
+	if (data.state !== "open" || data.merged) {
+		throw new PermanentJobError("This pull request was closed or merged while PiG was working.");
+	}
+	if (acceptedHead === null) return;
+	const allowed = new Set([acceptedHead, ...(originalHead ? [originalHead] : [])]);
+	if (!allowed.has(data.head.sha)) {
+		throw new TransientJobError(
+			"The pull request branch changed while PiG was working; retrying from the new head.",
+		);
+	}
 }

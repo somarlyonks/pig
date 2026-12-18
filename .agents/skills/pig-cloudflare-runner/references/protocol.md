@@ -1,60 +1,60 @@
 # Runner protocol
 
-All routes are `POST` except `GET /healthz`. Auth: `Authorization: Bearer $PIG_RUNNER_TOKEN`.
-Bodies are JSON. Paths are relative to the job checkout and must stay inside it.
+The runner dials the Worker; the Worker never dials the runner. There is no
+listening port, so there is no `/healthz`, no inbound route, and no HTTP poll
+loop.
 
-## Create/reuse workspace
+Auth on every request: `Authorization: Bearer $PIG_RUNNER_TOKEN`.
 
-`POST /workspaces`
+## Connect
 
-```json
-{
-  "jobId": "<repoHex>-<taskId>",
-  "repo": "owner/name",
-  "ref": "main",
-  "localBranch": "pig/…",
-  "detached": false,
-  "depth": 30,
-  "attempt": 1,
-  "token": "<github installation token>",
-  "remoteUrl": "https://github.com/owner/name.git"
-}
-```
+`GET /api/runner/connect?repo=owner/name` with a WebSocket upgrade. The Worker
+routes the socket to that repository's Durable Object, which keeps one
+Hibernating WebSocket per repository (`ctx.acceptWebSocket(server, ["runner"])`,
+plus `setWebSocketAutoResponse("ping", "pong")` so an idle DO costs nothing).
 
-Response:
+## Calls pushed to the runner
+
+The DO pushes JSON frames:
 
 ```json
-{ "workspaceId": "<id>", "repoPath": "/data/runner/<id>/repo", "baseSha": "<sha>" }
+{ "type": "call", "call": { "id": "<callId>", "operation": "run-brief", "args": { } } }
 ```
 
-Reuses when marker `attempt`, `ref`, `localBranch` match and `.git` exists. Otherwise removes and re-clones. Marker includes `remoteUrl` for later push.
+Two operations exist:
 
-## Operations
-
-| Route | Body | Response |
+| Operation | `args` | Result |
 |---|---|---|
-| `/workspaces/:id/read` | `{path}` | `{content: string \| null}` (max 512 KiB) |
-| `/workspaces/:id/write` | `{path, content}` | `{ok: true}`; creates parent dirs |
-| `/workspaces/:id/edit` | `{path, edits:[{oldText,newText}]}` | `{ok:true}`; each oldText must occur exactly once |
-| `/workspaces/:id/list` | `{path?}` | `{entries:[{name,kind}]}`; `.` = checkout root |
-| `/workspaces/:id/grep` | `{pattern, path?, glob?, ignoreCase?, literal?, limit?}` | `{output, matches, truncated}`; read-only, bounded, `.git`-excluded |
-| `/workspaces/:id/find` | `{pattern?, path?, limit?}` | `{files, truncated}`; read-only, bounded, `.git`-excluded |
-| `/workspaces/:id/bash` | `{command, timeout?}` | `{output, exitCode, truncated}` |
-| `/workspaces/:id/head` | `{}` | `{sha}` |
-| `/workspaces/:id/changed` | `{}` | `{paths}` |
-| `/workspaces/:id/revert-workflows` | `{paths}` | `{reverted}` |
-| `/workspaces/:id/commit` | `{message,name,email}` | `{sha: string \| null}` |
-| `/workspaces/:id/push` | `{branch,force,token}` | `{ok:true}`; uses marker `remoteUrl` |
-| `/workspaces/:id/reset-config` | `{repo}` | `{ok:true}` |
-| `/workspaces/:id/reset-soft` | `{sha}` | `{ok:true}` |
-| `/workspaces/:id/remove` | `{path}` | `{ok:true}` |
-| `/workspaces/:id/cleanup` | `{}` | `{ok:true}`; removes the whole workspace |
+| `run-brief` | a `WorkBriefRequest` or `ReviewBriefRequest` (`src/durable/runner-brief.ts`) | the matching `*BriefResult` |
+| `cancel-brief` | `{ "briefId": "<repo-key>-<jobId>:a<attempt>" }` | `{ "cancelled": boolean }` |
 
-## Remote tools
+Any other operation is rejected; the runner reports the error instead of
+executing it.
 
-`AgentWorkspaceDoc` (conversation scope) stores `{workspaceId}`. Each tool reads it with `api.snapshot(AgentWorkspaceDoc, api.conversationId, context)`.
+## Complete
 
-- Work tools: `read`, `list`, `grep`, `find`, `write`, `edit`, `bash`.
-- Review tools: `read`, `list`, `grep`, `find`, `write`; `write` only `.pig/review.json`.
-- Bash runs in the checkout with `buildShellEnvironment()`; no GitHub/model/App secrets.
-- Tool results are text; bash nonzero is an error result with output and exit code.
+`POST /api/runner/complete` with `{ repo, callId, result, error }`. The Worker
+routes by `repo` to the repository's Durable Object, which settles the waiting
+brief. The runner retries only this report, for as long as the attempt is still
+willing to wait: the work already happened, so a lost report must never re-run it.
+
+## Brief ids
+
+A brief id is `<hex of owner/name>-<taskId>:a<attempt>` (`briefIdFor` in
+`src/jobs/brief.ts`). The repository is part of the key because one runner serves
+several repositories while a task id only counts up inside one repository's
+Durable Object: without it, two repositories would share an in-flight entry, a
+cached outcome, and a checkout directory.
+
+## Delivery guarantees
+
+A call is recorded in the Durable Object's queue (`RunnerCallQueueDoc`) before
+hand-off, with a `deliveredAt` stamp written before the socket send. A call that
+was handed out is never dispatched again; an instance that inherits one drops it
+and logs the unknown outcome.
+
+## Model proxy
+
+`POST /api/runner/model-proxy/<provider>/*`, authenticated with the same token.
+The Worker injects the real upstream provider or gateway credential and streams
+the response back, so the runner holds no model provider keys.

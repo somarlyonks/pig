@@ -79,8 +79,9 @@ For console lifecycle work also verify stopped inventory, pause/resume persisten
 PiG is a job service on this runtime. Its product contract is [ARCHITECTURE.md](../../../ARCHITECTURE.md) and its invariants are in [AGENTS.md](../../../AGENTS.md).
 
 - `src/durable/admission.ts` — atomic delivery, command, repository, and job-task admission; keys `d:<deliveryId>`, `c:<idempotencyKey>`, `<repo>`, `<taskId>`. All writes land in one commit before the webhook returns `202`.
-- `src/durable/job-task.ts` — `pig.job`: repository chain (`waiting` on `previousTaskId`, `allSettled`), preparation, agent run, retry, abort. `src/durable/orchestration-task.ts` is the control-only path for Cloudflare no-runner mode.
+- `src/durable/job-task.ts` — `pig.job`: repository chain (`waiting` on `previousTaskId`, `allSettled`), preparation, one coding brief, retry, abort. `src/durable/orchestration-task.ts` is the control-only path for Cloudflare no-runner mode.
+- `src/jobs/brief.ts` — the single coding execution port (`BriefRunner`) plus the host options that build it. `src/durable/local-brief.ts` runs a brief as one in-process conversation; `src/durable/remote-brief.ts` forwards it to the runner. Handlers only see the port.
 - `src/durable/docs.ts` — session-family `JobDoc`, `DeliveryDoc`, `CommandDoc`, `RepoDoc`; job and repo docs checkpoint every 50 deltas, small docs never.
-- `src/durable/agent.ts` — one conversation per attempt; `JobDoc` stores `conversationId`/`conversationAttempt`; `requestId` is `job:<taskId>:<attempt>`; submission uses `whenBusy: "reject"`.
+- `src/durable/agent.ts` — runs one brief's conversation per attempt (used by the in-process brief runner); `JobDoc` stores `conversationId`/`conversationAttempt`; `requestId` is `job:<taskId>:<attempt>`; submission uses `whenBusy: "reject"`.
 - `src/durable/alarm.ts` — projects `harness.wake()`, sleeping `until`, and pending/running recovery onto one Durable Object alarm; alarms are at-least-once.
 - Run `npm run check` (typecheck + Cloudflare typecheck + tests); see the `pig-testing-debugging` skill for harnesses and known pitfalls.

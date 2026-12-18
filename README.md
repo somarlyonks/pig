@@ -223,9 +223,11 @@ openssl pkcs8 -topk8 -inform PEM -outform PEM -nocrypt -in github-app.pem -out g
 
 ### Full mode setup
 
-Start a runner somewhere with Git, a persistent workspace volume, and outbound access to GitHub and your Worker:
+A runner is a trusted execution host with Git, a persistent workspace volume, and outbound access to GitHub and your Worker. It opens no port and needs no tunnel: it connects to PiG over one WebSocket per repository, executes a pushed brief, and posts the result back. Nothing can connect to the machine, so there is no endpoint to scan or brute-force.
 
 ```bash
+PIG_RUNNER_URL=https://pig.example.com \
+PIG_RUNNER_REPOS=owner/name \
 PIG_RUNNER_TOKEN="a-long-random-token" \
 PIG_RUNNER_WORKSPACE_ROOT="./data/runner" \
 npm run runner
@@ -235,33 +237,21 @@ Or from the built image:
 
 ```bash
 docker run -d --name pig-runner \
-  -p 8790:8790 \
+  -e PIG_RUNNER_URL=https://pig.example.com \
+  -e PIG_RUNNER_REPOS=owner/name \
   -e PIG_RUNNER_TOKEN="a-long-random-token" \
   -e PIG_RUNNER_WORKSPACE_ROOT=/data/runner \
   -v pig-runner:/data/runner \
   pig-github-app node dist/runner/main.js
 ```
 
-That is the **inbound** transport: the runner listens and PiG calls it, so it needs a reachable HTTPS endpoint.
-
-The alternative is an **outbound** runner, which opens no port at all and needs no tunnel: it polls PiG, executes the operation, and posts the result back. Nothing can connect to the machine, so there is no endpoint to scan or brute-force.
-
-```bash
-PIG_RUNNER_TRANSPORT=outbound \
-PIG_RUNNER_URL=https://pig.example.com \
-PIG_RUNNER_REPOS=owner/name \
-PIG_RUNNER_TOKEN="a-long-random-token" \
-npm run runner
-```
-
-The transport is declared, never negotiated: set `PIG_RUNNER_TRANSPORT` on the Worker too, because a Durable Object has no address of its own, so the Worker is what routes each poll to the repository's Durable Object.
+`PIG_RUNNER_REPOS` names every repository this runner serves; the Worker must expose the same `PIG_RUNNER_TOKEN` secret, and only that secret decides whether the Cloudflare host runs in full mode or orchestration-only mode.
 
 On macOS the runner can live under launchd, so it starts at login and restarts after a crash. Keep the token in a `600` environment file rather than in the plist:
 
 ```sh
 # ~/pig-runner/runner.env   (chmod 600)
 export PATH="$HOME/.nvm/versions/node/v24.22.0/bin:/opt/homebrew/bin:/usr/bin:/bin"
-export PIG_RUNNER_TRANSPORT=outbound
 export PIG_RUNNER_URL=https://pig.example.com
 export PIG_RUNNER_REPOS=owner/name
 export PIG_RUNNER_WORKSPACE_ROOT="$HOME/pig-runner/workspaces"
@@ -295,16 +285,15 @@ npx wrangler secret put PIG_GITHUB_PRIVATE_KEY   # paste the PEM, newlines escap
 npx wrangler secret put PIG_WEBHOOK_SECRET
 npx wrangler secret put PIG_ADMIN_TOKEN          # optional
 npx wrangler secret put PIG_RUNNER_TOKEN         # same value as the runner
-npx wrangler secret put PIG_RUNNER_URL           # https://runner.example
 npx wrangler secret put ANTHROPIC_API_KEY        # or another provider key
 # Optional: set PIG_MODEL / PIG_THINKING as Worker variables or secrets,
 # or PIG_MODEL_GATEWAY to route models through an OpenAI-compatible endpoint.
 npm run cf:deploy
 ```
 
-Point the GitHub App webhook at `https://<worker-host>/api/github/webhooks`. Worker vars live in `wrangler.jsonc` (`PIG_APP_SLUG`, `PIG_TABLE_PREFIX`, `PIG_ALLOWED_ACTORS`, `PIG_RUNNER_TRANSPORT`, `PIG_MODEL`); keep the prefix stable. **A deploy deletes every var that is not in that block**, so keep it complete — `scripts/deploy-model-gateway.sh` refuses to deploy when one of them is missing. Secrets are never deleted by a deploy.
+Point the GitHub App webhook at `https://<worker-host>/api/github/webhooks`. Worker vars live in `wrangler.jsonc` (`PIG_APP_SLUG`, `PIG_TABLE_PREFIX`, `PIG_ALLOWED_ACTORS`, `PIG_MODEL`); keep the prefix stable. **A deploy deletes every var that is not in that block**, so keep it complete — `scripts/deploy-model-gateway.sh` refuses to deploy when one of them is missing. Secrets are never deleted by a deploy.
 
-For local Worker development, put the same values in `.dev.vars` (ignored by Git), then run `npm run cf:dev`. For a local full-mode test, run the runner on `127.0.0.1:8790` and set `PIG_RUNNER_URL=http://127.0.0.1:8790` in `.dev.vars`.
+For local Worker development, put the same values in `.dev.vars` (ignored by Git), then run `npm run cf:dev`. For a local full-mode test, run the runner with `PIG_RUNNER_URL=http://127.0.0.1:8787` and set `PIG_RUNNER_TOKEN` in `.dev.vars`.
 
 The Durable Object copies common provider keys from Worker secrets into the isolate before creating models. Add more provider secrets to the copy list in `src/cloudflare/repo-do.ts` if your provider is not covered.
 
@@ -318,7 +307,7 @@ GET /api/jobs?repo=owner/name&dispatchKey=<key>
 
 `repo` is required even for the dispatch-key lookup: the Worker cannot find the Durable Object that holds the record without it.
 
-A Worker without `PIG_RUNNER_URL` and `PIG_RUNNER_TOKEN` runs as an orchestration host: control commands work and a natural-language mention is classified and answered by a model, while a work or review command becomes a notice job that explains it needs a coding execution backend. Such a downgraded command stays resolvable by its dispatch key.
+A Worker without `PIG_RUNNER_TOKEN` runs as an orchestration host: control commands work and a natural-language mention is classified and answered by a model, while a work or review command becomes a notice job that explains it needs a coding execution backend. Such a downgraded command stays resolvable by its dispatch key.
 
 Limitations:
 
@@ -525,10 +514,10 @@ Layout:
 
 ```
 src/
-  durable/      pi-durable app: Harness, job/orchestration tasks, admission, docs, models, tools, remote workspace/tools
+  durable/      pi-durable app: Harness, job/orchestration tasks, admission, docs, models, brief runners (local/remote)
   cloudflare/   Worker + per-repository Durable Object host, alarms, WebCrypto webhook verification
   runner/       trusted remote coding runner for Cloudflare full mode
-  jobs/         GitHub job handlers (work, review, control) and contracts
+  jobs/         GitHub job handlers (work, review, control), the brief port, and contracts
   github/       App auth, repository metadata, .pig.yml loading
   webhooks/     signature verification, command parsing, webhook planning, repository extraction
   diff.ts       unified diff indexing and inline-line validation

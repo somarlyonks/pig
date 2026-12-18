@@ -32,6 +32,7 @@ import {
 import { WorkTools, ReviewTools } from "../src/durable/tools.ts";
 import { resolveBotCommitAuthor } from "../src/jobs/handlers/work.ts";
 import type { JobRequest } from "../src/jobs/types.ts";
+import { createLocalBriefRunner } from "../src/durable/local-brief.ts";
 import { createLocalWorkspace } from "../src/durable/local-workspace.ts";
 import type { Logger } from "../src/logger.ts";
 
@@ -427,6 +428,7 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 					: {}),
 			}),
 		toolExtensions: { work: WorkTools, review: ReviewTools },
+		briefRunnerFactory: createLocalBriefRunner,
 	});
 	registry.install({ name: "pig.jobs", tasks: [jobTask] });
 	harness.resume();

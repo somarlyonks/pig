@@ -133,7 +133,7 @@ validate_env_file() {
 		esac
 	done <"$ENV_FILE"
 
-	local token workspace_root transport url repos
+	local token workspace_root url repos
 	token="$(read_env_value "$ENV_FILE" "PIG_RUNNER_TOKEN" || true)"
 	[ -n "$token" ] || fail "PIG_RUNNER_TOKEN is empty in $ENV_FILE"
 
@@ -142,24 +142,12 @@ validate_env_file() {
 		fail "PIG_RUNNER_WORKSPACE_ROOT in $ENV_FILE must be omitted or under /data/ (got: $workspace_root)"
 	fi
 
+	# The runner only connects out, so both the Worker URL and the repository
+	# list are always required.
 	url="$(read_env_value "$ENV_FILE" "PIG_RUNNER_URL" || true)"
-	transport="$(read_env_value "$ENV_FILE" "PIG_RUNNER_TRANSPORT" || true)"
-	transport="$(printf '%s' "$transport" | tr '[:upper:]' '[:lower:]')"
-	if [ -z "$transport" ]; then
-		if [ -n "$url" ]; then
-			transport="outbound"
-		else
-			transport="inbound"
-		fi
-	fi
-
-	if [ "$transport" = "outbound" ]; then
-		[ -n "$url" ] || fail "PIG_RUNNER_URL is required for outbound mode in $ENV_FILE"
-		repos="$(read_env_value "$ENV_FILE" "PIG_RUNNER_REPOS" || true)"
-		[ -n "$repos" ] || fail "PIG_RUNNER_REPOS is required for outbound mode in $ENV_FILE"
-	elif [ "$transport" != "inbound" ]; then
-		fail "PIG_RUNNER_TRANSPORT must be 'outbound' or 'inbound' (got: $transport)"
-	fi
+	[ -n "$url" ] || fail "PIG_RUNNER_URL is required in $ENV_FILE"
+	repos="$(read_env_value "$ENV_FILE" "PIG_RUNNER_REPOS" || true)"
+	[ -n "$repos" ] || fail "PIG_RUNNER_REPOS is required in $ENV_FILE"
 }
 
 ensure_volume() {
@@ -188,18 +176,8 @@ build_run_args() {
 		--env-file "$ENV_FILE"
 	)
 
-	local url transport port
-	url="$(read_env_value "$ENV_FILE" "PIG_RUNNER_URL" || true)"
-	transport="$(read_env_value "$ENV_FILE" "PIG_RUNNER_TRANSPORT" || true)"
-	transport="$(printf '%s' "$transport" | tr '[:upper:]' '[:lower:]')"
-	if [ -z "$transport" ] && [ -z "$url" ]; then
-		transport="inbound"
-	fi
-	if [ "$transport" = "inbound" ]; then
-		port="$(read_env_value "$ENV_FILE" "PIG_RUNNER_PORT" || true)"
-		port="${port:-8790}"
-		RUN_ARGS+=(--publish "127.0.0.1:${port}:${port}")
-	fi
+	# The runner opens no port: it connects to the Worker over a WebSocket, so no
+	# publish rule is needed and nothing on the host has to be reachable.
 }
 
 cmd_init_env() {
@@ -213,7 +191,7 @@ cmd_init_env() {
 		{
 			printf '# Extracted from .env by scripts/runner-container.sh init-env\n'
 			printf '# Keep ONLY PIG_RUNNER_* settings here.\n'
-			grep -E '^[[:space:]]*(export[[:space:]]+)?PIG_RUNNER_(TRANSPORT|URL|REPOS|TOKEN|PORT)=' "$REPO_ROOT/.env" \
+			grep -E '^[[:space:]]*(export[[:space:]]+)?PIG_RUNNER_(URL|REPOS|TOKEN|WORKSPACE_ROOT|MAX_BRIEFS)=' "$REPO_ROOT/.env" \
 				| sed -E 's/^[[:space:]]*export[[:space:]]+//' || true
 		} >"$ENV_FILE"
 		if ! grep -q '^PIG_RUNNER_TOKEN=' "$ENV_FILE"; then

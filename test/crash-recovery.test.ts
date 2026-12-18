@@ -9,7 +9,10 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/provid
 import { MemoryStorage, type TaskId } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../src/config.ts";
 import { runGit } from "../src/git.ts";
+import { createLocalBriefRunner } from "../src/durable/local-brief.ts";
 import { createLocalWorkspace } from "../src/durable/local-workspace.ts";
+import type { BriefRunnerOptions } from "../src/jobs/brief.ts";
+import type { JobWorkspace } from "../src/durable/workspace.ts";
 import {
 	RunnerBridge,
 	staleCall,
@@ -36,6 +39,54 @@ function silentLogger(): Logger {
 		child: () => logger,
 	};
 	return logger;
+}
+
+/** Only the fields a `LocalBriefRunner` reads; the agent loop is substituted. */
+function localBriefOptions(options: {
+	workspace: JobWorkspace;
+	remoteUrl: string;
+	jobId: string;
+	taskId: TaskId;
+	attempt: number;
+	octokit?: Octokit;
+	repoInfo?: BriefRunnerOptions["repoInfo"];
+}): BriefRunnerOptions {
+	return {
+		logger: silentLogger(),
+		harness: {} as never,
+		octokit: options.octokit ?? ({} as Octokit),
+		repoInfo: options.repoInfo ?? {
+			owner: "acme",
+			name: "app",
+			fullName: "acme/app",
+			defaultBranch: "main",
+			archived: false,
+		},
+		jobId: options.jobId,
+		taskId: options.taskId,
+		attempt: options.attempt,
+		model: {
+			provider: "faux",
+			id: "faux-1",
+			name: "Faux",
+			api: "openai-completions",
+			baseUrl: "https://faux.invalid",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 4096,
+		},
+		thinking: null,
+		instructions: { work: "Work", review: "Review" },
+		toolExtensions: { work: {} as never, review: {} as never },
+		workspace: options.workspace,
+		context: {} as never,
+		remoteUrl: options.remoteUrl,
+		getGitToken: async () => "fake-token",
+		addEvent: async () => {},
+		recordCacheMetrics: async () => {},
+	};
 }
 
 async function createLocalBareRepo(): Promise<{
@@ -172,22 +223,30 @@ test("work job recovers cleanly from a crash between pushBranch and checkpoint c
 				listJobs: async () => [],
 				addEvent: async () => {},
 				now: () => Date.now(),
-				workspace,
 				settings: { model: null, thinking: null, timeoutMs: 30_000 },
-				agent: async (options) => {
-					writeFileSync(join(options.cwd, "hello.txt"), `hello attempt ${attempt}\n`, "utf8");
-					return {
-						status: "done",
-						finalText: JSON.stringify({
-							title: "Update hello.txt",
-							body: "Updated greeting",
-							summary: "Updated hello.txt",
-							commitMessage: "Update hello.txt",
-						}),
-						error: null,
-						retryable: false,
-					};
-				},
+				brief: createLocalBriefRunner({
+					...localBriefOptions({
+						workspace,
+						remoteUrl: repo.bare,
+						jobId: job.id,
+						taskId: 55 as TaskId,
+						attempt,
+					}),
+					runAgent: async (agentOptions) => {
+						writeFileSync(join(agentOptions.cwd, "hello.txt"), `hello attempt ${attempt}\n`, "utf8");
+						return {
+							status: "done",
+							finalText: JSON.stringify({
+								title: "Update hello.txt",
+								body: "Updated greeting",
+								summary: "Updated hello.txt",
+								commit_message: "Update hello.txt",
+							}),
+							error: null,
+							retryable: false,
+						};
+					},
+				}),
 				crashHooks: {
 					afterPushBeforeCheckpoint: () => {
 						if (!pushCrashed) {
@@ -251,12 +310,13 @@ test("review job recovers from crash between createReview and checkpoint without
 						draft: false,
 						user: { login: "alice" },
 						head: { sha: repo.headSha, ref: "feat" },
-						base: { ref: "main" },
+						base: { ref: "main", sha: repo.headSha },
 					},
 				}),
 				listFiles: async () => ({
 					data: [{ filename: "hello.txt", status: "modified", additions: 1, deletions: 1 }],
 				}),
+				listCommits: async () => ({ data: [] }),
 				listReviews: async () => ({ data: postedReviews }),
 				createReview: async (params: { commit_id: string; event: string }) => {
 					const created = {
@@ -325,29 +385,45 @@ test("review job recovers from crash between createReview and checkpoint without
 				listJobs: async () => [],
 				addEvent: async () => {},
 				now: () => Date.now(),
-				workspace: createLocalWorkspace({
-					config: { workspaceRoot: wsRoot } as AppConfig,
-					taskId: 88 as TaskId,
-					attempt,
-					input: {
-						installationId: 1,
-						repo: "acme/app",
-						idempotencyKey: "review-88",
-						request,
-						previousTaskId: null,
-						maxAttempts: 3,
-						createdAt,
-					},
-					signal,
-					getGitToken: async () => "fake-token",
-					remoteUrlForRepo: () => repo.bare,
-				}),
 				settings: { model: null, thinking: null, timeoutMs: 30_000 },
-				agent: async () => ({
-					status: "done",
-					finalText: JSON.stringify({ summary: "Looks good", verdict: "comment", findings: [] }),
-					error: null,
-					retryable: false,
+				brief: createLocalBriefRunner({
+					...localBriefOptions({
+						workspace: createLocalWorkspace({
+							config: { workspaceRoot: wsRoot } as AppConfig,
+							taskId: 88 as TaskId,
+							attempt,
+							input: {
+								installationId: 1,
+								repo: "acme/app",
+								idempotencyKey: "review-88",
+								request,
+								previousTaskId: null,
+								maxAttempts: 3,
+								createdAt,
+							},
+							signal,
+							getGitToken: async () => "fake-token",
+							remoteUrlForRepo: () => repo.bare,
+						}),
+						remoteUrl: repo.bare,
+						jobId: "88",
+						taskId: 88 as TaskId,
+						attempt,
+						octokit,
+						repoInfo: {
+							owner: "acme",
+							name: "app",
+							fullName: "acme/app",
+							defaultBranch: "main",
+							archived: false,
+						},
+					}),
+					runAgent: async () => ({
+						status: "done",
+						finalText: JSON.stringify({ summary: "Looks good", verdict: "comment", findings: [] }),
+						error: null,
+						retryable: false,
+					}),
 				}),
 				crashHooks: {
 					afterReviewBeforeCheckpoint: () => {
@@ -467,7 +543,6 @@ test("outbound runner crash after claim never dispatches the delivered call agai
 			stored = {
 				callId: call.id,
 				operation: call.operation,
-				workspaceId: call.workspaceId,
 				args: call.args as never,
 				createdAt: 1_700_000_000_000,
 				deliveredAt: null,
@@ -489,16 +564,16 @@ test("outbound runner crash after claim never dispatches the delivered call agai
 		},
 	});
 
-	const pending = bridge.call("push", { branch: "pig/1" }, "ws-1");
+	const pending = bridge.call("run-brief", { briefId: "job-1:a1" });
 	// Prevent unhandled rejection when the simulated DO drops the waiter.
 	pending.catch(() => {});
 
-	await assert.rejects(() => bridge.poll(), /simulated DO crash/);
+	await assert.rejects(() => bridge.claimNextCall(), /simulated DO crash/);
 
 	// The durable slot recorded deliveredAt before the crash:
 	assert.deepEqual(staleCall(stored), {
 		callId: stored!.callId,
-		operation: "push",
+		operation: "run-brief",
 		delivered: true,
 	});
 	// A second poll MUST NOT re-dispatch the already-delivered call.

@@ -4,12 +4,7 @@ import {
 	RunnerBriefRuntime,
 	type RunnerBriefExecutorHandle,
 } from "./brief-runtime.ts";
-import {
-	RunnerError,
-	createWorkspace,
-	executeOperation,
-	type RunnerConfig,
-} from "./operations.ts";
+import { RunnerError } from "./errors.ts";
 
 export interface RunnerSocket {
 	readonly readyState: number;
@@ -45,7 +40,6 @@ interface RunnerCall {
 	id: string;
 	repo: string;
 	operation: string;
-	workspaceId?: string;
 	args: Record<string, unknown>;
 }
 
@@ -148,12 +142,10 @@ function parseCallEnvelope(text: string, repo: string): RunnerCall | null {
 			typeof record.args === "object" && record.args !== null && !Array.isArray(record.args)
 				? (record.args as Record<string, unknown>)
 				: {},
-		...(typeof record.workspaceId === "string" ? { workspaceId: record.workspaceId } : {}),
 	};
 }
 
 async function executeCall(
-	config: RunnerConfig,
 	call: RunnerCall,
 	getBriefRuntime: () => Promise<RunnerBriefExecutorHandle>,
 ): Promise<unknown> {
@@ -167,13 +159,7 @@ async function executeCall(
 		if (!briefId) throw new RunnerError(400, "briefId is required");
 		return runtime.cancelBrief(briefId);
 	}
-	if (call.operation === "create-workspace") {
-		return createWorkspace(config, call.args);
-	}
-	if (!call.workspaceId) {
-		throw new RunnerError(400, `Operation ${call.operation} needs a workspace`);
-	}
-	return executeOperation(config, call.workspaceId, call.operation, call.args);
+	throw new RunnerError(400, `Unsupported runner operation: ${call.operation}`);
 }
 
 /**
@@ -188,10 +174,6 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 	const pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
 	const pongTimeoutMs = options.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
 	const baseUrl = options.pigUrl.replace(/\/+$/, "");
-	const config: RunnerConfig = {
-		workspaceRoot: options.workspaceRoot,
-		...(options.remoteUrlForRepo ? { remoteUrlForRepo: options.remoteUrlForRepo } : {}),
-	};
 	const ownedBriefState: { runtime: RunnerBriefExecutorHandle | null } = { runtime: null };
 	let openingBriefRuntime: Promise<RunnerBriefExecutorHandle> | null = null;
 	const getBriefRuntime = async (): Promise<RunnerBriefExecutorHandle> => {
@@ -232,13 +214,12 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 		let result: unknown = null;
 		let error: string | null = null;
 		try {
-			result = await executeCall(config, call, getBriefRuntime);
+			result = await executeCall(call, getBriefRuntime);
 		} catch (caught) {
 			error = describe(caught);
 			options.logger.warn("Runner operation failed", {
 				repo: call.repo,
 				operation: call.operation,
-				workspaceId: call.workspaceId,
 				error,
 			});
 		}

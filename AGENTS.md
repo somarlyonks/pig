@@ -29,7 +29,7 @@ Tests use `node --test` with Node's TypeScript type stripping. Import source fil
 - `src/ilink/` — WeChat iLink Bot protocol client, message normalization/chunking, WebCrypto HMAC signing, dual-mode outbound delivery (`RelaySender` + zero-port `OutboxBridge`), cross-channel GitHub tools (`github-tools.ts`), durable `ilink.turn` runtime, edge/DO/R2 HTTP handlers, and stateless cloud relay + AES-128-ECB media crypto + QR login CLI (`src/ilink/relay/`).
 - `src/dispatch/` — idempotent dispatch planning, capability declarations, and admission glue (used by `/api/dispatch` and WeChat → GitHub tools).
 - `src/runner/` — trusted remote coding runner for Cloudflare full mode.
-- `src/jobs/` — GitHub job handlers (work/review/control), contracts, errors.
+- `src/jobs/` — GitHub job handlers (work/review/control), the single coding execution port (`src/jobs/brief.ts`), contracts, errors.
 - `src/github/` — App clients, repository metadata, `.pig.yml` loading.
 - `src/git.ts` — host Git operations, askpass lifecycle, workflow guard, config reset.
 - `src/diff.ts` — pure helpers with unit tests.
@@ -59,6 +59,8 @@ Keep skills in sync when architecture, deployment, or debugging knowledge change
 - One process or Durable Object owns one `pi-durable` storage. Do not open the same database from multiple app processes.
 - Persist checkpoints for irreversible steps: the pushed commit before PR finalization and the review URL after posting a review.
 - Agent conversations are owned by their job task, one per attempt. Reuse the stored conversation and request ID when resuming the same attempt.
+- Work and review handlers build one brief and call `context.brief`; only a host's `BriefRunner` (`src/durable/local-brief.ts`, `src/durable/remote-brief.ts`) executes it. Never re-add a second handler path that runs an agent or touches a workspace directly.
+- Post-agent work rules — result parsing, `.pig` stripping, workflow revert, commit message, force policy, stale-head retry — live in `src/jobs/work-artifact.ts` and run over a `WorkArtifactWorkspace`. Both hosts use it; do not duplicate them per host.
 - Do not pass `PIG_*`, `GITHUB_*`, `GH_*`, model provider keys, or unrelated host secrets to agent shell commands. Use `buildShellEnvironment` and `createBashTool({ prepare })`.
 - Review conversations get no host shell and may write only `.pig/review.json` through `ReviewTools` (or submit via `submit_review`). Review shell access is permitted ONLY when isolated inside a per-brief offline, read-only microVM sandbox (`src/runner/sandbox.ts`: `--network none`, `--read-only`, `--cap-drop ALL`, `:ro` bind mount, zero secrets).
 - Host Git operations must not run repo hooks or credential helpers; use the existing `runGit` path and reset local config after agent work. Never construct a push URL with a token in it.
@@ -72,7 +74,7 @@ Keep skills in sync when architecture, deployment, or debugging knowledge change
 - An operator console is a separate application with its own storage and never shares a database with a worker. Registration requires an explicit one-time enrollment token; reachability never registers a worker. The console knows workers only through their capability declaration.
 - The console's natural-language layer only produces proposals: it has no dispatch path, it drops proposals the worker would reject, and a person still confirms before anything is sent.
 - The Cloudflare orchestration path must not execute coding tasks. It may call a model (a model call is one HTTPS request) so it can resolve a natural-language mention and answer it, but it must not use the local Node workspace, `git.ts`, or `NodeExecutionEnv`. Work and review still require an execution host.
-- The Cloudflare full mode uses the same `pig.job` task; coding (`work`) and `review` jobs dispatch structured briefs to the runner's embedded `pi-durable` runtime (never a local `ExecutionEnv` inside the Worker), while the Durable Object remains the sole authority for GitHub credentials, orchestration, commit-split planning, review synthesis, verification, and publishing.
+- The Cloudflare full mode uses the same `pig.job` task; coding (`work`) and `review` jobs dispatch structured briefs to the runner's embedded `pi-durable` runtime (never a local `ExecutionEnv` inside the Worker), while the Durable Object remains the sole authority for GitHub credentials, orchestration, verification, and publishing.
 - Runner model requests must proxy through the Worker's authenticated `/api/runner/model-proxy/<provider>/*` endpoint; never pass model provider keys, the App private key, or admin secrets to the runner or its shell.
 - Map `harness.wake()` and stored task deadlines to the Durable Object alarm. Alarms are at-least-once; keep admission and task phases idempotent.
 - One Durable Object owns one repository storage. Do not open the same DO SQLite from another process.
@@ -81,7 +83,7 @@ Keep skills in sync when architecture, deployment, or debugging knowledge change
 - `src/cloudflare/` must never import `src/ilink/relay/` (Node-only HTTP server, `media-crypto.ts`, CLIs). Verify with `npm run cf:dry-run`.
 - WeChat → GitHub tools (`src/ilink/github-tools.ts`) must pass deterministic dispatch keys (`ilink:<taskId>:<callId>`) and the operator-configured actor login to `RepoDurableObject`; `RepoDurableObject` remains the sole authority for GitHub credentials and permission checks.
 - Remote workspace IDs must include the repository and task ID; never key runner checkouts by task ID alone across repositories.
-- The runner transport is declared, never negotiated: `inbound` listens and is called; `outbound` opens no port and connects to the Worker, which routes calls to the repository's Durable Object. Both transports must share one operation and brief implementation (`src/runner/operations.ts`, `src/runner/brief-runtime.ts`).
+- The runner only calls the Worker; the Worker never dials it. One Hibernating WebSocket per repository carries briefs and cancellations, and `POST /api/runner/complete` returns results. Do not add an inbound transport or an HTTP poll loop back; `PIG_RUNNER_TOKEN` on the Worker is the only full-mode switch.
 - The runner authenticates with `PIG_RUNNER_TOKEN`, validates every path inside the checkout, uses the sanitized shell environment, and receives only short-lived GitHub installation tokens for clone/push.
 - Do not send model provider keys, the App private key, or admin secrets to the runner or its shell.
 - The runner is a trusted execution host. Keep it behind HTTPS and isolate it from unrelated secrets and data.
