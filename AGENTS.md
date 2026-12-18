@@ -24,7 +24,7 @@ Tests use `node --test` with Node's TypeScript type stripping. Import source fil
 - `src/main.ts` — startup, shutdown, harness failure handling, wiring.
 - `src/server.ts` — HTTP routes: webhook, health, admin.
 - `src/webhooks/` — raw-body signature verification (Node and WebCrypto), command parsing, webhook planning, repository extraction.
-- `src/durable/` — pi-durable app: Harness, `pig.job` and `pig.orchestration` tasks, admission, docs, model resolution, tools, agent adapter, remote workspace/tools, and host runtimes.
+- `src/durable/` — pi-durable app: Harness, the `pig.job` task (registered as `pig.orchestration` on a host with no coding host), admission, docs, model resolution, tools, agent adapter, remote workspace/tools, and host runtimes.
 - `src/cloudflare/` — Worker, shared DO host (`do-host.ts`), per-repository `RepoDurableObject`, per-account `IlinkDurableObject`, alarms, WebCrypto verification.
 - `src/ilink/` — WeChat iLink Bot protocol client, message normalization/chunking, WebCrypto HMAC signing, dual-mode outbound delivery (`RelaySender` + zero-port `OutboxBridge`), cross-channel GitHub tools (`github-tools.ts`), durable `ilink.turn` runtime, edge/DO/R2 HTTP handlers, and stateless cloud relay + AES-128-ECB media crypto + QR login CLI (`src/ilink/relay/`).
 - `src/dispatch/` — idempotent dispatch planning, capability declarations, and admission glue (used by `/api/dispatch` and WeChat → GitHub tools).

@@ -15,10 +15,10 @@ import type { BriefRunnerOptions } from "../src/jobs/brief.ts";
 import type { JobWorkspace } from "../src/durable/workspace.ts";
 import {
 	RunnerBridge,
-	staleCall,
-	takeCallForDispatch,
+	staleQueuedCalls,
+	takeNextCallForDispatch,
 	type RunnerCall,
-	type RunnerCallDocValue,
+	type RunnerCallRecord,
 } from "../src/durable/outbound-runner.ts";
 import { createIlinkRuntime } from "../src/ilink/runtime.ts";
 import type { IlinkSender, IlinkTextDelivery } from "../src/ilink/sender.ts";
@@ -535,12 +535,12 @@ test("iLink turn recovers from crash after chunk send before commit without rese
 });
 
 test("outbound runner crash after claim never dispatches the delivered call again", async () => {
-	let stored: RunnerCallDocValue | null = null;
+	const stored: Record<string, RunnerCallRecord> = {};
 	const bridge = new RunnerBridge({
 		now: () => 1_700_000_000_000,
 		timeoutMs: 200,
 		persist: async (call: RunnerCall) => {
-			stored = {
+			stored[call.id] = {
 				callId: call.id,
 				operation: call.operation,
 				args: call.args as never,
@@ -549,12 +549,13 @@ test("outbound runner crash after claim never dispatches the delivered call agai
 			};
 		},
 		clear: async (callId: string) => {
-			if (stored?.callId === callId) stored = null;
+			delete stored[callId];
 		},
 		claim: async () => {
-			const next = takeCallForDispatch(stored);
-			if (!next || !stored) return null;
-			stored = { ...stored, deliveredAt: 1_700_000_000_010 };
+			const next = takeNextCallForDispatch({ calls: stored });
+			const entry = next ? stored[next.id] : null;
+			if (!next || !entry) return null;
+			stored[next.id] = { ...entry, deliveredAt: 1_700_000_000_010 };
 			return next;
 		},
 		crashHooks: {
@@ -571,13 +572,11 @@ test("outbound runner crash after claim never dispatches the delivered call agai
 	await assert.rejects(() => bridge.claimNextCall(), /simulated DO crash/);
 
 	// The durable slot recorded deliveredAt before the crash:
-	assert.deepEqual(staleCall(stored), {
-		callId: stored!.callId,
-		operation: "run-brief",
-		delivered: true,
-	});
+	assert.deepEqual(staleQueuedCalls({ calls: stored }), [
+		{ callId: Object.keys(stored)[0], operation: "run-brief", delivered: true },
+	]);
 	// A second poll MUST NOT re-dispatch the already-delivered call.
-	assert.equal(takeCallForDispatch(stored), null);
+	assert.equal(takeNextCallForDispatch({ calls: stored }), null);
 });
 
 test("TLA+ specifications in spec/ have matching module headers and configurations", () => {

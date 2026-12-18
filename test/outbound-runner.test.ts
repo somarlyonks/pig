@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
 	RunnerBridge,
 	OutboundRunnerClient,
+	legacyRunnerCall,
 	type RunnerCall,
+	type RunnerCallRecord,
 } from "../src/durable/outbound-runner.ts";
 import type { ReviewBriefRequest, WorkBriefRequest } from "../src/durable/runner-brief.ts";
 
@@ -203,18 +205,17 @@ test("ignores a completion for a call nobody is waiting on", async () => {
 });
 
 test("never dispatches a call the runner already received", async () => {
-	const { takeCallForDispatch, staleCall, emptyRunnerCall } = await import(
+	const { takeNextCallForDispatch, staleQueuedCalls } = await import(
 		"../src/durable/outbound-runner.ts"
 	);
-	const fresh = {
+	const fresh: RunnerCallRecord = {
 		callId: "c1",
 		operation: "run-brief",
 		args: { briefId: "job-1:a1" },
 		createdAt: 1,
 		deliveredAt: null,
 	};
-	assert.equal(emptyRunnerCall(fresh), false);
-	assert.deepEqual(takeCallForDispatch(fresh), {
+	assert.deepEqual(takeNextCallForDispatch({ calls: { c1: fresh } }), {
 		id: "c1",
 		operation: "run-brief",
 		args: { briefId: "job-1:a1" },
@@ -222,18 +223,46 @@ test("never dispatches a call the runner already received", async () => {
 
 	// Once handed to the runner, its outcome is unknown until it answers. A brief
 	// commits and pushes, so it must never be sent twice.
-	const delivered = { ...fresh, deliveredAt: 2 };
-	assert.equal(takeCallForDispatch(delivered), null);
-	assert.deepEqual(staleCall(delivered), {
-		callId: "c1",
-		operation: "run-brief",
-		delivered: true,
-	});
+	const delivered: RunnerCallRecord = { ...fresh, deliveredAt: 2 };
+	assert.equal(takeNextCallForDispatch({ calls: { c1: delivered } }), null);
+	assert.deepEqual(staleQueuedCalls({ calls: { c1: delivered } }), [
+		{ callId: "c1", operation: "run-brief", delivered: true },
+	]);
 
-	const empty = { ...fresh, callId: "" };
-	assert.equal(emptyRunnerCall(empty), true);
-	assert.equal(takeCallForDispatch(empty), null);
-	assert.equal(staleCall(empty), null);
+	// Calls are picked oldest first, so a cancellation can wait behind a brief.
+	const newer: RunnerCallRecord = { ...fresh, callId: "c2", operation: "cancel-brief", createdAt: 2 };
+	assert.equal(
+		takeNextCallForDispatch({ calls: { c1: delivered, c2: newer } })?.id,
+		"c2",
+	);
+	assert.equal(
+		takeNextCallForDispatch({ calls: { c2: newer, c1: fresh } })?.id,
+		"c1",
+	);
+});
+
+test("reports a retired single-slot runner call so a host can clear it", () => {
+	assert.equal(legacyRunnerCall(null), null);
+	assert.equal(
+		legacyRunnerCall({
+			callId: "",
+			operation: "",
+			args: {},
+			createdAt: 0,
+			deliveredAt: null,
+		}),
+		null,
+	);
+	assert.deepEqual(
+		legacyRunnerCall({
+			callId: "c1",
+			operation: "run-brief",
+			args: { briefId: "job-1:a1" },
+			createdAt: 1,
+			deliveredAt: 5,
+		}),
+		{ callId: "c1", operation: "run-brief", delivered: true },
+	);
 });
 
 test("a call that cannot be persisted fails immediately", async () => {

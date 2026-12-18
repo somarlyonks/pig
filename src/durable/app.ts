@@ -19,6 +19,7 @@ import {
 	getJobDetail,
 	listJobsForRepo,
 } from "./inspect.ts";
+import { boundedStreamTimeoutMs, harnessSettings } from "./harness-policy.ts";
 import { createJobTask } from "./job-task.ts";
 import { createLocalBriefRunner } from "./local-brief.ts";
 import { createLocalWorkspace } from "./local-workspace.ts";
@@ -59,13 +60,10 @@ export async function openPigApp(config: AppConfig, logger: Logger): Promise<Pig
 		{
 			models,
 			registry,
-			settings: {
-				extensions: [],
+			settings: harnessSettings({
 				toolExecution: "sequential",
-				stream: { timeoutMs: Math.min(config.jobTimeoutMs, 15 * 60_000) },
-				retry: { maxRetries: 2 },
-				restartLimit: 5,
-			},
+				streamTimeoutMs: boundedStreamTimeoutMs(config.jobTimeoutMs),
+			}),
 			env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? config.workspaceRoot }),
 			now: () => Date.now(),
 			onReport: (report) => {
@@ -111,7 +109,7 @@ export async function openPigApp(config: AppConfig, logger: Logger): Promise<Pig
 					logger,
 					task: jobTask,
 					allowedActors: config.allowedActors,
-		servedRepos: config.servedRepos,
+					servedRepos: config.servedRepos,
 				},
 				input,
 			),
@@ -126,7 +124,7 @@ export async function openPigApp(config: AppConfig, logger: Logger): Promise<Pig
 					logger,
 					task: jobTask,
 					allowedActors: config.allowedActors,
-		servedRepos: config.servedRepos,
+					servedRepos: config.servedRepos,
 				},
 			}),
 		listJobs: (repo, limit) => listJobsForRepo(harness, JOB_TASK_NAME, repo, limit),

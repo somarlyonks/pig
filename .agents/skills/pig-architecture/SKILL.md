@@ -18,7 +18,7 @@ Read `ARCHITECTURE.md` for the product contract and `README.md` for operator set
 | Scheduling | `pi-durable` timers | DO alarm + `onWake` |
 | Full coding jobs | Yes, in-process brief | Yes, only with a remote runner |
 | Brief execution | `src/durable/local-brief.ts` | `src/durable/remote-brief.ts` |
-| No-runner mode | n/a | `pig.orchestration`: control + intent classification; work/review become a notice |
+| No-runner mode | n/a | `pig.orchestration`: the same job task without a brief runner; work/review become a notice |
 | Model calls | In-process `pi-ai` | In the DO (`pi-ai`) |
 | Coding tools | `NodeExecutionEnv` in-process | Authenticated remote runner |
 | Workspace | `LocalJobWorkspace` | runner checkout (workspace ops unused in brief mode) |
@@ -57,11 +57,10 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 - Work artifact rules (result parsing, `.pig` stripping, workflow revert, commit message, force policy, stale-head retry): `src/jobs/work-artifact.ts`, run over a `WorkArtifactWorkspace`. A `JobWorkspace` satisfies it; the runner's checkout does too through `src/durable/repo-workspace.ts`.
 - Workspace contract: `src/durable/workspace.ts`
 - Node workspace: `src/durable/local-workspace.ts`
-- Runner transport and brief contract: `src/durable/remote-runner.ts`, `src/durable/runner-brief.ts`, `src/runner/config.ts`
-- Cloudflare hosts: `src/cloudflare/` (`do-host.ts`, `RepoDurableObject`, `IlinkDurableObject`, `worker.ts`) and `src/durable/cloudflare-coding-runtime.ts`
+- Runner transport and brief contract: `RunnerBriefTransport` in `src/jobs/brief.ts`, `src/durable/runner-brief.ts`, `src/runner/config.ts`
+- Cloudflare hosts: `src/cloudflare/` (`do-host.ts`, `RepoDurableObject`, `IlinkDurableObject`, `worker.ts`) and `src/durable/cloudflare-runtime.ts`
 - WeChat iLink channel: `src/ilink/` (protocol, messages, signing, outbox, GitHub tools, durable runtime, HTTP/R2 handlers) + `src/ilink/relay/` (stateless cloud relay, AES-128-ECB media crypto, QR login CLI)
 - Dispatch API: `src/dispatch/` — planning, capabilities, dispatch keys, expiry (used by `/api/dispatch` and WeChat → GitHub tools)
-- Orchestration-only task: `src/durable/orchestration-task.ts`, `orchestration-runtime.ts`
 - GitHub handlers: `src/jobs/handlers/`
 - GitHub auth/metadata/config: `src/github/`
 - Git safety: `src/git.ts`
@@ -89,11 +88,10 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 
 ## Mode switching
 
-Cloudflare without `PIG_RUNNER_TOKEN` uses `pig.orchestration`:
-- control work, and natural-language mentions are classified and answered (model calls need no execution host)
-- manual work/review become a notice
+Cloudflare without `PIG_RUNNER_TOKEN` registers the same `createJobTask` under `pig.orchestration` without a `briefRunnerFactory`:
+- control works, and natural-language mentions are classified and answered (a model call needs no execution host)
+- manual work/review become a notice at admission; an intent that resolves to coding answers with a notice
 - automatic reviews are ignored
-- no model calls
 
 With `PIG_RUNNER_TOKEN`, it uses `pig.job` and the full handlers; the runner itself reaches the Worker over a WebSocket per repository, so the Worker needs no runner URL. Enabling/disabling the runner changes the active task kind; jobs of the other kind remain in DO storage but are not shown by the active admin view.
 

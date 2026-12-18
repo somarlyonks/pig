@@ -19,7 +19,9 @@ CONSTANTS
     MaxCrashes   \* Bound on DO restarts
 
 VARIABLES
-    \* Durable storage (RunnerCallDoc): "none" or [id |-> c, delivered |-> b]
+    \* Durable storage, modelled as one call at a time (the real queue is
+    \* RunnerCallQueueDoc, whose per-call rules are these): "none" or
+    \* [id |-> c, delivered |-> b]
     doc,
     \* In-memory waiter on the current DO instance: "none" or call ID
     waiter,
@@ -59,7 +61,7 @@ PersistCall(c) ==
     /\ UNCHANGED <<runnerState, runnerCall, execCount, dispatchCount, crashes>>
 
 \* DO claims an undelivered call (deliveredAt := now) and hands it to an idle runner.
-\* takeCallForDispatch refuses any call with delivered = TRUE.
+\* takeNextCallForDispatch refuses any call with delivered = TRUE.
 ClaimAndDispatch ==
     /\ doc # "none"
     /\ doc.delivered = FALSE

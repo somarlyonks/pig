@@ -26,7 +26,12 @@ import type {
 	JobSummary,
 	OrchestrationContext,
 } from "../jobs/context.ts";
-import { briefIdFor, type BriefRunner, type BriefRunnerFactory } from "../jobs/brief.ts";
+import {
+	briefIdFor,
+	type BriefRunner,
+	type BriefRunnerFactory,
+	type RunnerBriefTransport,
+} from "../jobs/brief.ts";
 import {
 	PermanentJobError,
 	toJobError,
@@ -41,7 +46,6 @@ import type { RepoConfig } from "../repo-config.ts";
 import { ModelResolutionError, resolveModel } from "./models.ts";
 import { resolveIntentForJob } from "./intent-step.ts";
 import { JobDoc, RepoDoc, appendEvent, type JobDocValue } from "./docs.ts";
-import type { RunnerBriefTransport } from "./remote-runner.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
 import type { JobCrashHooks } from "./crash-hooks.ts";
 import {
@@ -54,6 +58,7 @@ import { jobKey, readJobDoc } from "./job-docs.ts";
 import { repoKey } from "../repositories.ts";
 import { ProgressComment } from "./progress.ts";
 import {
+	CODING_NEEDS_HOST_MESSAGE,
 	JOB_TASK_NAME,
 	type JobTaskInput,
 	type JobTaskCheckpoint,
@@ -82,8 +87,15 @@ export interface JobTaskDeps {
 	/** Present on hosts that run short briefs in-process (the Node host). */
 	workspaceFactory?: WorkspaceFactory;
 	toolExtensions?: { work: Extension; review: Extension };
-	/** Builds the host's single coding execution path (in-process or remote). */
-	briefRunnerFactory: BriefRunnerFactory;
+	/**
+	 * Builds the host's single coding execution path (in-process or remote). Its
+	 * absence is what makes a host non-coding: `work` and `review` then end with a
+	 * notice instead of trying to code, so a host cannot claim one and lack the
+	 * other.
+	 */
+	briefRunnerFactory?: BriefRunnerFactory;
+	/** Defaults to `pig.job`; an orchestration-only host registers its own name. */
+	taskName?: string;
 	/** Present when briefs execute on a remote runner rather than in this process. */
 	runnerTransport?: RunnerBriefTransport;
 	remoteUrlForRepo?: (repo: string) => string;
@@ -280,7 +292,9 @@ async function prepareJob(
 	if (shouldAck(input.request)) {
 		await progress.update(ackText(input.request));
 	}
-	const needsModel = input.request.kind === "work" || input.request.kind === "review";
+	const needsModel =
+		(input.request.kind === "work" || input.request.kind === "review") &&
+		runsCoding(deps);
 	const resolved = await resolveSettings(deps, repoConfig, needsModel);
 	return {
 		octokit,
@@ -356,6 +370,10 @@ function buildBaseContext(
 	return base;
 }
 
+function runsCoding(deps: JobTaskDeps): boolean {
+	return deps.briefRunnerFactory !== undefined;
+}
+
 function buildBriefRunner(
 	deps: JobTaskDeps,
 	tokens: Map<number, { token: string; expiresAt: number }>,
@@ -366,14 +384,15 @@ function buildBriefRunner(
 	workspace: JobWorkspace | null,
 	base: OrchestrationContext,
 ): BriefRunner | null {
+	const factory = deps.briefRunnerFactory;
 	const model = prepared.resolvedModel;
-	if (!model) {
+	if (!model || !factory) {
 		return null;
 	}
 	const jobId = jobKey(task.id);
 	const hasWebTools = Boolean(deps.config.deepseekApiKey || deps.config.exaApiKey);
 	const transportMode = Boolean(deps.runnerTransport?.runBrief);
-	return deps.briefRunnerFactory({
+	return factory({
 		logger: deps.logger,
 		harness: deps.harness,
 		octokit: prepared.octokit,
@@ -449,8 +468,20 @@ async function runHandler(
 	request: JobRequest,
 ): Promise<JobOutcome> {
 	const base = buildBaseContext(deps, task, runtime, context, prepared, progress, request);
+	// `runPhase` resolves a mention before it calls a handler, so the request here
+	// is always control, work, or review.
 	if (request.kind === "control") {
 		return runControlJob(base);
+	}
+	if (!runsCoding(deps)) {
+		// Admission already downgrades a coding command on a host without a runner;
+		// this also covers a task created any other way (storage from another mode,
+		// tests, a future dispatch path).
+		return {
+			comment: CODING_NEEDS_HOST_MESSAGE,
+			summary: "Coding command needs an execution host",
+			result: { needsCodingHost: true, intent: request.kind },
+		};
 	}
 	const coding = buildCodingContext(
 		base,
@@ -609,7 +640,10 @@ async function runPhase(
 			const resolvedNow = resolution.resolved
 				? (resolution.resolved as unknown as JsonValue)
 				: null;
-			if (request.kind === "work" || request.kind === "review") {
+			if (
+				(request.kind === "work" || request.kind === "review") &&
+				runsCoding(deps)
+			) {
 				if (!state.chained) {
 					let waited = false;
 					await runtime.commit(async (tx, current) => {
@@ -676,7 +710,11 @@ async function runPhase(
 				}, context);
 			}
 		}
-		if ((request.kind === "work" || request.kind === "review") && deps.workspaceFactory) {
+		if (
+			(request.kind === "work" || request.kind === "review") &&
+			deps.workspaceFactory &&
+			runsCoding(deps)
+		) {
 			workspace = await deps.workspaceFactory({
 				config: deps.config,
 				input: task.input,
@@ -764,10 +802,11 @@ async function abortPhase(
 			? (jobDoc.resolvedIntent as { kind: string }).kind
 			: null;
 	if (
-		input.request.kind === "work" ||
-		input.request.kind === "review" ||
-		resolvedIntentKind === "work" ||
-		resolvedIntentKind === "review"
+		runsCoding(deps) &&
+		(input.request.kind === "work" ||
+			input.request.kind === "review" ||
+			resolvedIntentKind === "work" ||
+			resolvedIntentKind === "review")
 	) {
 		if (deps.runnerTransport?.cancelBrief) {
 			// One attempt runs one brief, so one cancellation is the whole fan-out.
@@ -815,7 +854,7 @@ async function abortPhase(
 export function createJobTask(deps: JobTaskDeps): JobTaskDefinition {
 	const tokens = new Map<number, { token: string; expiresAt: number }>();
 	return defineTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>({
-		name: JOB_TASK_NAME,
+		name: deps.taskName ?? JOB_TASK_NAME,
 		version: 1,
 		initial: (input) => ({
 			phase: "run",

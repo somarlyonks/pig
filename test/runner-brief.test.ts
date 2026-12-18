@@ -18,7 +18,7 @@ import {
 	RunnerBridge,
 	takeNextCallForDispatch,
 	type RunnerCall,
-	type RunnerCallDocValue,
+	type RunnerCallRecord,
 	type RunnerCallQueueDocValue,
 } from "../src/durable/outbound-runner.ts";
 import {
@@ -474,7 +474,7 @@ test("end-to-end review and work jobs run over the outbound RunnerBridge", async
 				args: JSON.parse(JSON.stringify(call.args)),
 				createdAt: Date.now(),
 				deliveredAt: null,
-			} satisfies RunnerCallDocValue;
+			} satisfies RunnerCallRecord;
 		},
 		clear: async (callId: string) => {
 			delete queueDoc.calls[callId];

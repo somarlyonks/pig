@@ -2,7 +2,16 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { JobRequest } from "../jobs/types.ts";
 
 export const JOB_TASK_NAME = "pig.job";
+/**
+ * The task name a host without a coding execution host registers under. It stays
+ * separate from `pig.job` so an existing orchestration-only deployment keeps
+ * finding (and resuming) the tasks it already stored.
+ */
 export const ORCHESTRATION_TASK_NAME = "pig.orchestration";
+
+/** What PiG answers when a request needs a coding host this instance has none of. */
+export const CODING_NEEDS_HOST_MESSAGE =
+	"PiG has no coding execution host here, so it cannot change code or review a pull request. Add PIG_RUNNER_TOKEN to this Worker and run the coding runner, or run the Node host.";
 
 export interface JobTaskInput {
 	installationId: number;

@@ -320,6 +320,10 @@ interface HarnessOptions {
 	decisionModel?: string;
 	decisionFetch?: typeof globalThis.fetch;
 	cancelRepoJobs?: () => Promise<{ cancelled: number; running: number }>;
+	/** Defaults to true; false registers a task with no brief runner to code with. */
+	codingHost?: boolean;
+	/** Defaults to true; false leaves the harness with no model to resolve. */
+	models?: boolean;
 }
 
 interface TestHarness {
@@ -394,10 +398,12 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 	registry.install(WorkTools);
 	registry.install(ReviewTools);
 	registry.install({ name: "probe", tasks: [Sleeper] });
-	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
-	faux.setResponses(options.responses ?? [fauxAssistantMessage("No changes needed.")]);
 	const models = createModels();
-	models.setProvider(faux.provider);
+	if (options.models !== false) {
+		const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+		faux.setResponses(options.responses ?? [fauxAssistantMessage("No changes needed.")]);
+		models.setProvider(faux.provider);
+	}
 	const harness = await Harness.open(
 		new MemoryStorage(),
 		{
@@ -420,15 +426,19 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 		cancelRepoJobs:
 			options.cancelRepoJobs ?? (async () => ({ cancelled: 0, running: 0 })),
 		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
-		workspaceFactory: (workspaceOptions) =>
-			createLocalWorkspace({
-				...workspaceOptions,
-				...(options.remoteUrl
-					? { remoteUrlForRepo: () => options.remoteUrl! }
-					: {}),
-			}),
-		toolExtensions: { work: WorkTools, review: ReviewTools },
-		briefRunnerFactory: createLocalBriefRunner,
+		...(options.codingHost === false
+			? {}
+			: {
+					workspaceFactory: (workspaceOptions) =>
+						createLocalWorkspace({
+							...workspaceOptions,
+							...(options.remoteUrl
+								? { remoteUrlForRepo: () => options.remoteUrl! }
+								: {}),
+						}),
+					toolExtensions: { work: WorkTools, review: ReviewTools },
+					briefRunnerFactory: createLocalBriefRunner,
+				}),
 	});
 	registry.install({ name: "pig.jobs", tasks: [jobTask] });
 	harness.resume();
@@ -542,6 +552,29 @@ test("runs a control job, persists state, and posts one progress comment", async
 		assert.equal(typeof doc?.progressCommentId, "number");
 		assert.equal(app.state.comments.size, 1);
 		assert.match([...app.state.comments.values()][0] ?? "", /Pi-durable In GitHub/);
+	} finally {
+		await app.close();
+	}
+});
+
+test("answers a coding request with a notice when the task has no coding host", async () => {
+	const app = await setup({ codingHost: false, models: false });
+	try {
+		const id = await app.run(workRequest());
+		const record = await app.harness.waitForTask(id, BACKGROUND_CONTEXT);
+		assert.equal(record.state.status, "terminal");
+		const outcome = record.state.outcome;
+		assert.equal(outcome.status, "completed");
+		assert.deepEqual(outcome.status === "completed" ? outcome.result : null, {
+			summary: "Coding command needs an execution host",
+			result: { needsCodingHost: true, intent: "work" },
+		});
+		const doc = await app.harness.snapshot(JobDoc, String(id), BACKGROUND_CONTEXT);
+		assert.equal(doc?.status, "succeeded");
+		// A host that cannot code answers with a notice instead of failing on the
+		// model resolution a coding attempt would need.
+		assert.equal(doc?.error, null);
+		assert.match([...app.state.comments.values()].join("\n"), /no coding execution host/);
 	} finally {
 		await app.close();
 	}

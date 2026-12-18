@@ -220,9 +220,3 @@ export function truncateDiff(
 	const text = (lastNewline > 0 ? cut.subarray(0, lastNewline) : cut).toString("utf8");
 	return { text, truncated: true };
 }
-
-export function summarizeDiff(index: DiffIndex): string {
-	const files = index.files.size;
-	const suffix = index.truncated ? " (diff truncated in prompt)" : "";
-	return `${files} file${files === 1 ? "" : "s"}, +${index.additions}/-${index.deletions}${suffix}`;
-}

@@ -14,10 +14,11 @@ import type {
 	ReviewBriefChangedFile,
 	ReviewBriefRequest,
 	ReviewBriefResult,
+	RunnerBriefRequest,
+	RunnerBriefResult,
 	WorkBriefRequest,
 	WorkBriefResult,
 } from "../durable/runner-brief.ts";
-import type { RunnerBriefTransport } from "../durable/remote-runner.ts";
 import type { AgentRunOptions, AgentRunResult } from "./context.ts";
 
 /**
@@ -44,6 +45,15 @@ export type ReviewPreparationInput = Pick<
 	| "inlineContext"
 	| "changedFiles"
 >;
+
+/**
+ * What a Durable Object needs from the coding runner: one brief, and its
+ * cancellation. The runner reaches the Worker; the Worker never dials it.
+ */
+export interface RunnerBriefTransport {
+	runBrief(brief: RunnerBriefRequest, signal?: AbortSignal): Promise<RunnerBriefResult>;
+	cancelBrief(briefId: string): Promise<unknown>;
+}
 
 /**
  * One coding attempt, wherever it executes. Handlers build the brief and the

@@ -1,6 +1,4 @@
 export type JobKind = "review" | "work" | "control" | "intent";
-export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
-
 /** Where a command came from. Only the reply channel and audit trail differ. */
 export type JobOrigin = "github" | "console";
 

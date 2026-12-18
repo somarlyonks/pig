@@ -41,10 +41,10 @@ export interface RepoWorkspaceOptions {
  */
 export class RepoWorkspace implements WorkArtifactWorkspace {
 	readonly repoDir: string;
-	private readonly fullName: string;
-	private readonly remoteUrl: string;
-	private readonly signal: AbortSignal;
-	private readonly getGitToken: () => Promise<string>;
+	protected readonly fullName: string;
+	protected readonly remoteUrl: string;
+	protected readonly signal: AbortSignal;
+	protected readonly getGitToken: () => Promise<string>;
 
 	constructor(options: RepoWorkspaceOptions) {
 		this.repoDir = options.repoDir;

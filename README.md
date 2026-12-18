@@ -192,7 +192,7 @@ PiG also ships a Cloudflare Worker + Durable Object host. It follows the model f
 
 It has two modes:
 
-- **Orchestration only** — without a coding runner, control jobs work. Manual work/review commands become a control notice, automatic reviews are ignored, and no model calls are made.
+- **Orchestration only** — without a coding runner, control jobs work and a natural-language mention is still classified and answered by a model, because a model call is one HTTPS request. Manual work/review commands become a control notice and automatic reviews are ignored.
 - **Full** — with a coding runner configured, work and review also run. The Durable Object owns state, orchestration, model calls, and GitHub output; a separate trusted Node **runner** executes the checkout, files, shell, and Git. This is the state/execution split from Pi Durable.
 
 ### Custom domain
@@ -511,7 +511,7 @@ Layout:
 
 ```
 src/
-  durable/      pi-durable app: Harness, job/orchestration tasks, admission, docs, models, brief runners (local/remote)
+  durable/      pi-durable app: Harness, the job task (pig.job; pig.orchestration without a coding host), admission, docs, models, brief runners (local/remote)
   cloudflare/   Worker + per-repository Durable Object host, alarms, WebCrypto webhook verification
   runner/       trusted remote coding runner for Cloudflare full mode
   jobs/         GitHub job handlers (work, review, control), the brief port, and contracts
