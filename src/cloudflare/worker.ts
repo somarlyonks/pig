@@ -1,5 +1,6 @@
 import type { ExportedHandler } from "@cloudflare/workers-types";
 import { PIG_CAPABILITIES } from "../dispatch/capabilities.ts";
+import { parseServedRepos } from "../config.ts";
 import { parseDispatchEnvelope } from "../dispatch/input.ts";
 import { dispatchIdempotencyKey, dispatchRepository, isValidDispatchKey } from "../dispatch/plan.ts";
 import {
@@ -11,7 +12,13 @@ import { isRepositoryName, repoKey } from "../repositories.ts";
 import { extractRepository } from "../webhooks/extract.ts";
 import { verifyWebhookSignatureWebCrypto } from "../webhooks/verify-webcrypto.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
+import { createGitHubClients } from "../github/app.ts";
+import { resolveServedRepos } from "../github/served-repos.ts";
+import { cloudflareConfig } from "./config.ts";
 import { r2MediaStore } from "./do-host.ts";
+import { createConsoleLogger } from "./logger.ts";
+import { answerRunnerRepos, type ServedReposCache } from "./runner-repos.ts";
+import { bearerEquals } from "./tokens.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { IlinkDurableObject } from "./ilink-do.ts";
 import { handleRunnerModelProxy } from "./model-proxy.ts";
@@ -21,27 +28,38 @@ function json(body: unknown, status = 200): Response {
 	return Response.json(body, { status });
 }
 
-function tokenEquals(provided: string, expected: string): boolean {
-	if (provided.length !== expected.length) return false;
-	let difference = 0;
-	for (let index = 0; index < provided.length; index += 1) {
-		difference |= provided.charCodeAt(index) ^ expected.charCodeAt(index);
-	}
-	return difference === 0;
-}
-
 function isAdmin(request: Request, token: string | undefined): boolean {
 	if (!token) return false;
-	const authorization = request.headers.get("authorization");
-	if (!authorization?.startsWith("Bearer ")) return false;
-	return tokenEquals(authorization.slice("Bearer ".length).trim(), token);
+	return bearerEquals(request.headers.get("authorization"), token);
+}
+
+let servedReposCache: ServedReposCache | null = null;
+
+async function handleRunnerRepos(request: Request, env: CloudflareEnv): Promise<Response> {
+	const answer = await answerRunnerRepos({
+		method: request.method,
+		authorization: request.headers.get("authorization"),
+		runnerToken: env.PIG_RUNNER_TOKEN,
+		claimed: () => parseServedRepos(env.PIG_REPOS),
+		// Only the enumeration branch needs the App key, so an unauthenticated probe
+		// cannot make a Worker with a broken key look like a broken Worker.
+		enumerate: async () => {
+			const config = cloudflareConfig(env);
+			const logger = createConsoleLogger("info");
+			return resolveServedRepos({ clients: createGitHubClients(config, logger), logger });
+		},
+		now: Date.now(),
+		cache: servedReposCache,
+	});
+	servedReposCache = answer.cache;
+	return json(answer.body, answer.status);
 }
 
 /**
  * Every repository-scoped route resolves its object here, so the canonical key
  * is applied at the one place that can route to the wrong object: a webhook
  * carries GitHub's `full_name`, while a console dispatch, an admin query, or a
- * runner's configured repo list carries whatever spelling its caller chose.
+ * runner's own request carries whatever spelling its caller chose.
  */
 function stubFor(env: CloudflareEnv, repo: string) {
 	return env.REPOS.get(env.REPOS.idFromName(repoKey(repo)));
@@ -82,8 +100,7 @@ async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Resp
 async function handleRunner(request: Request, env: CloudflareEnv, path: string): Promise<Response> {
 	const expected = env.PIG_RUNNER_TOKEN?.trim();
 	if (!expected) return json({ error: "no runner is configured" }, 404);
-	const authorization = request.headers.get("authorization") ?? "";
-	if (!authorization.startsWith("Bearer ") || !tokenEquals(authorization.slice(7).trim(), expected)) {
+	if (!bearerEquals(request.headers.get("authorization"), expected)) {
 		return json({ error: "unauthorized" }, 401);
 	}
 	const body = (await request.json().catch(() => null)) as { repo?: unknown } | null;
@@ -99,8 +116,7 @@ async function handleRunner(request: Request, env: CloudflareEnv, path: string):
 async function handleRunnerConnect(request: Request, env: CloudflareEnv, url: URL): Promise<Response> {
 	const expected = env.PIG_RUNNER_TOKEN?.trim();
 	if (!expected) return json({ error: "no runner is configured" }, 404);
-	const authorization = request.headers.get("authorization") ?? "";
-	if (!authorization.startsWith("Bearer ") || !tokenEquals(authorization.slice(7).trim(), expected)) {
+	if (!bearerEquals(request.headers.get("authorization"), expected)) {
 		return json({ error: "unauthorized" }, 401);
 	}
 	if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
@@ -187,6 +203,9 @@ const worker: ExportedHandler<CloudflareEnv> = {
 					worker: { name: "PiG", version: "cloudflare" },
 					capabilities: PIG_CAPABILITIES,
 				});
+			}
+			if (url.pathname === "/api/runner/repos") {
+				return await handleRunnerRepos(request, env);
 			}
 			if (url.pathname === "/api/runner/connect") {
 				if (request.method !== "GET") {

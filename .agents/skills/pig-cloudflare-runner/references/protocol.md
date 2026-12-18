@@ -31,6 +31,30 @@ Two operations exist:
 Any other operation is rejected; the runner reports the error instead of
 executing it.
 
+## Connect
+
+`GET /api/runner/connect?repo=<owner/name>` upgrades to a WebSocket, authenticated
+with `PIG_RUNNER_TOKEN`. The Worker routes it to that repository's Durable
+Object, which pushes pending briefs over it.
+
+## Served repositories
+
+`GET /api/runner/repos`, authenticated with the same token, answers
+`{ repos: ["<owner/name>", ...], source: "claim" | "installations", complete: boolean }`.
+The runner keeps no repository list of its own: a Worker cannot dial a runner, and
+a runner cannot serve a repository it cannot name, so the list has to come from the
+side that owns the claim. `source: "claim"` means the instance declared `PIG_REPOS`;
+`"installations"` means it enumerated the repositories its App installation can
+reach (cached for a minute). `complete: false` means at least one installation could
+not be listed, so the set may be short.
+
+A runner re-reads this every minute, attaching sockets for new repositories and
+closing sockets for ones that disappeared. It only ever *adds* on an incomplete
+answer, because a repository dropped by one GitHub hiccup would churn its socket
+and delay work the Durable Object is still holding; a failed read keeps the last
+known set for the same reason. A repository installed on the App becomes visible
+within about two minutes; a job for it waits instead of failing.
+
 ## Complete
 
 `POST /api/runner/complete` with `{ repo, callId, result, error }`. The Worker
@@ -63,3 +87,12 @@ and logs the unknown outcome.
 `POST /api/runner/model-proxy/<provider>/*`, authenticated with the same token.
 The Worker injects the real upstream provider or gateway credential and streams
 the response back, so the runner holds no model provider keys.
+
+## One runner per instance
+
+A Durable Object keeps one runner socket per repository and closes an older one
+as `superseded`. A second runner serving the same repository therefore takes it
+over rather than sharing it, and the two would trade the socket forever. A
+superseded runner backs off exponentially to five minutes instead of contesting
+it, but the supported shape is one runner per instance; split work across
+instances, not across runners of one instance.

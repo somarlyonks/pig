@@ -91,7 +91,7 @@ Trusted Node service, `npm run runner` or `node dist/runner/main.js`.
 
 Required:
 - `PIG_RUNNER_URL` (the Worker's base URL; also used for the model proxy)
-- `PIG_RUNNER_REPOS` (comma-separated `owner/name` this runner serves)
+- No repository list: the runner asks the Worker (`GET /api/runner/repos`) which repositories the instance serves, then keeps one socket per repository and re-reads the list while it runs (`PIG_REPOS` on the Worker is the only claim)
 - `PIG_RUNNER_TOKEN` (must equal the Worker secret)
 - `PIG_RUNNER_WORKSPACE_ROOT` (persistent volume or host dir; default `./data/runner`)
 - Optional `PIG_RUNNER_MAX_BRIEFS` (default `4`) to cap concurrent microVMs/briefs on the host

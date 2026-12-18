@@ -227,7 +227,6 @@ A runner is a trusted execution host with Git, a persistent workspace volume, an
 
 ```bash
 PIG_RUNNER_URL=https://pig.example.com \
-PIG_RUNNER_REPOS=owner/name \
 PIG_RUNNER_TOKEN="a-long-random-token" \
 PIG_RUNNER_WORKSPACE_ROOT="./data/runner" \
 npm run runner
@@ -238,14 +237,13 @@ Or from the built image:
 ```bash
 docker run -d --name pig-runner \
   -e PIG_RUNNER_URL=https://pig.example.com \
-  -e PIG_RUNNER_REPOS=owner/name \
   -e PIG_RUNNER_TOKEN="a-long-random-token" \
   -e PIG_RUNNER_WORKSPACE_ROOT=/data/runner \
   -v pig-runner:/data/runner \
   pig-github-app node dist/runner/main.js
 ```
 
-`PIG_RUNNER_REPOS` names every repository this runner serves; the Worker must expose the same `PIG_RUNNER_TOKEN` secret, and only that secret decides whether the Cloudflare host runs in full mode or orchestration-only mode.
+The runner carries no repository list: it asks the Worker (`GET /api/runner/repos`) which repositories this instance serves — `PIG_REPOS` when the instance claims repositories, otherwise whatever its App installation can reach — and re-reads that answer every minute, so installing PiG on another repository needs no runner change (it becomes visible within about two minutes). The Worker must expose the same `PIG_RUNNER_TOKEN` secret, and only that secret decides whether the Cloudflare host runs in full mode or orchestration-only mode. Run one runner per instance: a second runner on the same repository would take its WebSocket over.
 
 On macOS the runner can live under launchd, so it starts at login and restarts after a crash. Keep the token in a `600` environment file rather than in the plist:
 
@@ -253,7 +251,6 @@ On macOS the runner can live under launchd, so it starts at login and restarts a
 # ~/pig-runner/runner.env   (chmod 600)
 export PATH="$HOME/.nvm/versions/node/v24.22.0/bin:/opt/homebrew/bin:/usr/bin:/bin"
 export PIG_RUNNER_URL=https://pig.example.com
-export PIG_RUNNER_REPOS=owner/name
 export PIG_RUNNER_WORKSPACE_ROOT="$HOME/pig-runner/workspaces"
 export PIG_RUNNER_TOKEN=<same value as the Worker secret>
 ```
