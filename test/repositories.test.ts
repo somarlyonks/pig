@@ -92,8 +92,8 @@ test("a repository list fails loudly instead of silently widening", () => {
 	assert.throws(() => parseRepoList("acme/app/", "PIG_REPOS"), /PIG_REPOS entry "acme\/app\/"/);
 	assert.throws(() => parseRepoList("acme", "PIG_REPOS"), /must be owner\/repo/);
 	assert.throws(
-		() => parseRepoList("acme/app, acme/app/wiki", "PIG_RUNNER_REPOS"),
-		/PIG_RUNNER_REPOS entry "acme\/app\/wiki"/,
+		() => parseRepoList("acme/app, acme/app/wiki", "PIG_REPOS"),
+		/PIG_REPOS entry "acme\/app\/wiki"/,
 	);
 });
 

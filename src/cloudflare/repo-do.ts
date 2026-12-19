@@ -7,11 +7,9 @@ import {
 } from "../durable/cloudflare-runtime.ts";
 import { dispatchIdempotencyKey, type DispatchPlanInput } from "../dispatch/plan.ts";
 import {
-	LegacyRunnerCallDoc,
 	OutboundRunnerClient,
 	RunnerBridge,
 	RunnerCallQueueDoc,
-	legacyRunnerCall,
 	staleQueuedCalls,
 	takeNextCallForDispatch,
 	type RunnerCall,
@@ -184,30 +182,18 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 	/**
 	 * A call the previous instance left behind is never dispatched again. An
 	 * undelivered one would be safe to send, but the re-run phase creates its own
-	 * call, so keeping it could execute the same operation twice. The retired
-	 * single-slot record is reported the same way and then removed, so an inherited
-	 * loss stays visible once instead of sitting unread in storage.
+	 * call, so keeping it could execute the same operation twice. Inherited calls
+	 * are reported once, then cleared, so a loss stays visible without warning on
+	 * every restart.
 	 */
 	async #dropInheritedRunnerCall(): Promise<void> {
 		const harness = this.#requireRuntime().harness;
-		const legacy = legacyRunnerCall(
-			(await harness.snapshot(LegacyRunnerCallDoc, BACKGROUND_CONTEXT)) ?? null,
-		);
 		const queueDoc = await harness.snapshot(RunnerCallQueueDoc, BACKGROUND_CONTEXT);
 		const staleQueue = staleQueuedCalls(queueDoc ?? null);
-		if (!legacy && staleQueue.length === 0) return;
+		if (staleQueue.length === 0) return;
 
-		if (legacy) reportStaleCall(legacy);
 		for (const item of staleQueue) reportStaleCall(item);
 		await harness.commit(async (tx) => {
-			if (legacy) {
-				const retired = await tx.doc(LegacyRunnerCallDoc);
-				retired.callId = "";
-				retired.operation = "";
-				retired.args = {};
-				retired.createdAt = 0;
-				retired.deliveredAt = null;
-			}
 			const queue = await tx.doc(RunnerCallQueueDoc);
 			queue.calls = {};
 			return undefined;

@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { createLogger } from "../logger.ts";
-import { fetchServedRepos, legacyRepoListWarning, parseRunnerUrl } from "./repos.ts";
+import { fetchServedRepos, parseRunnerUrl } from "./repos.ts";
 import { runRunnerSession } from "./session.ts";
 import { errorMessage } from "../error-text.ts";
 
@@ -15,12 +15,6 @@ async function main(): Promise<void> {
 		process.env.PIG_RUNNER_WORKSPACE_ROOT?.trim() || "./data/runner",
 	);
 	const logger = createLogger("info");
-	const stale = legacyRepoListWarning(process.env.PIG_RUNNER_REPOS);
-	if (stale) {
-		logger.warn(stale, {
-			hint: "Set PIG_REPOS on the Worker to narrow what this instance serves",
-		});
-	}
 	// Fail here rather than inside the socket loop: the URL becomes a WebSocket
 	// endpoint, and a wrong scheme would otherwise look like a repository that
 	// silently stopped being served.
