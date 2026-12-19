@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
+import { errorMessage } from "../error-text.ts";
 
 export const DEEPSEEK_TOOLS_BASE_URL = "https://api.deepseek.com";
 export const EXA_API_BASE_URL = "https://api.exa.ai";
@@ -117,10 +118,6 @@ function textResult(text: string, isError = false, details?: JsonObject) {
 
 function asString(value: unknown): string {
 	return typeof value === "string" ? value.trim() : "";
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 function unicodeLength(text: string): number {

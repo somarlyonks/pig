@@ -1,6 +1,7 @@
 import type { Logger } from "../logger.ts";
 import { repoKey } from "../repositories.ts";
 import type { GitHubClients } from "./app.ts";
+import { errorMessage } from "../error-text.ts";
 
 /**
  * The repositories this instance serves.
@@ -65,7 +66,7 @@ export async function resolveServedRepos(options: {
 			firstFailure ??= error;
 			options.logger?.warn("Could not list an installation's repositories", {
 				installationId: installation.id,
-				error: error instanceof Error ? error.message : String(error),
+				error: errorMessage(error),
 			});
 		}
 	}

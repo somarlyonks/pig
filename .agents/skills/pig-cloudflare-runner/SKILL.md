@@ -39,10 +39,13 @@ Enabling/disabling the runner changes the active task kind; old jobs of the othe
 - `src/cloudflare/config.ts` — Worker/DO config from env/secrets.
 - `src/cloudflare/env.ts` — bindings and optional provider keys.
 - `src/cloudflare/logger.ts` — console logger.
-- `src/durable/cloudflare-runtime.ts` — the runtime for both modes.
+- `src/durable/runtime.ts` — the one app assembly (`createPigRuntime`): models, Harness, `pig.job` task, admission and inspection closures. A host passes its storage and one `CodingHost` (`local`, `remote`, or `none`), which alone decides the task name, the tool extensions, and whether coding needs a notice.
+- `src/durable/cloudflare-runtime.ts` — `createPigRuntime` plus Durable Object alarm wiring (`nextAlarm`/`wake`/`resume`).
 - `src/durable/alarm.ts` — `nextAlarmForTasks`.
 - `src/runner/main.ts` — runner process startup.
-- `src/runner/config.ts` — `RunnerConfig` and `RunnerError`.
+- `src/runner/repos.ts` — served-repository answer and URL parsing.
+- `src/runner/session.ts` — one WebSocket per repository, call dispatch, backoff.
+- `src/runner/errors.ts` — `RunnerError`.
 - `src/durable/repo-workspace.ts` — Git operations over an existing runner checkout.
 
 ## DO lifecycle

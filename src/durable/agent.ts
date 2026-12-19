@@ -17,6 +17,7 @@ import type { AgentRunOptions, AgentRunResult } from "../jobs/context.ts";
 import type { Logger } from "../logger.ts";
 import { JobDoc } from "./docs.ts";
 import { summarizePromptCache } from "./prompt-cache.ts";
+import { errorMessage } from "../error-text.ts";
 
 export interface DurableAgentConfig {
 	harness: Harness;
@@ -135,7 +136,7 @@ export async function runDurableAgent(
 		return {
 			status: "failed",
 			finalText: "",
-			error: `Could not prepare the Pi conversation: ${error instanceof Error ? error.message : String(error)}`,
+			error: `Could not prepare the Pi conversation: ${errorMessage(error)}`,
 			retryable: true,
 		};
 	}
@@ -158,7 +159,7 @@ export async function runDurableAgent(
 		return {
 			status: "failed",
 			finalText: "",
-			error: `Could not submit work to Pi: ${error instanceof Error ? error.message : String(error)}`,
+			error: `Could not submit work to Pi: ${errorMessage(error)}`,
 			retryable: true,
 		};
 	}
@@ -205,7 +206,7 @@ export async function runDurableAgent(
 		return {
 			status: "failed",
 			finalText: "",
-			error: `Pi run failed: ${error instanceof Error ? error.message : String(error)}`,
+			error: `Pi run failed: ${errorMessage(error)}`,
 			retryable: true,
 		};
 	} finally {
@@ -258,7 +259,7 @@ export async function runDurableAgent(
 		return {
 			status: "done",
 			finalText: "",
-			error: `Could not read the agent answer: ${error instanceof Error ? error.message : String(error)}`,
+			error: `Could not read the agent answer: ${errorMessage(error)}`,
 			retryable: false,
 		};
 	}

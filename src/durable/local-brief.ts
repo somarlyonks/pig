@@ -25,16 +25,13 @@ import {
 	type WorkBriefRequest,
 	type WorkBriefResult,
 } from "./runner-brief.ts";
+import { errorMessage } from "../error-text.ts";
 
 const MAX_DIFF_PARSE_BYTES = 5 * 1024 * 1024;
 const MAX_DIFF_PROMPT_BYTES = 512 * 1024;
 
 function modelRef(options: BriefRunnerOptions): ModelRef {
 	return { provider: options.model.provider, modelId: options.model.id };
-}
-
-function describeError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 async function fetchPullRequestDiff(
@@ -183,7 +180,7 @@ export class LocalBriefRunner implements BriefRunner {
 				kind: "review",
 				briefId: brief.briefId,
 				status: "failed",
-				error: describeError(error),
+				error: errorMessage(error),
 				retryable: true,
 				review: null,
 				finalText: "",
@@ -243,7 +240,7 @@ export class LocalBriefRunner implements BriefRunner {
 			return {
 				...emptyWorkResult(brief.briefId, baseSha),
 				status: "failed",
-				error: describeError(error),
+				error: errorMessage(error),
 				retryable: true,
 			};
 		}

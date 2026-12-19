@@ -21,6 +21,7 @@ import { cloudflareConfig } from "./config.ts";
 import { AlarmScheduler, RECOVERY_ALARM_MS, openDoStorage, seedProviderEnv } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { createConsoleLogger } from "./logger.ts";
+import { errorMessage } from "../error-text.ts";
 
 const RUNNER_WS_TAG = "runner";
 const WS_READY_STATE_OPEN = 1;
@@ -244,7 +245,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					console.warn("Could not push runner call over WebSocket", {
 						callId: call.id,
 						operation: call.operation,
-						error: error instanceof Error ? error.message : String(error),
+						error: errorMessage(error),
 					});
 					try {
 						target.close(1011, "send failed");
@@ -385,7 +386,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 			return Response.json({ error: "not found" }, { status: 404 });
 		} catch (error) {
 			return Response.json(
-				{ error: error instanceof Error ? error.message : String(error) },
+				{ error: errorMessage(error) },
 				{ status: 500 },
 			);
 		}

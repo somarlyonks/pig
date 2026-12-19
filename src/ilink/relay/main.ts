@@ -1,6 +1,7 @@
 import { createLogger, isLogLevel } from "../../logger.ts";
 import { startRelay } from "./relay.ts";
 import { IlinkWorkerClient } from "./worker-client.ts";
+import { errorMessage } from "../../error-text.ts";
 
 function required(name: string): string {
 	const value = process.env[name]?.trim();
@@ -64,13 +65,13 @@ async function main(): Promise<void> {
 		logger.info("Reloading iLink relay state on SIGHUP");
 		void relay.refreshState().catch((error) => {
 			logger.warn("Could not reload iLink relay state", {
-				error: error instanceof Error ? error.message : String(error),
+				error: errorMessage(error),
 			});
 		});
 	});
 }
 
 main().catch((error) => {
-	process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+	process.stderr.write(`${errorMessage(error)}\n`);
 	process.exit(1);
 });

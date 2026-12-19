@@ -4,6 +4,8 @@ import { branchSlug } from "../../git-text.ts";
 import type { CodingJobContext, JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
 import type { JobSource, WorkJobRequest, WorkTarget } from "../types.ts";
+import { asRecord } from "../../json.ts";
+import { errorMessage } from "../../error-text.ts";
 
 interface WorkCheckpoint {
 	status: "no_changes" | "pushed";
@@ -54,7 +56,7 @@ export async function resolveBotCommitAuthor(
 		} catch (error) {
 			context.logger.warn("Could not resolve bot user id for commit author", {
 				botLogin,
-				error: error instanceof Error ? error.message : String(error),
+				error: errorMessage(error),
 			});
 		}
 	}
@@ -74,12 +76,6 @@ function anchorMarker(jobId: string): string {
 function anchorNumberFrom(value: unknown): number | null {
 	const record = asRecord(value);
 	return typeof record?.anchorNumber === "number" ? record.anchorNumber : null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
 }
 
 function checkpointFrom(value: unknown): WorkCheckpoint | null {

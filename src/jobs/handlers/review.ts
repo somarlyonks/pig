@@ -21,6 +21,7 @@ import { skippedOutcome, type CodingJobContext, type JobOutcome } from "../conte
 import { PermanentJobError, TransientJobError } from "../errors.ts";
 import type { ReviewJobRequest } from "../types.ts";
 import { briefIdFor } from "../brief.ts";
+import { asRecord } from "../../json.ts";
 
 const MAX_FILES = 300;
 const BASE_REVIEW_TURNS = 40;
@@ -52,12 +53,6 @@ interface ChangedFile {
 interface NormalizedFindings {
 	inline: ReviewFinding[];
 	demoted: { finding: ReviewFinding; reason: string }[];
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
 }
 
 async function fetchChangedFiles(

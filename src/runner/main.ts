@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { createLogger } from "../logger.ts";
 import { fetchServedRepos, legacyRepoListWarning, parseRunnerUrl } from "./repos.ts";
 import { runRunnerSession } from "./session.ts";
+import { errorMessage } from "../error-text.ts";
 
 function required(name: string): string {
 	const value = process.env[name]?.trim();
@@ -44,6 +45,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-	process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+	process.stderr.write(`${errorMessage(error)}\n`);
 	process.exit(1);
 });

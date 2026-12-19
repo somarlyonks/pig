@@ -32,6 +32,7 @@ import {
 import type { IlinkMediaStore } from "./http.ts";
 import { formatForWechat, splitForWechat, type IlinkMediaRef } from "./messages.ts";
 import { IlinkDeliveryError, type IlinkSender } from "./sender.ts";
+import { errorMessage } from "../error-text.ts";
 
 export const ILINK_TURN_TASK_NAME = "ilink.turn";
 
@@ -171,10 +172,6 @@ function agentLabel(
 ): string {
 	const extNames = extensions.map((ext) => ext.name).join(",");
 	return `${ref.provider}/${ref.modelId}|${thinking ?? ""}|${hashText(instructions)}|${extNames}`;
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 async function commitTurn(

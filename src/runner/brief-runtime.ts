@@ -73,6 +73,8 @@ import {
 	type BriefSandbox,
 	type BriefSandboxProvider,
 } from "./sandbox.ts";
+import { asRecord } from "../json.ts";
+import { errorMessage } from "../error-text.ts";
 
 const MAX_DIFF_PARSE_BYTES = 5 * 1024 * 1024;
 const REVIEW_WRAPUP_MAX_TURNS = 3;
@@ -172,12 +174,6 @@ const sandboxBashSchema = {
 	additionalProperties: false,
 } as const;
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
-}
-
 function createSubmitReviewTool(
 	recordSubmission: (conversationId: ConversationId, review: ReviewResult) => Promise<void>,
 ): ReturnType<typeof defineTool> {
@@ -258,7 +254,7 @@ function createSandboxBashTool(
 					output: [
 						{
 							type: "text" as const,
-							text: error instanceof Error ? error.message : String(error),
+							text: errorMessage(error),
 						},
 					],
 					isError: true,
@@ -346,7 +342,7 @@ function createGitDiffTool(): ReturnType<typeof defineTool> {
 					output: [
 						{
 							type: "text" as const,
-							text: error instanceof Error ? error.message : String(error),
+							text: errorMessage(error),
 						},
 					],
 					isError: true,
@@ -613,10 +609,6 @@ function writeRepoContextFile(repoDir: string, relativePath: string, content: st
 	const target = join(repoDir, relativePath);
 	mkdirSync(dirname(target), { recursive: true });
 	writeFileSync(target, content, "utf8");
-}
-
-function describeError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 interface ActiveBriefControl {
@@ -1001,7 +993,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			}
 			return {
 				kind: "error",
-				message: `Could not submit brief to runner Pi: ${describeError(error)}`,
+				message: `Could not submit brief to runner Pi: ${errorMessage(error)}`,
 				retryable: true,
 			};
 		}
@@ -1036,7 +1028,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			if (params.control.controller.signal.aborted) return { kind: "aborted" };
 			return {
 				kind: "error",
-				message: `Runner Pi failed: ${describeError(error)}`,
+				message: `Runner Pi failed: ${errorMessage(error)}`,
 				retryable: true,
 			};
 		} finally {
@@ -1488,7 +1480,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				kind: "review",
 				briefId: brief.briefId,
 				status: "failed",
-				error: describeError(error),
+				error: errorMessage(error),
 				retryable: true,
 				review: null,
 				finalText: "",
@@ -1643,7 +1635,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				kind: "work",
 				briefId: brief.briefId,
 				status: "failed",
-				error: describeError(error),
+				error: errorMessage(error),
 				retryable: true,
 				baseSha,
 				finalText: "",

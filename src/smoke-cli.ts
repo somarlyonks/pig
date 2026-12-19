@@ -8,6 +8,7 @@ import { fetchRepository, splitRepository } from "./github/repo.ts";
 import { createLogger } from "./logger.ts";
 import { startHttpServer } from "./server.ts";
 import { runSmoke, smokeCommand } from "./smoke.ts";
+import { errorMessage } from "./error-text.ts";
 
 interface Args {
 	repo: string | null;
@@ -153,12 +154,12 @@ async function readAnchor(
 		};
 	} catch (error) {
 		throw new Error(
-			`cannot read #${number} in ${repo}: ${error instanceof Error ? error.message : String(error)}`,
+			`cannot read #${number} in ${repo}: ${errorMessage(error)}`,
 		);
 	}
 }
 
 main().catch((error) => {
-	process.stderr.write(`✗ smoke failed: ${error instanceof Error ? error.message : String(error)}\n`);
+	process.stderr.write(`✗ smoke failed: ${errorMessage(error)}\n`);
 	process.exit(1);
 });

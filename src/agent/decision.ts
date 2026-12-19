@@ -1,6 +1,8 @@
 import { MODEL_GATEWAY_PROVIDER_ID, type ModelGatewayConfig } from "../durable/model-gateway.ts";
 import { PermanentJobError, TransientJobError } from "../jobs/errors.ts";
 import type { IntentContext } from "./intent.ts";
+import { asRecord } from "../json.ts";
+import { errorMessage } from "../error-text.ts";
 
 export type DecisionIntentKind = "work" | "review" | "cancel" | "help" | "reply";
 
@@ -112,12 +114,6 @@ export function buildSubqDecisionRequest(input: {
 			},
 		},
 	};
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
 }
 
 function asUnitProbability(value: unknown): number | null {
@@ -266,7 +262,7 @@ export async function classifyWithSubq(
 		if (input.signal?.aborted) {
 			throw error;
 		}
-		const message = error instanceof Error ? error.message : String(error);
+		const message = errorMessage(error);
 		throw new TransientJobError(`Decision model (${endpoint.model}) request failed: ${message}`);
 	} finally {
 		cleanup();

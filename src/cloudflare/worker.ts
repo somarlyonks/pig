@@ -23,6 +23,7 @@ import type { CloudflareEnv } from "./env.ts";
 import { IlinkDurableObject } from "./ilink-do.ts";
 import { handleRunnerModelProxy } from "./model-proxy.ts";
 import { RepoDurableObject } from "./repo-do.ts";
+import { errorMessage } from "../error-text.ts";
 
 function json(body: unknown, status = 200): Response {
 	return Response.json(body, { status });
@@ -260,7 +261,7 @@ const worker: ExportedHandler<CloudflareEnv> = {
 			return json({ error: "not found" }, 404);
 		} catch (error) {
 			return json(
-				{ error: error instanceof Error ? error.message : String(error) },
+				{ error: errorMessage(error) },
 				500,
 			);
 		}
