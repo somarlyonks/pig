@@ -1,4 +1,4 @@
-import type { RunnerBriefTransport } from "./remote-runner.ts";
+import type { RunnerBriefTransport } from "../jobs/brief.ts";
 import type { RunnerCrashHooks } from "./crash-hooks.ts";
 import type { RunnerBriefRequest, RunnerBriefResult } from "./runner-brief.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -11,10 +11,10 @@ export interface RunnerCall {
 }
 
 /**
- * The call a runner was handed, written before the hand-off so a replacement
+ * One call a runner was handed, written before the hand-off so a replacement
  * instance can tell "never dispatched" from "dispatched, answer unknown".
  */
-export interface RunnerCallDocValue {
+export interface RunnerCallRecord {
 	[key: string]: JsonValue;
 	callId: string;
 	operation: string;
@@ -23,7 +23,42 @@ export interface RunnerCallDocValue {
 	deliveredAt: number | null;
 }
 
-export const RunnerCallDoc = defineDoc<RunnerCallDocValue>({
+/**
+ * Pending call table so a Durable Object can have a running brief and an
+ * out-of-band cancellation in flight at once without losing at-most-once
+ * delivery tracking across restarts.
+ */
+export interface RunnerCallQueueDocValue {
+	[key: string]: JsonValue;
+	calls: Record<string, RunnerCallRecord>;
+}
+
+export const RunnerCallQueueDoc = defineDoc<RunnerCallQueueDocValue>({
+	kind: "pig.runner-calls",
+	version: 1,
+	scope: "session",
+	initial: () => ({
+		calls: {},
+	}),
+	checkpointWhen: () => false,
+});
+
+/**
+ * The single-slot record an older build wrote before the queue existed. Nothing
+ * dispatches from it any more: a Durable Object that inherits one reports its
+ * outcome once and clears it, so a lost call stays visible and an old record
+ * cannot warn on every restart forever.
+ */
+export interface LegacyRunnerCallDocValue {
+	[key: string]: JsonValue;
+	callId: string;
+	operation: string;
+	args: JsonValue;
+	createdAt: number;
+	deliveredAt: number | null;
+}
+
+export const LegacyRunnerCallDoc = defineDoc<LegacyRunnerCallDocValue>({
 	kind: "pig.runner-call",
 	version: 1,
 	scope: "session",
@@ -37,31 +72,23 @@ export const RunnerCallDoc = defineDoc<RunnerCallDocValue>({
 	checkpointWhen: () => false,
 });
 
-/**
- * Multi-slot pending call table so a Durable Object can have a running brief and
- * an out-of-band cancellation in flight at once without losing at-most-once
- * delivery tracking across restarts.
- */
-export interface RunnerCallQueueDocValue {
-	[key: string]: JsonValue;
-	calls: Record<string, RunnerCallDocValue>;
+/** What a target host inherits from the single-slot record, if anything. */
+export function legacyRunnerCall(
+	doc: LegacyRunnerCallDocValue | null,
+): { callId: string; operation: string; delivered: boolean } | null {
+	if (!doc || doc.callId === "") return null;
+	return {
+		callId: doc.callId,
+		operation: doc.operation,
+		delivered: doc.deliveredAt !== null,
+	};
 }
-
-export const RunnerCallQueueDoc = defineDoc<RunnerCallQueueDocValue>({
-	kind: "pig.runner-calls",
-	version: 1,
-	scope: "session",
-	initial: () => ({
-		calls: {},
-	}),
-	checkpointWhen: () => false,
-});
 
 export function takeNextCallForDispatch(
 	doc: RunnerCallQueueDocValue | null,
 ): RunnerCall | null {
 	if (!doc?.calls) return null;
-	let oldest: RunnerCallDocValue | null = null;
+	let oldest: RunnerCallRecord | null = null;
 	for (const entry of Object.values(doc.calls)) {
 		if (!entry || entry.callId === "" || entry.deliveredAt !== null) continue;
 		if (!oldest || entry.createdAt < oldest.createdAt) {
@@ -90,36 +117,6 @@ export function staleQueuedCalls(
 		});
 	}
 	return items;
-}
-
-export function emptyRunnerCall(doc: RunnerCallDocValue | null): boolean {
-	return !doc || doc.callId === "";
-}
-
-/**
- * Only a call that was never handed to a runner may be dispatched. A call the
- * runner already received is never sent again: write, commit and push are not
- * idempotent, so an unknown outcome has to fail the attempt, not repeat it.
- */
-export function takeCallForDispatch(doc: RunnerCallDocValue | null): RunnerCall | null {
-	if (emptyRunnerCall(doc) || doc?.deliveredAt !== null) return null;
-	const value = doc as RunnerCallDocValue;
-	return {
-		id: value.callId,
-		operation: value.operation,
-		args: value.args as Record<string, unknown>,
-	};
-}
-
-/** What a fresh instance inherits from the previous one, if anything. */
-export function staleCall(doc: RunnerCallDocValue | null): { callId: string; operation: string; delivered: boolean } | null {
-	if (emptyRunnerCall(doc)) return null;
-	const value = doc as RunnerCallDocValue;
-	return {
-		callId: value.callId,
-		operation: value.operation,
-		delivered: value.deliveredAt !== null,
-	};
 }
 
 export interface RunnerBridgeOptions {

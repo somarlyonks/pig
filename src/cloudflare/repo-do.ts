@@ -2,24 +2,20 @@ import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createGitHubClients } from "../github/app.ts";
 import {
-	createCloudflareCodingRuntime,
-} from "../durable/cloudflare-coding-runtime.ts";
-import {
-	createOrchestrationRuntime,
-	type DurableRuntime,
-} from "../durable/orchestration-runtime.ts";
+	createCloudflareRuntime,
+	type CloudflareRuntime,
+} from "../durable/cloudflare-runtime.ts";
 import { dispatchIdempotencyKey, type DispatchPlanInput } from "../dispatch/plan.ts";
 import {
+	LegacyRunnerCallDoc,
 	OutboundRunnerClient,
 	RunnerBridge,
-	RunnerCallDoc,
 	RunnerCallQueueDoc,
-	emptyRunnerCall,
-	staleCall,
+	legacyRunnerCall,
 	staleQueuedCalls,
 	takeNextCallForDispatch,
 	type RunnerCall,
-	type RunnerCallDocValue,
+	type RunnerCallRecord,
 } from "../durable/outbound-runner.ts";
 import { cloudflareConfig } from "./config.ts";
 import { AlarmScheduler, RECOVERY_ALARM_MS, openDoStorage, seedProviderEnv } from "./do-host.ts";
@@ -29,8 +25,28 @@ import { createConsoleLogger } from "./logger.ts";
 const RUNNER_WS_TAG = "runner";
 const WS_READY_STATE_OPEN = 1;
 
+interface StaleRunnerCall {
+	callId: string;
+	operation: string;
+	delivered: boolean;
+}
+
+function reportStaleCall(call: StaleRunnerCall): void {
+	if (call.delivered) {
+		console.warn("Dropping a runner call with an unknown outcome", {
+			callId: call.callId,
+			operation: call.operation,
+		});
+		return;
+	}
+	console.info("Dropping an undelivered runner call after DO restart", {
+		callId: call.callId,
+		operation: call.operation,
+	});
+}
+
 export class RepoDurableObject extends DurableObject<CloudflareEnv> {
-	#runtime: DurableRuntime | null = null;
+	#runtime: CloudflareRuntime | null = null;
 	#runnerBridge: RunnerBridge | null = null;
 	#alarms: AlarmScheduler;
 	#dispatchQueue: Promise<void> = Promise.resolve();
@@ -81,7 +97,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					const doc = await tx.doc(RunnerCallQueueDoc);
 					const current = JSON.parse(JSON.stringify(doc.calls ?? {})) as Record<
 						string,
-						RunnerCallDocValue
+						RunnerCallRecord
 					>;
 					current[call.id] = {
 						callId: call.id,
@@ -102,7 +118,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					if (!(callId in doc.calls)) return undefined;
 					const next = JSON.parse(JSON.stringify(doc.calls ?? {})) as Record<
 						string,
-						RunnerCallDocValue
+						RunnerCallRecord
 					>;
 					delete next[callId];
 					doc.calls = next;
@@ -117,7 +133,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					if (!call) return null;
 					const next = JSON.parse(JSON.stringify(doc.calls ?? {})) as Record<
 						string,
-						RunnerCallDocValue
+						RunnerCallRecord
 					>;
 					const existing = next[call.id];
 					if (!existing) return null;
@@ -144,24 +160,15 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		const runner = runnerToken ? new OutboundRunnerClient(bridge) : null;
 		this.#runnerBridge = runnerToken ? bridge : null;
 		const storage = await openDoStorage(this.ctx, config.tablePrefix);
-		const runtime = runner
-			? await createCloudflareCodingRuntime({
-					storage,
-					config,
-					clients,
-					logger,
-					runner,
-					recoveryMs: RECOVERY_ALARM_MS,
-					onWake: this.#alarms.onWake,
-				})
-			: await createOrchestrationRuntime({
-					storage,
-					config,
-					clients,
-					logger,
-					recoveryMs: RECOVERY_ALARM_MS,
-					onWake: this.#alarms.onWake,
-				});
+		const runtime = await createCloudflareRuntime({
+			storage,
+			config,
+			clients,
+			logger,
+			...(runner ? { runner } : {}),
+			recoveryMs: RECOVERY_ALARM_MS,
+			onWake: this.#alarms.onWake,
+		});
 		this.#runtime = runtime;
 		await this.#dropInheritedRunnerCall();
 		void runtime.closed.then((end) => {
@@ -176,54 +183,37 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 	/**
 	 * A call the previous instance left behind is never dispatched again. An
 	 * undelivered one would be safe to send, but the re-run phase creates its own
-	 * call, so keeping it could execute the same operation twice.
+	 * call, so keeping it could execute the same operation twice. The retired
+	 * single-slot record is reported the same way and then removed, so an inherited
+	 * loss stays visible once instead of sitting unread in storage.
 	 */
 	async #dropInheritedRunnerCall(): Promise<void> {
 		const harness = this.#requireRuntime().harness;
-		const legacyDoc = await harness.snapshot(RunnerCallDoc, BACKGROUND_CONTEXT);
+		const legacy = legacyRunnerCall(
+			(await harness.snapshot(LegacyRunnerCallDoc, BACKGROUND_CONTEXT)) ?? null,
+		);
 		const queueDoc = await harness.snapshot(RunnerCallQueueDoc, BACKGROUND_CONTEXT);
-		const hasLegacy = Boolean(legacyDoc && !emptyRunnerCall(legacyDoc));
 		const staleQueue = staleQueuedCalls(queueDoc ?? null);
-		if (!hasLegacy && staleQueue.length === 0) return;
+		if (!legacy && staleQueue.length === 0) return;
 
-		const pendingLegacy = hasLegacy ? staleCall(legacyDoc ?? null) : null;
-		if (pendingLegacy?.delivered) {
-			console.warn("Dropping a runner call with an unknown outcome", {
-				callId: pendingLegacy.callId,
-				operation: pendingLegacy.operation,
-			});
-		}
-		for (const item of staleQueue) {
-			if (item.delivered) {
-				console.warn("Dropping a runner call with an unknown outcome", {
-					callId: item.callId,
-					operation: item.operation,
-				});
-			} else {
-				console.info("Dropping an undelivered runner call after DO restart", {
-					callId: item.callId,
-					operation: item.operation,
-				});
-			}
-		}
+		if (legacy) reportStaleCall(legacy);
+		for (const item of staleQueue) reportStaleCall(item);
 		await harness.commit(async (tx) => {
-			if (hasLegacy) {
-				const value = await tx.doc(RunnerCallDoc);
-				value.callId = "";
-				value.operation = "";
-				value.args = {};
-				value.createdAt = 0;
-				value.deliveredAt = null;
+			if (legacy) {
+				const retired = await tx.doc(LegacyRunnerCallDoc);
+				retired.callId = "";
+				retired.operation = "";
+				retired.args = {};
+				retired.createdAt = 0;
+				retired.deliveredAt = null;
 			}
-			if (staleQueue.length > 0) {
-				const queue = await tx.doc(RunnerCallQueueDoc);
-				queue.calls = {};
-			}
+			const queue = await tx.doc(RunnerCallQueueDoc);
+			queue.calls = {};
 			return undefined;
 		}, BACKGROUND_CONTEXT);
 	}
 
-	#requireRuntime(): DurableRuntime {
+	#requireRuntime(): CloudflareRuntime {
 		if (!this.#runtime) {
 			throw new Error("PiG runtime is not initialized");
 		}

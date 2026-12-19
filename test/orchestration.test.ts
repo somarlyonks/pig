@@ -10,7 +10,7 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/provid
 import type { AppConfig } from "../src/config.ts";
 import type { GitHubClients } from "../src/github/app.ts";
 import type { Logger } from "../src/logger.ts";
-import { createOrchestrationRuntime } from "../src/durable/orchestration-runtime.ts";
+import { createCloudflareRuntime } from "../src/durable/cloudflare-runtime.ts";
 
 const REPO = {
 	full_name: "acme/app",
@@ -166,7 +166,7 @@ async function setup(
 			],
 		};
 	}
-	const runtime = await createOrchestrationRuntime({
+	const runtime = await createCloudflareRuntime({
 		storage: new MemoryStorage(),
 		config: runtimeConfig,
 		clients,

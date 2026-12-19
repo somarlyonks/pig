@@ -34,6 +34,7 @@ import {
 } from "../agent/contract.ts";
 import { parseDiff } from "../diff.ts";
 import { assistantText } from "../durable/agent.ts";
+import { harnessSettings } from "../durable/harness-policy.ts";
 import { RepoWorkspace } from "../durable/repo-workspace.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
 import { summarizePromptCache, wrapModelsWithCacheRetention } from "../durable/prompt-cache.ts";
@@ -775,14 +776,11 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			{
 				models,
 				registry,
-				settings: {
-					extensions: [],
-					// Local tools run in parallel with zero network hops.
+				// Local tools run in parallel with zero network hops.
+				settings: harnessSettings({
 					toolExecution: "parallel",
-					stream: { timeoutMs: 15 * 60_000 },
-					retry: { maxRetries: 2 },
-					restartLimit: 5,
-				},
+					streamTimeoutMs: 15 * 60_000,
+				}),
 				env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? options.workspaceRoot }),
 				now: () => Date.now(),
 				onReport: (report) => {

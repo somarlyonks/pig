@@ -4,7 +4,7 @@ import type { Octokit } from "@octokit/rest";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import type { AppConfig } from "../src/config.ts";
-import { createNoModels } from "../src/durable/no-models.ts";
+import { createNoModels } from "./support/no-models.ts";
 import { failedChecks, formatChecks, runDoctor, type DoctorOptions } from "../src/doctor.ts";
 
 function config(): AppConfig {

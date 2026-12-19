@@ -15,20 +15,18 @@ The runner calls the Worker; the Worker never dials the runner. `src/runner/sess
 - There is no second (inbound) transport and no HTTP poll loop; do not reintroduce one. `PIG_RUNNER_TOKEN` on the Worker is the only switch between full mode and orchestration-only mode.
 - Model proxy: `POST /api/runner/model-proxy/<provider>/*` authenticates `PIG_RUNNER_TOKEN`, injects the Worker's real upstream provider/gateway key, and streams SSE/JSON responses back so the runner holds zero model provider keys.
 - `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` persist pending calls in `RunnerCallQueueDoc` (`pig.runner-calls`) so a running brief and a cancellation can run concurrently while preserving at-most-once dispatch across DO restarts.
-- The call is recorded before the hand-off with a delivery time. A call already handed out is never dispatched again; an instance that inherits one drops it and logs the unknown outcome.
+- The call is recorded before the hand-off with a delivery time. A call already handed out is never dispatched again; an instance that inherits one drops it and logs the unknown outcome. The retired single-slot `pig.runner-call` doc is read once for that same report and then cleared, so an inherited loss stays visible instead of sitting unread.
 - `RepoDurableObject` uses `ctx.acceptWebSocket(server, ["runner"])` and `ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"))` so an idle runner lets the DO hibernate at zero duration cost; `onCallPersisted` pushes new calls immediately over the open socket.
 - The runner retries `POST /runner/complete` and never re-runs an operation whose report was lost.
 
 ## Modes
 
-Cloudflare chooses a runtime at DO initialization:
+One runtime, `createCloudflareRuntime`, serves both modes; a runner transport with `runBrief` decides whether it is a coding host:
 
 - **Orchestration-only** — no `PIG_RUNNER_TOKEN`.
-  - runtime: `createOrchestrationRuntime`
   - task: `pig.orchestration`
-  - control works; manual work/review become a notice; auto reviews ignored; no model calls.
+  - control and intent classification work (a model call is HTTPS); manual work/review become a notice at admission; auto reviews are ignored.
 - **Full** — `PIG_RUNNER_TOKEN` present.
-  - runtime: `createCloudflareCodingRuntime`
   - task: `pig.job`
   - work/review/control work; model calls in the DO; coding tools via runner.
 
@@ -41,11 +39,9 @@ Enabling/disabling the runner changes the active task kind; old jobs of the othe
 - `src/cloudflare/config.ts` — Worker/DO config from env/secrets.
 - `src/cloudflare/env.ts` — bindings and optional provider keys.
 - `src/cloudflare/logger.ts` — console logger.
-- `src/durable/cloudflare-coding-runtime.ts` — full runtime.
-- `src/durable/orchestration-runtime.ts` — no-runner runtime.
+- `src/durable/cloudflare-runtime.ts` — the runtime for both modes.
 - `src/durable/alarm.ts` — `nextAlarmForTasks`.
 - `src/runner/main.ts` — runner process startup.
-- `src/durable/remote-runner.ts` — client used by the DO.
 - `src/runner/config.ts` — `RunnerConfig` and `RunnerError`.
 - `src/durable/repo-workspace.ts` — Git operations over an existing runner checkout.
 
@@ -74,13 +70,13 @@ constructor(ctx, env) {
 
 ## Full mode wiring
 
-`createCloudflareCodingRuntime`:
+`createCloudflareRuntime` with a runner:
 - `models = createModels()` (`pi-ai`), provider keys from Worker secrets/process.env.
 - `createJobTask` gets:
-  - `briefRunnerFactory` → `createRemoteBriefRunner` (`src/durable/remote-brief.ts`), which forwards the brief over the transport
+  - `briefRunnerFactory` → `createRemoteBriefRunner` (`src/durable/remote-brief.ts`), which forwards the brief over the transport. Its presence is what makes the task a coding host; without it the same task answers work/review with a notice.
   - no `workspaceFactory` and no `toolExtensions`: the DO runs no conversation, so it installs no coding tools
   - `runnerTransport` → the transport, used for `cancelBrief` and at-most-once dispatch
-  - list/cancel using `JOB_TASK_NAME`
+  - `taskName`: `pig.job` with a runner, `pig.orchestration` without one, so an existing deployment resumes the tasks it stored; list/cancel/inspect use the same name
 - Briefs are the only coding path in full mode: the DO builds the prompt, plan, and checkpoint, the runner runs the agent loop and returns `WorkBriefResult`/`ReviewBriefResult`. There is no workspace or tool RPC protocol between them.
 - The in-process equivalent (Node host) is `src/durable/local-brief.ts`. Never import it from `src/cloudflare/`; the Worker must not bundle `src/durable/agent.ts` callers or `src/git.ts`.
 - The runner does not re-implement post-agent Git policy: when a work conversation finishes it builds a `RepoWorkspace` (`src/durable/repo-workspace.ts`) and calls `collectWorkResult` (`src/jobs/work-artifact.ts`), the same sequence the Node host runs. Await that call inside `executeWorkBrief`'s `try`; the `finally` deletes the brief checkout.

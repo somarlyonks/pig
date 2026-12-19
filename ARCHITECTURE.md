@@ -259,7 +259,7 @@ PiG has one durable job model and two hosts.
 - Receives short-lived GitHub installation tokens for clone/push; it never receives model provider keys or the App private key.
 - Treat it as an execution host with the same trust level as the Node host's agent tools. Isolate it from unrelated secrets and data.
 
-Both hosts share command planning, admission records, job documents, per-repository chaining, retries, cancellation, checkpoints, and progress comments. The orchestration-only mode uses a separate `pig.orchestration` task so it does not execute coding or model work; Worker-compatible code may still be bundled for full mode.
+Both hosts share command planning, admission records, job documents, per-repository chaining, retries, cancellation, checkpoints, and progress comments. The orchestration-only mode registers the same job task under the `pig.orchestration` name with no coding host, so it admits, authorizes, resolves intents, and answers, but never executes a coding brief; Worker-compatible code may still be bundled for full mode.
 
 ## 6.2 Model selection
 

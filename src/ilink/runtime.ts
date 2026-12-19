@@ -13,6 +13,10 @@ import {
 	type Wake,
 } from "@earendil-works/pi-durable";
 import { nextAlarmForTasks } from "../durable/alarm.ts";
+import {
+	boundedStreamTimeoutMs,
+	harnessSettings,
+} from "../durable/harness-policy.ts";
 import type { IlinkCrashHooks } from "../durable/crash-hooks.ts";
 import {
 	wrapModelsWithCacheRetention,
@@ -356,12 +360,9 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		{
 			models,
 			registry,
-			settings: {
-				extensions: [],
-				stream: { timeoutMs: Math.min(config.turnTimeoutMs, 10 * 60_000) },
-				retry: { maxRetries: 2 },
-				restartLimit: 5,
-			},
+			settings: harnessSettings({
+				streamTimeoutMs: boundedStreamTimeoutMs(config.turnTimeoutMs, 10 * 60_000),
+			}),
 			...(options.now ? { now: options.now } : {}),
 			...(options.onWake
 				? {

@@ -16,9 +16,6 @@ import { ModelResolutionError, resolveModel } from "./models.ts";
 /** A mention whose intent has not been resolved yet. */
 export type MentionIntent = Extract<JobRequest, { kind: "intent" }>;
 
-/** The coding backends PiG cannot run without an execution host. */
-export const NEEDS_CODING_HOST = ["work", "review"] as const;
-
 export function intentToRequest(base: MentionIntent, intent: ResolvedIntent): JobRequest {
 	switch (intent.kind) {
 		case "work":
