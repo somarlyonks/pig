@@ -2,8 +2,6 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
 	Harness,
 	createRegistry,
-	type Extension,
-	type HarnessOptions,
 	type Report,
 	type Storage,
 	type Wake,
@@ -12,7 +10,6 @@ import type { Models } from "@earendil-works/pi-ai/models";
 import type { AppConfig } from "../config.ts";
 import type { GitHubClients } from "../github/app.ts";
 import { RepoConfigLoader } from "../github/repo-config.ts";
-import type { BriefRunnerFactory, RunnerBriefTransport } from "../jobs/brief.ts";
 import type { Logger } from "../logger.ts";
 import type { AdmissionPlan } from "../webhooks/plan.ts";
 import { dispatchCommand } from "../dispatch/admit.ts";
@@ -37,35 +34,9 @@ import {
 } from "./job-task.ts";
 import { createModelRuntime } from "./models.ts";
 import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
-import { createRemoteBriefRunner } from "./remote-brief.ts";
 import type { PigApp } from "./runtime-types.ts";
-import {
-	CODING_NEEDS_HOST_MESSAGE,
-	JOB_TASK_NAME,
-	ORCHESTRATION_TASK_NAME,
-} from "./task-types.ts";
-import type { WorkspaceFactory } from "./workspace.ts";
-
-/**
- * Where this host runs a coding brief: in this process, on a remote runner, or
- * nowhere. Everything else — admission, the job task, per-repository chains,
- * checkpoints, retries, and GitHub publishing — is the same app on every host,
- * so the task name and the notice path follow from this one value.
- */
-export type CodingHost =
-	| { kind: "none" }
-	| {
-			kind: "local";
-			workspaceFactory: WorkspaceFactory;
-			toolExtensions: { work: Extension; review: Extension };
-			briefRunnerFactory: BriefRunnerFactory;
-			env: NonNullable<HarnessOptions["env"]>;
-	  }
-	| {
-			kind: "remote";
-			transport: RunnerBriefTransport;
-			remoteUrlForRepo?: (repo: string) => string;
-	  };
+import { jobTaskNameFor, type CodingHost } from "./coding-host.ts";
+import { CODING_NEEDS_HOST_MESSAGE } from "./task-types.ts";
 
 export interface PigRuntimeOptions {
 	config: AppConfig;
@@ -91,8 +62,7 @@ export async function createPigRuntime(
 	options: PigRuntimeOptions,
 ): Promise<PigApp> {
 	const { config, logger, codingHost } = options;
-	const taskName =
-		codingHost.kind === "none" ? ORCHESTRATION_TASK_NAME : JOB_TASK_NAME;
+	const taskName = jobTaskNameFor(codingHost);
 	const models = wrapModelsWithCacheRetention(
 		options.models ?? createModelRuntime(config.modelGateway),
 		"short",
@@ -139,26 +109,10 @@ export async function createPigRuntime(
 		configLoader,
 		models,
 		harness,
-		taskName,
+		coding: codingHost,
 		listJobs: (repo, limit) => listJobsForRepo(harness, taskName, repo, limit),
 		cancelRepoJobs: (repo, except) =>
 			cancelJobsForRepo(harness, taskName, repo, except),
-		...(codingHost.kind === "local"
-			? {
-					workspaceFactory: codingHost.workspaceFactory,
-					toolExtensions: codingHost.toolExtensions,
-					briefRunnerFactory: codingHost.briefRunnerFactory,
-				}
-			: {}),
-		...(codingHost.kind === "remote"
-			? {
-					briefRunnerFactory: createRemoteBriefRunner,
-					runnerTransport: codingHost.transport,
-					...(codingHost.remoteUrlForRepo
-						? { remoteUrlForRepo: codingHost.remoteUrlForRepo }
-						: {}),
-				}
-			: {}),
 		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
 	});
 	registry.install({ name: taskName, tasks: [task] });

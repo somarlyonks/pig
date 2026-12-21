@@ -188,3 +188,51 @@ export type RunnerBriefRequest = ReviewBriefRequest | WorkBriefRequest;
 export type RunnerBriefResult = ReviewBriefResult | WorkBriefResult;
 
 export const RUNNER_MODEL_PROXY_PREFIX = "/api/runner/model-proxy/";
+
+/** The empty shape of a work brief result; a caller fills in what it learned. */
+export function workBriefResult(briefId: string, baseSha = ""): WorkBriefResult {
+	return {
+		kind: "work",
+		briefId,
+		status: "done",
+		error: null,
+		retryable: false,
+		baseSha,
+		finalText: "",
+		workResult: null,
+		changedPaths: [],
+		revertedWorkflows: [],
+		commitSha: null,
+		pushed: false,
+	};
+}
+
+/** The empty shape of a review brief result; a caller fills in what it learned. */
+export function reviewBriefResult(briefId: string): ReviewBriefResult {
+	return {
+		kind: "review",
+		briefId,
+		status: "done",
+		error: null,
+		retryable: false,
+		review: null,
+		finalText: "",
+	};
+}
+
+/** The result of a canceled brief, in the shape its kind promises. */
+export function cancelledBriefResult(brief: RunnerBriefRequest): RunnerBriefResult {
+	if (brief.kind === "review") {
+		return {
+			...reviewBriefResult(brief.briefId),
+			status: "aborted",
+			error: "The review brief was cancelled.",
+			diffIndex: null,
+		};
+	}
+	return {
+		...workBriefResult(brief.briefId),
+		status: "aborted",
+		error: "The work brief was cancelled.",
+	};
+}

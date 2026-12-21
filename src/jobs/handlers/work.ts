@@ -1,5 +1,5 @@
 import type { WorkBriefRequest, WorkBriefResult } from "../../durable/runner-brief.ts";
-import { briefIdFor } from "../brief.ts";
+import { assertBriefCompleted, briefIdFor } from "../brief.ts";
 import { branchSlug } from "../../git-text.ts";
 import type { CodingJobContext, JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
@@ -674,16 +674,7 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 	if (briefResult.cacheMetrics && brief.recordCacheMetrics) {
 		await brief.recordCacheMetrics(briefResult.cacheMetrics).catch(() => undefined);
 	}
-	if (briefResult.status === "aborted") {
-		throw new Error(briefResult.error ?? "The work brief was cancelled.");
-	}
-	if (briefResult.status !== "done") {
-		const message = briefResult.error ?? "Pi could not finish this work request.";
-		if (briefResult.retryable) {
-			throw new TransientJobError(message);
-		}
-		throw new PermanentJobError(message);
-	}
+	assertBriefCompleted(briefResult, "Pi could not finish this work request.");
 
 	const result = briefResult.workResult;
 

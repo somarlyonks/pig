@@ -1,14 +1,10 @@
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord/json";
+import type { Context } from "@earendil-works/chord/context";
 import {
-	AssistantEntry,
 	type Conversation,
 	type ConversationId,
 	type Extension,
 	type Harness,
 	type ModelRef,
-	type Submission,
-	type SettledSubmissionRecord,
 	type TaskId,
 	type Tx,
 } from "@earendil-works/pi-durable";
@@ -16,7 +12,10 @@ import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { AgentRunOptions, AgentRunResult } from "../jobs/context.ts";
 import type { Logger } from "../logger.ts";
 import { JobDoc } from "./docs.ts";
-import { summarizePromptCache } from "./prompt-cache.ts";
+import {
+	describeTurnFailure,
+	runConversationTurn,
+} from "./conversation-run.ts";
 import { errorMessage } from "../error-text.ts";
 
 export interface DurableAgentConfig {
@@ -31,55 +30,6 @@ export interface DurableAgentConfig {
 	toolExtensions: { work: Extension; review: Extension };
 	initConversation?: (tx: Tx, conversationId: ConversationId) => Promise<void>;
 	logger: Logger;
-}
-
-interface EntryLike {
-	kind: string;
-	model?: readonly unknown[];
-}
-
-export function assistantText(entries: readonly EntryLike[]): string {
-	for (const entry of entries) {
-		if (entry.kind !== AssistantEntry.kind) continue;
-		const parts: string[] = [];
-		for (const raw of entry.model ?? []) {
-			const message = raw as { role?: string; content?: unknown };
-			if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				const candidate = block as { type?: string; text?: string };
-				if (candidate.type === "text" && typeof candidate.text === "string") {
-					parts.push(candidate.text);
-				}
-			}
-		}
-		const text = parts.join("\n").trim();
-		if (text !== "") return text;
-	}
-	return "";
-}
-
-function failure(reason: string, detail: JsonValue | undefined, aborted: boolean): AgentRunResult {
-	if (aborted || reason === "aborted") {
-		return {
-			status: "aborted",
-			finalText: "",
-			error: "The agent run was cancelled.",
-			retryable: false,
-		};
-	}
-	const retryable =
-		reason === "model_error" || reason === "interrupted" || reason === "unknown";
-	const suffix =
-		detail === undefined
-			? ""
-			: `: ${typeof detail === "string" ? detail : JSON.stringify(detail)}`.slice(0, 3000);
-	return {
-		status: "failed",
-		finalText: "",
-		error: `Pi could not finish this run (${reason})${suffix}`,
-		retryable,
-		reason,
-	};
 }
 
 async function conversationFor(
@@ -141,126 +91,51 @@ export async function runDurableAgent(
 		};
 	}
 
-	let submission: Submission;
-	try {
-		submission = await conversation.submit(
-			{
-				type: "input",
-				content: options.prompt,
-				requestId: `job:${config.jobId}:${config.attempt}`,
-				whenBusy: "reject",
-			},
-			context,
-		);
-	} catch (error) {
-		if (options.signal.aborted) {
-			return failure("aborted", undefined, true);
-		}
-		return {
-			status: "failed",
-			finalText: "",
-			error: `Could not submit work to Pi: ${errorMessage(error)}`,
-			retryable: true,
-		};
-	}
-
 	options.onLog?.("Pi run started");
-	let timedOut = false;
-	const abortConversation = () => {
-		void conversation.abort(BACKGROUND_CONTEXT).catch((error) => {
-			config.logger.debug("Could not abort agent conversation", { error });
-		});
-	};
-	const timer = setTimeout(() => {
-		timedOut = true;
-		config.logger.warn("Agent run timed out; aborting the conversation", {
-			jobId: config.jobId,
-			timeoutMs: options.timeoutMs,
-		});
-		abortConversation();
-	}, options.timeoutMs);
-	timer.unref();
-
-	const waitPromise = submission.wait(context);
-	const abortedSignal = new Promise<"aborted">((resolve) => {
-		const onAbort = () => resolve("aborted");
-		if (options.signal.aborted) {
-			onAbort();
-			return;
-		}
-		options.signal.addEventListener("abort", onAbort, { once: true });
+	const turn = await runConversationTurn({
+		conversation,
+		content: options.prompt,
+		requestId: `job:${config.jobId}:${config.attempt}`,
+		whenBusy: "reject",
+		timeoutMs: options.timeoutMs,
+		signal: options.signal,
+		context,
+		onTimeout: () => {
+			config.logger.warn("Agent run timed out; aborting the conversation", {
+				jobId: config.jobId,
+				timeoutMs: options.timeoutMs,
+			});
+		},
 	});
-
-	let settled: SettledSubmissionRecord;
-	try {
-		const outcome = await Promise.race([waitPromise, abortedSignal]);
-		if (outcome === "aborted") {
-			waitPromise.catch(() => {});
-			return failure("aborted", undefined, true);
-		}
-		settled = outcome;
-	} catch (error) {
-		if (options.signal.aborted) {
-			return failure("aborted", undefined, true);
-		}
+	if (turn.kind !== "done") {
+		const failure = describeTurnFailure(turn, { who: "Pi", what: "this request" });
 		return {
-			status: "failed",
+			status: failure.status,
 			finalText: "",
-			error: `Pi run failed: ${errorMessage(error)}`,
-			retryable: true,
+			error: failure.error,
+			retryable: failure.retryable,
+			...(failure.reason ? { reason: failure.reason } : {}),
 		};
-	} finally {
-		clearTimeout(timer);
-	}
-
-	if (timedOut) {
-		return {
-			status: "timeout",
-			finalText: "",
-			error: "Pi timed out while working on this request.",
-			retryable: false,
-		};
-	}
-	if (options.signal.aborted) {
-		return failure("aborted", undefined, true);
-	}
-	if (settled.status !== "done") {
-		return failure(settled.reason, settled.detail, false);
 	}
 
 	options.onLog?.("Pi run finished");
-	try {
-		const page = await conversation.entries({}, 200, undefined, context);
-		const answer =
-			settled.answer !== undefined
-				? page.items.find((entry) => entry.id === settled.answer)
-				: undefined;
-		const cacheMetrics = summarizePromptCache(page.items);
-		if (cacheMetrics.requests > 0) {
-			await config.harness
-				.commit(async (tx) => {
-					const doc = await tx.doc(JobDoc, config.jobId, null);
-					doc.cacheMetrics = cacheMetrics;
-					doc.updatedAt = Date.now();
-					return undefined;
-				}, context)
-				.catch((error) => {
-					config.logger.debug("Could not persist prompt cache metrics", { error });
-				});
-		}
-		return {
-			status: "done",
-			finalText: assistantText(answer ? [answer] : page.items),
-			error: null,
-			retryable: false,
-			...(cacheMetrics.requests > 0 ? { cacheMetrics } : {}),
-		};
-	} catch (error) {
-		return {
-			status: "done",
-			finalText: "",
-			error: `Could not read the agent answer: ${errorMessage(error)}`,
-			retryable: false,
-		};
+	if (turn.cacheMetrics.requests > 0) {
+		await config.harness
+			.commit(async (tx) => {
+				const doc = await tx.doc(JobDoc, config.jobId, null);
+				doc.cacheMetrics = turn.cacheMetrics;
+				doc.updatedAt = Date.now();
+				return undefined;
+			}, context)
+			.catch((error) => {
+				config.logger.debug("Could not persist prompt cache metrics", { error });
+			});
 	}
+	return {
+		status: "done",
+		finalText: turn.finalText,
+		error: null,
+		retryable: false,
+		...(turn.cacheMetrics.requests > 0 ? { cacheMetrics: turn.cacheMetrics } : {}),
+	};
 }

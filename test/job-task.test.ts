@@ -426,19 +426,22 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 		cancelRepoJobs:
 			options.cancelRepoJobs ?? (async () => ({ cancelled: 0, running: 0 })),
 		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
-		...(options.codingHost === false
-			? {}
-			: {
-					workspaceFactory: (workspaceOptions) =>
-						createLocalWorkspace({
-							...workspaceOptions,
-							...(options.remoteUrl
-								? { remoteUrlForRepo: () => options.remoteUrl! }
-								: {}),
-						}),
-					toolExtensions: { work: WorkTools, review: ReviewTools },
-					briefRunnerFactory: createLocalBriefRunner,
-				}),
+		coding:
+			options.codingHost === false
+				? { kind: "none" }
+				: {
+						kind: "local",
+						workspaceFactory: (workspaceOptions) =>
+							createLocalWorkspace({
+								...workspaceOptions,
+								...(options.remoteUrl
+									? { remoteUrlForRepo: () => options.remoteUrl! }
+									: {}),
+							}),
+						toolExtensions: { work: WorkTools, review: ReviewTools },
+						briefRunnerFactory: createLocalBriefRunner,
+						env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workspaceRoot }),
+					},
 	});
 	registry.install({ name: "pig.jobs", tasks: [jobTask] });
 	harness.resume();

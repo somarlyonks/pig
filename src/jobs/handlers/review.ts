@@ -20,7 +20,7 @@ import {
 import { skippedOutcome, type CodingJobContext, type JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
 import type { ReviewJobRequest } from "../types.ts";
-import { briefIdFor } from "../brief.ts";
+import { assertBriefCompleted, briefIdFor } from "../brief.ts";
 import { asRecord } from "../../json.ts";
 
 const MAX_FILES = 300;
@@ -474,19 +474,10 @@ function assertReviewBriefSucceeded(
 	changedFilesCount: number,
 	budget: number,
 ): void {
-	if (briefResult.status === "aborted") {
-		throw new Error(briefResult.error ?? "The review brief was cancelled.");
-	}
-	if (briefResult.reason === "turn_limit") {
+	if (briefResult.status !== "done" && briefResult.reason === "turn_limit") {
 		throw new PermanentJobError(reviewTurnLimitMessage(changedFilesCount, budget));
 	}
-	if (briefResult.status !== "done") {
-		const message = briefResult.error ?? "Pi could not finish this review.";
-		if (briefResult.retryable) {
-			throw new TransientJobError(message);
-		}
-		throw new PermanentJobError(message);
-	}
+	assertBriefCompleted(briefResult, "Pi could not finish this review.");
 }
 
 async function executeReview(
