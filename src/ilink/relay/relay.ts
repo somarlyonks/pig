@@ -16,6 +16,7 @@ import {
 	randomMediaKey,
 } from "./media-crypto.ts";
 import { WorkerClientError, type IlinkWorkerClient } from "./worker-client.ts";
+import { errorMessage } from "../../error-text.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_TEXT_LENGTH = 4_000;
@@ -130,10 +131,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 		}
 		signal.addEventListener("abort", done, { once: true });
 	});
-}
-
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 function clampLongPollMs(value: number): number {
@@ -290,7 +287,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		try {
 			await worker.postStatus("expired", reason.slice(0, 500));
 		} catch (error) {
-			logger.warn("Could not report the expired session", { error: errorText(error) });
+			logger.warn("Could not report the expired session", { error: errorMessage(error) });
 		}
 	}
 
@@ -331,7 +328,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 				logger.warn("Could not bridge inbound iLink media; keeping text placeholder", {
 					messageId,
 					kind: descriptor.kind,
-					error: errorText(error),
+					error: errorMessage(error),
 				});
 			}
 		}
@@ -421,7 +418,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 							continue;
 						}
 						logger.debug("iLink notifystart failed; continuing to poll", {
-							error: errorText(error),
+							error: errorMessage(error),
 						});
 					}
 				}
@@ -430,7 +427,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 				status.lastError = null;
 			} catch (error) {
 				if (stop.signal.aborted) break;
-				status.lastError = errorText(error);
+				status.lastError = errorMessage(error);
 				if (error instanceof IlinkApiError && error.sessionExpired) {
 					await markExpired(error.message);
 					continue;
@@ -481,7 +478,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 				}
 				throw new RelayHttpError(502, error.message);
 			}
-			throw new RelayHttpError(502, errorText(error));
+			throw new RelayHttpError(502, errorMessage(error));
 		}
 	}
 
@@ -524,7 +521,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 				try {
 					await deliverOutboxItem(poll.item);
 				} catch (error) {
-					deliveryError = errorText(error);
+					deliveryError = errorMessage(error);
 				}
 				const ackEpoch = outboxWorkEpoch;
 				const ack = await worker.ackOutbox(poll.item.id, deliveryError, true);
@@ -539,7 +536,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 				}
 				backoffMs = Math.min(maxBackoffMs, backoffMs === 0 ? 1_000 : backoffMs * 2);
 				logger.warn("iLink outbox poll failed; backing off", {
-					error: errorText(error),
+					error: errorMessage(error),
 					backoffMs,
 				});
 				await sleep(backoffMs, stop.signal);
@@ -552,7 +549,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 			try {
 				await refreshState();
 			} catch (error) {
-				throw new RelayHttpError(503, `could not load iLink state: ${errorText(error)}`);
+				throw new RelayHttpError(503, `could not load iLink state: ${errorMessage(error)}`);
 			}
 		}
 		const peerId = requiredString(body, "peerId", 200);
@@ -606,8 +603,8 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		server = createServer((request, response) => {
 			handle(request, response).catch((error) => {
 				const statusCode = error instanceof RelayHttpError ? error.status : 500;
-				if (statusCode >= 500) logger.warn("Relay request failed", { error: errorText(error) });
-				if (!response.headersSent) sendJson(response, statusCode, { error: errorText(error) });
+				if (statusCode >= 500) logger.warn("Relay request failed", { error: errorMessage(error) });
+				if (!response.headersSent) sendJson(response, statusCode, { error: errorMessage(error) });
 			});
 		});
 		const listenPort = options.port;

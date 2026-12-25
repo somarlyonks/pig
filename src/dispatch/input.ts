@@ -1,4 +1,5 @@
 import { isValidDispatchKey, type DispatchPlanInput } from "./plan.ts";
+import { asRecord } from "../json.ts";
 
 export interface DispatchEnvelopeInput {
 	value: unknown;
@@ -8,12 +9,6 @@ export interface DispatchEnvelopeInput {
 export type DispatchEnvelopeResult =
 	| { ok: true; input: DispatchPlanInput }
 	| { ok: false; error: string };
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
-}
 
 export function parseDispatchEnvelope(
 	options: DispatchEnvelopeInput,

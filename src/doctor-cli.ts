@@ -5,6 +5,7 @@ import { createGitHubClients } from "./github/app.ts";
 import { createLogger } from "./logger.ts";
 import { isRepositoryName, repoKey } from "./repositories.ts";
 import { failedChecks, formatChecks, runDoctor } from "./doctor.ts";
+import { errorMessage } from "./error-text.ts";
 
 async function main(): Promise<void> {
 	const arguments_ = process.argv
@@ -25,7 +26,7 @@ async function main(): Promise<void> {
 		config = loadConfig();
 	} catch (error) {
 		process.stderr.write(
-			`✗ config: ${error instanceof Error ? error.message : String(error)}\n`,
+			`✗ config: ${errorMessage(error)}\n`,
 		);
 		process.exit(1);
 	}

@@ -1,6 +1,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { extractJsonObject } from "../agent/contract.ts";
+import { asRecord } from "../json.ts";
 
 export type ResolvedIntent =
 	| { kind: "work"; instructions: string }
@@ -74,12 +75,6 @@ function userPrompt(text: string, context: IntentContext): string {
 		"</comment>",
 	);
 	return lines.join("\n");
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
 }
 
 export function parseIntent(record: Record<string, unknown> | null, fallbackText: string): ResolvedIntent {

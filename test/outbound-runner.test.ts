@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import {
 	RunnerBridge,
 	OutboundRunnerClient,
-	legacyRunnerCall,
 	type RunnerCall,
 	type RunnerCallRecord,
 } from "../src/durable/outbound-runner.ts";
@@ -238,30 +237,6 @@ test("never dispatches a call the runner already received", async () => {
 	assert.equal(
 		takeNextCallForDispatch({ calls: { c2: newer, c1: fresh } })?.id,
 		"c1",
-	);
-});
-
-test("reports a retired single-slot runner call so a host can clear it", () => {
-	assert.equal(legacyRunnerCall(null), null);
-	assert.equal(
-		legacyRunnerCall({
-			callId: "",
-			operation: "",
-			args: {},
-			createdAt: 0,
-			deliveredAt: null,
-		}),
-		null,
-	);
-	assert.deepEqual(
-		legacyRunnerCall({
-			callId: "c1",
-			operation: "run-brief",
-			args: { briefId: "job-1:a1" },
-			createdAt: 1,
-			deliveredAt: 5,
-		}),
-		{ callId: "c1", operation: "run-brief", delivered: true },
 	);
 });
 

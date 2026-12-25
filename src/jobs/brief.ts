@@ -8,6 +8,7 @@ import type { Logger } from "../logger.ts";
 import { repoDigest } from "../repositories.ts";
 
 import type { JobWorkspace } from "../durable/workspace.ts";
+import { PermanentJobError, TransientJobError } from "./errors.ts";
 import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
 import type {
 	BriefModelSpec,
@@ -126,3 +127,23 @@ export interface BriefRunnerOptions {
 }
 
 export type BriefRunnerFactory = (options: BriefRunnerOptions) => BriefRunner;
+
+/**
+ * Turns a brief's normalized status into the error a handler must throw. A
+ * cancelled brief is an abort, a retryable failure is transient, and anything
+ * else is permanent — one rule for every kind of brief.
+ */
+export function assertBriefCompleted(
+	result: { status: "done" | "failed" | "timeout" | "aborted"; error: string | null; retryable: boolean },
+	fallback: string,
+): void {
+	if (result.status === "aborted") {
+		throw new Error(result.error ?? "The brief was cancelled.");
+	}
+	if (result.status === "done") return;
+	const message = result.error ?? fallback;
+	if (result.retryable) {
+		throw new TransientJobError(message);
+	}
+	throw new PermanentJobError(message);
+}

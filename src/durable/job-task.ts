@@ -6,7 +6,6 @@ import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	defineTask,
 	type ConversationId,
-	type Extension,
 	type Harness,
 	type RunningTask,
 	type Task,
@@ -47,6 +46,8 @@ import { ModelResolutionError, resolveModel } from "./models.ts";
 import { resolveIntentForJob } from "./intent-step.ts";
 import { JobDoc, RepoDoc, appendEvent, type JobDocValue } from "./docs.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
+import { jobTaskNameFor, type CodingHost } from "./coding-host.ts";
+import { createRemoteBriefRunner } from "./remote-brief.ts";
 import type { JobCrashHooks } from "./crash-hooks.ts";
 import {
 	ackText,
@@ -59,13 +60,11 @@ import { repoKey } from "../repositories.ts";
 import { ProgressComment } from "./progress.ts";
 import {
 	CODING_NEEDS_HOST_MESSAGE,
-	JOB_TASK_NAME,
 	type JobTaskInput,
 	type JobTaskCheckpoint,
 	type JobTaskResult,
 } from "./task-types.ts";
 
-export { JOB_TASK_NAME };
 export type { JobTaskInput, JobTaskCheckpoint, JobTaskResult };
 
 export type JobTaskDefinition = Task<
@@ -84,21 +83,8 @@ export interface JobTaskDeps {
 	harness: Harness;
 	listJobs(repo: string, limit: number): Promise<JobSummary[]>;
 	cancelRepoJobs(repo: string, exceptTaskId: TaskId): Promise<{ cancelled: number; running: number }>;
-	/** Present on hosts that run short briefs in-process (the Node host). */
-	workspaceFactory?: WorkspaceFactory;
-	toolExtensions?: { work: Extension; review: Extension };
-	/**
-	 * Builds the host's single coding execution path (in-process or remote). Its
-	 * absence is what makes a host non-coding: `work` and `review` then end with a
-	 * notice instead of trying to code, so a host cannot claim one and lack the
-	 * other.
-	 */
-	briefRunnerFactory?: BriefRunnerFactory;
-	/** Defaults to `pig.job`; an orchestration-only host registers its own name. */
-	taskName?: string;
-	/** Present when briefs execute on a remote runner rather than in this process. */
-	runnerTransport?: RunnerBriefTransport;
-	remoteUrlForRepo?: (repo: string) => string;
+	/** Where this host runs coding briefs; also what names the task. */
+	coding: CodingHost;
 	decisionFetch?: typeof globalThis.fetch;
 	crashHooks?: JobCrashHooks;
 }
@@ -371,7 +357,22 @@ function buildBaseContext(
 }
 
 function runsCoding(deps: JobTaskDeps): boolean {
-	return deps.briefRunnerFactory !== undefined;
+	return deps.coding.kind !== "none";
+}
+
+/** The host's one coding path: an in-process brief, a remote brief, or none. */
+function briefRunnerFactoryFor(coding: CodingHost): BriefRunnerFactory | null {
+	if (coding.kind === "local") return coding.briefRunnerFactory;
+	if (coding.kind === "remote") return createRemoteBriefRunner;
+	return null;
+}
+
+function workspaceFactoryFor(coding: CodingHost): WorkspaceFactory | null {
+	return coding.kind === "local" ? coding.workspaceFactory : null;
+}
+
+function runnerTransportFor(coding: CodingHost): RunnerBriefTransport | null {
+	return coding.kind === "remote" ? coding.transport : null;
 }
 
 function buildBriefRunner(
@@ -384,14 +385,14 @@ function buildBriefRunner(
 	workspace: JobWorkspace | null,
 	base: OrchestrationContext,
 ): BriefRunner | null {
-	const factory = deps.briefRunnerFactory;
+	const factory = briefRunnerFactoryFor(deps.coding);
 	const model = prepared.resolvedModel;
 	if (!model || !factory) {
 		return null;
 	}
 	const jobId = jobKey(task.id);
 	const hasWebTools = Boolean(deps.config.deepseekApiKey || deps.config.exaApiKey);
-	const transportMode = Boolean(deps.runnerTransport?.runBrief);
+	const remote = deps.coding.kind === "remote";
 	return factory({
 		logger: deps.logger,
 		harness: deps.harness,
@@ -403,14 +404,18 @@ function buildBriefRunner(
 		model,
 		thinking: prepared.settings.thinking,
 		instructions: {
-			work: jobInstructions("work", hasWebTools && !transportMode),
-			review: jobInstructions("review", hasWebTools && !transportMode),
+			work: jobInstructions("work", hasWebTools && !remote),
+			review: jobInstructions("review", hasWebTools && !remote),
 		},
-		...(deps.toolExtensions ? { toolExtensions: deps.toolExtensions } : {}),
+		...(deps.coding.kind === "local"
+			? { toolExtensions: deps.coding.toolExtensions }
+			: {}),
 		workspace,
 		context,
 		remoteUrl:
-			deps.remoteUrlForRepo?.(task.input.repo) ?? `https://github.com/${task.input.repo}.git`,
+			(deps.coding.kind === "remote"
+				? deps.coding.remoteUrlForRepo?.(task.input.repo)
+				: undefined) ?? `https://github.com/${task.input.repo}.git`,
 		getGitToken: () => getInstallationToken(deps, tokens, task.input.installationId),
 		addEvent: base.addEvent,
 		recordCacheMetrics: async (metrics) => {
@@ -421,7 +426,7 @@ function buildBriefRunner(
 				return undefined;
 			}, context);
 		},
-		...(deps.runnerTransport ? { transport: deps.runnerTransport } : {}),
+		...(deps.coding.kind === "remote" ? { transport: deps.coding.transport } : {}),
 	});
 }
 
@@ -710,12 +715,13 @@ async function runPhase(
 				}, context);
 			}
 		}
+		const workspaceFactory = workspaceFactoryFor(deps.coding);
 		if (
 			(request.kind === "work" || request.kind === "review") &&
-			deps.workspaceFactory &&
+			workspaceFactory &&
 			runsCoding(deps)
 		) {
-			workspace = await deps.workspaceFactory({
+			workspace = await workspaceFactory({
 				config: deps.config,
 				input: task.input,
 				taskId: task.id,
@@ -808,14 +814,16 @@ async function abortPhase(
 			resolvedIntentKind === "work" ||
 			resolvedIntentKind === "review")
 	) {
-		if (deps.runnerTransport?.cancelBrief) {
+		const transport = runnerTransportFor(deps.coding);
+		const workspaceFactory = workspaceFactoryFor(deps.coding);
+		if (transport) {
 			// One attempt runs one brief, so one cancellation is the whole fan-out.
 			const briefId = briefIdFor(input.repo, jobKey(task.id), task.state.checkpoint.attempt);
-			await Promise.allSettled([deps.runnerTransport.cancelBrief(briefId)]);
+			await Promise.allSettled([transport.cancelBrief(briefId)]);
 		}
-		if (!deps.runnerTransport?.runBrief && deps.workspaceFactory) {
+		if (!transport && workspaceFactory) {
 			try {
-				const workspace = await deps.workspaceFactory({
+				const workspace = await workspaceFactory({
 					config: deps.config,
 					input,
 					taskId: task.id,
@@ -854,7 +862,7 @@ async function abortPhase(
 export function createJobTask(deps: JobTaskDeps): JobTaskDefinition {
 	const tokens = new Map<number, { token: string; expiresAt: number }>();
 	return defineTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>({
-		name: deps.taskName ?? JOB_TASK_NAME,
+		name: jobTaskNameFor(deps.coding),
 		version: 1,
 		initial: (input) => ({
 			phase: "run",

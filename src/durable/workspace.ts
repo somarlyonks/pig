@@ -1,5 +1,6 @@
 import type { ConversationId, TaskId, Tx } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../config.ts";
+import type { WorkArtifactWorkspace } from "../jobs/work-artifact.ts";
 import type { JobTaskInput } from "./task-types.ts";
 
 export interface CheckoutRequest {
@@ -14,30 +15,15 @@ export interface Checkout {
 	baseSha: string;
 }
 
-export interface CommitOptions {
-	message: string;
-	name: string;
-	email: string;
-}
-
-export interface PushOptions {
-	branch: string;
-	force: boolean;
-}
-
-export interface JobWorkspace {
+/**
+ * A job checkout: the publishable-change operations every host shares (see
+ * `WorkArtifactWorkspace`), plus the checkout lifecycle only an in-process host
+ * needs.
+ */
+export interface JobWorkspace extends WorkArtifactWorkspace {
 	readonly id: string;
 	prepareCheckout(request: CheckoutRequest): Promise<Checkout>;
-	headCommit(): Promise<string>;
-	resetSoftTo(sha: string): Promise<void>;
 	writeFile(path: string, content: string | Uint8Array): Promise<void>;
-	readTextFile(path: string): Promise<string | null>;
-	removePath(path: string): Promise<void>;
-	listChangedPaths(): Promise<string[]>;
-	revertWorkflowChanges(paths: string[]): Promise<{ reverted: string[] }>;
-	commitAll(options: CommitOptions): Promise<string | null>;
-	pushBranch(options: PushOptions): Promise<void>;
-	resetConfig(): Promise<void>;
 	initConversation(tx: Tx, conversationId: ConversationId): Promise<void>;
 	cleanup(): Promise<void>;
 }

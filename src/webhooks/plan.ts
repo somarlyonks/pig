@@ -8,6 +8,7 @@ import type {
 import { servesRepo } from "../repositories.ts";
 import { extractRepository } from "./extract.ts";
 import { parseMentionCommand, type ParsedCommand } from "./commands.ts";
+import { asRecord } from "../json.ts";
 
 export interface AdmissionPlan {
 	installationId: number;
@@ -51,12 +52,6 @@ interface CommandJobInput {
 	command: ParsedCommand;
 	keyPrefix: string;
 	now: number;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
 }
 
 function asString(value: unknown): string | null {

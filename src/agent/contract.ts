@@ -1,4 +1,5 @@
 import type { ReviewSide } from "../diff.ts";
+import { asRecord } from "../json.ts";
 
 export interface WorkResult {
 	title: string | null;
@@ -22,12 +23,6 @@ export interface ReviewResult {
 	summary: string;
 	verdict: ReviewVerdict;
 	findings: ReviewFinding[];
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
 }
 
 export function extractJsonObject(text: string): Record<string, unknown> | null {

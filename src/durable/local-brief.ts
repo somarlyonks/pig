@@ -18,23 +18,22 @@ import { collectWorkResult } from "../jobs/work-artifact.ts";
 import type { JobWorkspace } from "./workspace.ts";
 import { runDurableAgent } from "./agent.ts";
 import {
+	reviewBriefResult,
 	serializeBriefModel,
 	serializeDiffIndex,
 	type ReviewBriefRequest,
 	type ReviewBriefResult,
+	workBriefResult,
 	type WorkBriefRequest,
 	type WorkBriefResult,
 } from "./runner-brief.ts";
+import { errorMessage } from "../error-text.ts";
 
 const MAX_DIFF_PARSE_BYTES = 5 * 1024 * 1024;
 const MAX_DIFF_PROMPT_BYTES = 512 * 1024;
 
 function modelRef(options: BriefRunnerOptions): ModelRef {
 	return { provider: options.model.provider, modelId: options.model.id };
-}
-
-function describeError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 async function fetchPullRequestDiff(
@@ -141,13 +140,11 @@ export class LocalBriefRunner implements BriefRunner {
 			const diffIndex = serializeDiffIndex(prepared.diffIndex);
 			if (run.status !== "done") {
 				return {
-					kind: "review",
-					briefId: brief.briefId,
+					...reviewBriefResult(brief.briefId),
 					status: run.status,
 					...(run.reason ? { reason: run.reason } : {}),
 					error: run.error,
 					retryable: run.retryable,
-					review: null,
 					finalText: run.finalText,
 					diffIndex,
 					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
@@ -157,11 +154,7 @@ export class LocalBriefRunner implements BriefRunner {
 				parseReviewContent(await this.workspace.readTextFile(".pig/review.json")) ??
 				parseReviewRecord(extractJsonObject(run.finalText));
 			return {
-				kind: "review",
-				briefId: brief.briefId,
-				status: "done",
-				error: null,
-				retryable: false,
+				...reviewBriefResult(brief.briefId),
 				review,
 				finalText: run.finalText,
 				diffIndex,
@@ -170,23 +163,16 @@ export class LocalBriefRunner implements BriefRunner {
 		} catch (error) {
 			if (signal.aborted) {
 				return {
-					kind: "review",
-					briefId: brief.briefId,
+					...reviewBriefResult(brief.briefId),
 					status: "aborted",
 					error: "The review brief was cancelled.",
-					retryable: false,
-					review: null,
-					finalText: "",
 				};
 			}
 			return {
-				kind: "review",
-				briefId: brief.briefId,
+				...reviewBriefResult(brief.briefId),
 				status: "failed",
-				error: describeError(error),
+				error: errorMessage(error),
 				retryable: true,
-				review: null,
-				finalText: "",
 			};
 		}
 	}
@@ -194,10 +180,9 @@ export class LocalBriefRunner implements BriefRunner {
 	async runWorkBrief(brief: WorkBriefRequest, signal: AbortSignal): Promise<WorkBriefResult> {
 		if (brief.localBranch === brief.defaultBranch) {
 			return {
-				...emptyWorkResult(brief.briefId, ""),
+				...workBriefResult(brief.briefId),
 				status: "failed",
 				error: "Refusing to work directly on the repository default branch.",
-				retryable: false,
 			};
 		}
 		const { options } = this;
@@ -213,7 +198,7 @@ export class LocalBriefRunner implements BriefRunner {
 			const run = await this.#run(brief, "work", checkout.repoDir, signal);
 			if (run.status !== "done") {
 				return {
-					...emptyWorkResult(brief.briefId, baseSha),
+					...workBriefResult(brief.briefId, baseSha),
 					status: run.status,
 					...(run.reason ? { reason: run.reason } : {}),
 					error: run.error,
@@ -234,16 +219,15 @@ export class LocalBriefRunner implements BriefRunner {
 		} catch (error) {
 			if (signal.aborted) {
 				return {
-					...emptyWorkResult(brief.briefId, baseSha),
+					...workBriefResult(brief.briefId, baseSha),
 					status: "aborted",
 					error: "The work brief was cancelled.",
-					retryable: false,
 				};
 			}
 			return {
-				...emptyWorkResult(brief.briefId, baseSha),
+				...workBriefResult(brief.briefId, baseSha),
 				status: "failed",
-				error: describeError(error),
+				error: errorMessage(error),
 				retryable: true,
 			};
 		}
@@ -287,23 +271,6 @@ export class LocalBriefRunner implements BriefRunner {
 			options.context,
 		);
 	}
-}
-
-function emptyWorkResult(briefId: string, baseSha: string): WorkBriefResult {
-	return {
-		kind: "work",
-		briefId,
-		status: "done",
-		error: null,
-		retryable: false,
-		baseSha,
-		finalText: "",
-		workResult: null,
-		changedPaths: [],
-		revertedWorkflows: [],
-		commitSha: null,
-		pushed: false,
-	};
 }
 
 export function createLocalBriefRunner(options: BriefRunnerOptions): BriefRunner {

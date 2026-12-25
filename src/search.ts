@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "
 import { delimiter, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { isSafeRepositoryPath } from "./diff.ts";
+import { errorMessage } from "./error-text.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -231,7 +232,7 @@ export async function grepRepository(repoDir: string, options: GrepOptions): Pro
 			: pattern;
 		matcher = new RegExp(source, options.ignoreCase ? "i" : "");
 	} catch (error) {
-		throw new Error(`Invalid regex pattern: ${error instanceof Error ? error.message : String(error)}`);
+		throw new Error(`Invalid regex pattern: ${errorMessage(error)}`);
 	}
 	const files: string[] = [];
 	const targetStat = lstatSync(target);

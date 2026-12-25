@@ -41,14 +41,9 @@ export interface RepoDocValue {
 	tailTaskId: number | null;
 }
 
-const CHECKPOINT_EVERY = 50;
-
-export const JobDoc = defineDocFamily<JobDocValue, null>({
-	kind: "pig.job",
-	version: 1,
-	scope: "session",
-	family: true,
-	initial: () => ({
+/** The state of a job that has not started yet; also the shape a missing doc reads as. */
+export function emptyJobDoc(): JobDocValue {
+	return {
 		status: "queued",
 		checkpoint: null,
 		progressCommentId: null,
@@ -62,7 +57,17 @@ export const JobDoc = defineDocFamily<JobDocValue, null>({
 		cacheMetrics: null,
 		events: [],
 		updatedAt: 0,
-	}),
+	};
+}
+
+const CHECKPOINT_EVERY = 50;
+
+export const JobDoc = defineDocFamily<JobDocValue, null>({
+	kind: "pig.job",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: emptyJobDoc,
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= CHECKPOINT_EVERY,
 });
 

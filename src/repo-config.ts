@@ -1,4 +1,6 @@
 import { parse as parseYaml } from "yaml";
+import { asRecord } from "./json.ts";
+import { errorMessage } from "./error-text.ts";
 
 export type RequestChangesPolicy = "blocker" | "any" | "never";
 
@@ -53,12 +55,6 @@ export function defaultRepoConfig(defaultTimeoutMinutes = 30): RepoConfig {
 			allow: [],
 		},
 	};
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
 }
 
 function readString(
@@ -130,7 +126,7 @@ export function parseRepoConfig(text: string, defaults: RepoConfig): RepoConfigR
 	} catch (error) {
 		return {
 			config: defaults,
-			warnings: [`Invalid YAML: ${error instanceof Error ? error.message : String(error)}`],
+			warnings: [`Invalid YAML: ${errorMessage(error)}`],
 		};
 	}
 

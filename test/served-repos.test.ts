@@ -4,11 +4,7 @@ import type { Octokit } from "@octokit/rest";
 import type { GitHubClients } from "../src/github/app.ts";
 import { answerRunnerRepos } from "../src/cloudflare/runner-repos.ts";
 import { resolveServedRepos } from "../src/github/served-repos.ts";
-import {
-	fetchServedRepos,
-	legacyRepoListWarning,
-	parseRunnerUrl,
-} from "../src/runner/repos.ts";
+import { fetchServedRepos, parseRunnerUrl } from "../src/runner/repos.ts";
 
 function fakeClients(repositoriesByInstallation: Record<number, unknown[]>) {
 	const installations = Object.keys(repositoriesByInstallation).map((id) => ({
@@ -297,16 +293,6 @@ test("the runner URL is checked where a wrong scheme can still be named", () => 
 	assert.deepEqual(parseRunnerUrl("pig.example.com"), {
 		error: "PIG_RUNNER_URL is not a URL: pig.example.com",
 	});
-});
-
-test("a leftover per-runner repository list is reported, not obeyed", () => {
-	assert.equal(legacyRepoListWarning(undefined), null);
-	assert.equal(legacyRepoListWarning("   "), null);
-	assert.equal(legacyRepoListWarning(""), null);
-	assert.match(
-		legacyRepoListWarning("owner/name") ?? "",
-		/the Worker lists the repositories/,
-	);
 });
 
 test("an incomplete answer is passed on to the runner", async () => {

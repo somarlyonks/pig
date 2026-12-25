@@ -1,6 +1,7 @@
 import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
 import type { DispatchPlanInput } from "../dispatch/plan.ts";
 import { isRepositoryName, repoKey } from "../repositories.ts";
+import { errorMessage } from "../error-text.ts";
 
 /**
  * Direct bridge from `IlinkDurableObject` to `RepoDurableObject`. Inside
@@ -55,7 +56,7 @@ export function createIlinkGitHubTools(bridge: IlinkGitHubBridge): Extension {
 				return textResult(JSON.stringify(jobs));
 			} catch (error) {
 				return textResult(
-					`Could not list jobs for ${repo}: ${error instanceof Error ? error.message : String(error)}`,
+					`Could not list jobs for ${repo}: ${errorMessage(error)}`,
 					true,
 				);
 			}

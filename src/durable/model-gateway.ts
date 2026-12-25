@@ -8,6 +8,8 @@ import type {
 import { createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { asRecord } from "../json.ts";
+import { errorMessage } from "../error-text.ts";
 
 /** Provider id a gateway registers under, so `PIG_MODEL=gateway/<model id>`. */
 export const MODEL_GATEWAY_PROVIDER_ID = "gateway";
@@ -72,7 +74,7 @@ export function parseModelGateway(
 		parsed = JSON.parse(text);
 	} catch (error) {
 		throw new ModelGatewayConfigError(
-			`${variable} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+			`${variable} is not valid JSON: ${errorMessage(error)}`,
 		);
 	}
 	const record = asRecord(parsed);
@@ -325,8 +327,3 @@ function rejectUnknownFields(
 	}
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
-}

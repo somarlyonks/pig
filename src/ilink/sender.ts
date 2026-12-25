@@ -1,4 +1,5 @@
 import { signedIlinkHeaders } from "./signing.ts";
+import { errorMessage } from "../error-text.ts";
 
 export interface IlinkTextDelivery {
 	peerId: string;
@@ -204,7 +205,7 @@ export class RelaySender implements IlinkSender {
 			});
 		} catch (error) {
 			throw new IlinkDeliveryError(
-				`relay unreachable: ${error instanceof Error ? error.message : String(error)}`,
+				`relay unreachable: ${errorMessage(error)}`,
 				true,
 			);
 		}

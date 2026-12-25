@@ -1,6 +1,7 @@
 import { ILINK_DEFAULT_BASE_URL, IlinkClient } from "../protocol.ts";
 import { runIlinkLogin } from "./login.ts";
 import { IlinkWorkerClient } from "./worker-client.ts";
+import { errorMessage } from "../../error-text.ts";
 
 function required(name: string): string {
 	const value = process.env[name]?.trim();
@@ -51,6 +52,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-	process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+	process.stderr.write(`${errorMessage(error)}\n`);
 	process.exit(1);
 });

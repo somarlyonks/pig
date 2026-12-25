@@ -12,6 +12,7 @@ import {
 	createReadTool,
 	createWriteTool,
 } from "@earendil-works/pi-durable/tools";
+import { errorMessage } from "../error-text.ts";
 
 export { buildShellEnvironment } from "../shell-env.ts";
 import { buildShellEnvironment } from "../shell-env.ts";
@@ -124,7 +125,7 @@ export function createGrepTool(): ToolRegistration {
 				const suffix = result.truncated ? "\n…(results truncated)" : "";
 				return textResult(`${result.output}${suffix}`);
 			} catch (error) {
-				return textResult(error instanceof Error ? error.message : String(error), true);
+				return textResult(errorMessage(error), true);
 			}
 		},
 	});
@@ -148,7 +149,7 @@ export function createFindTool(): ToolRegistration {
 				const suffix = result.truncated ? "\n…(results truncated)" : "";
 				return textResult(`${result.files.join("\n")}${suffix}`);
 			} catch (error) {
-				return textResult(error instanceof Error ? error.message : String(error), true);
+				return textResult(errorMessage(error), true);
 			}
 		},
 	});

@@ -28,12 +28,6 @@ export function parseRunnerUrl(raw: string): { url: string } | { error: string }
 	return { url: raw.replace(/\/+$/, "") };
 }
 
-/** A leftover per-runner list is ignored now; say so once, at startup. */
-export function legacyRepoListWarning(raw: string | undefined): string | null {
-	if ((raw ?? "").trim() === "") return null;
-	return "Ignoring PIG_RUNNER_REPOS: the Worker lists the repositories";
-}
-
 export async function fetchServedRepos(options: {
 	pigUrl: string;
 	token: string;

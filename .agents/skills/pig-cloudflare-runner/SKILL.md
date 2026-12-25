@@ -15,7 +15,7 @@ The runner calls the Worker; the Worker never dials the runner. `src/runner/sess
 - There is no second (inbound) transport and no HTTP poll loop; do not reintroduce one. `PIG_RUNNER_TOKEN` on the Worker is the only switch between full mode and orchestration-only mode.
 - Model proxy: `POST /api/runner/model-proxy/<provider>/*` authenticates `PIG_RUNNER_TOKEN`, injects the Worker's real upstream provider/gateway key, and streams SSE/JSON responses back so the runner holds zero model provider keys.
 - `RunnerBridge` / `OutboundRunnerClient` in `src/durable/outbound-runner.ts` persist pending calls in `RunnerCallQueueDoc` (`pig.runner-calls`) so a running brief and a cancellation can run concurrently while preserving at-most-once dispatch across DO restarts.
-- The call is recorded before the hand-off with a delivery time. A call already handed out is never dispatched again; an instance that inherits one drops it and logs the unknown outcome. The retired single-slot `pig.runner-call` doc is read once for that same report and then cleared, so an inherited loss stays visible instead of sitting unread.
+- The call is recorded before the hand-off with a delivery time. A call already handed out is never dispatched again; an instance that inherits one reports the unknown outcome once, then clears the queue doc.
 - `RepoDurableObject` uses `ctx.acceptWebSocket(server, ["runner"])` and `ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"))` so an idle runner lets the DO hibernate at zero duration cost; `onCallPersisted` pushes new calls immediately over the open socket.
 - The runner retries `POST /runner/complete` and never re-runs an operation whose report was lost.
 
@@ -39,10 +39,13 @@ Enabling/disabling the runner changes the active task kind; old jobs of the othe
 - `src/cloudflare/config.ts` — Worker/DO config from env/secrets.
 - `src/cloudflare/env.ts` — bindings and optional provider keys.
 - `src/cloudflare/logger.ts` — console logger.
-- `src/durable/cloudflare-runtime.ts` — the runtime for both modes.
+- `src/durable/runtime.ts` — the one app assembly (`createPigRuntime`): models, Harness, `pig.job` task, admission and inspection closures. A host passes its storage and one `CodingHost` (`local`, `remote`, or `none`, defined in `src/durable/coding-host.ts` and handed whole to `createJobTask`), which alone decides the task name, the tool extensions, the brief transport, and whether coding needs a notice.
+- `src/durable/cloudflare-runtime.ts` — `createPigRuntime` plus Durable Object alarm wiring (`nextAlarm`/`wake`/`resume`).
 - `src/durable/alarm.ts` — `nextAlarmForTasks`.
 - `src/runner/main.ts` — runner process startup.
-- `src/runner/config.ts` — `RunnerConfig` and `RunnerError`.
+- `src/runner/repos.ts` — served-repository answer and URL parsing.
+- `src/runner/session.ts` — one WebSocket per repository, call dispatch, backoff.
+- `src/runner/errors.ts` — `RunnerError`.
 - `src/durable/repo-workspace.ts` — Git operations over an existing runner checkout.
 
 ## DO lifecycle

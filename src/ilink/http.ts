@@ -6,6 +6,7 @@ import {
 	ILINK_TIMESTAMP_HEADER,
 	verifyIlinkRequest,
 } from "./signing.ts";
+import { errorMessage } from "../error-text.ts";
 
 /** Operations forwarded to the account's Durable Object. */
 export type IlinkOperation =
@@ -320,7 +321,7 @@ export async function handleIlinkDoRequest(request: Request, runtime: IlinkRunti
 		}
 		return json({ error: "not found" }, 404);
 	} catch (error) {
-		return json({ error: error instanceof Error ? error.message : String(error) }, 500);
+		return json({ error: errorMessage(error) }, 500);
 	}
 }
 

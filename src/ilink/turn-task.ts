@@ -1,4 +1,4 @@
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { ImageContent, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
@@ -10,16 +10,15 @@ import {
 	type Harness,
 	type ModelRef,
 	type RunningTask,
-	type SettledSubmissionRecord,
 	type Task,
 	type TaskId,
 	type TaskRuntime,
 	type UserInput,
 } from "@earendil-works/pi-durable";
-import { assistantText } from "../durable/agent.ts";
+import { runConversationTurn } from "../durable/conversation-run.ts";
 import type { IlinkCrashHooks } from "../durable/crash-hooks.ts";
 import { ModelResolutionError, resolveModel } from "../durable/models.ts";
-import { summarizePromptCache, type PromptCacheMetrics } from "../durable/prompt-cache.ts";
+import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
 import type { Logger } from "../logger.ts";
 import {
 	IlinkCoalesceSignal,
@@ -32,6 +31,7 @@ import {
 import type { IlinkMediaStore } from "./http.ts";
 import { formatForWechat, splitForWechat, type IlinkMediaRef } from "./messages.ts";
 import { IlinkDeliveryError, type IlinkSender } from "./sender.ts";
+import { errorMessage } from "../error-text.ts";
 
 export const ILINK_TURN_TASK_NAME = "ilink.turn";
 
@@ -173,10 +173,6 @@ function agentLabel(
 	return `${ref.provider}/${ref.modelId}|${thinking ?? ""}|${hashText(instructions)}|${extNames}`;
 }
 
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 async function commitTurn(
 	runtime: Runtime,
 	context: Context,
@@ -258,44 +254,6 @@ async function peerConversation(
 	);
 }
 
-type WaitOutcome =
-	| { kind: "settled"; settled: SettledSubmissionRecord }
-	| { kind: "timeout" }
-	| { kind: "aborted" };
-
-async function waitForAnswer(
-	conversation: Conversation,
-	settledPromise: Promise<SettledSubmissionRecord>,
-	timeoutMs: number,
-	signal: AbortSignal,
-	logger: Logger,
-): Promise<WaitOutcome> {
-	let timedOut = false;
-	const timer = setTimeout(() => {
-		timedOut = true;
-		void conversation.abort(BACKGROUND_CONTEXT).catch((error) => {
-			logger.debug("Could not abort a timed-out WeChat conversation run", {
-				error: errorMessage(error),
-			});
-		});
-	}, timeoutMs);
-	(timer as { unref?: () => void }).unref?.();
-	const aborted = new Promise<"aborted">((resolve) => {
-		if (signal.aborted) resolve("aborted");
-		else signal.addEventListener("abort", () => resolve("aborted"), { once: true });
-	});
-	try {
-		const outcome = await Promise.race([settledPromise, aborted]);
-		if (outcome === "aborted") {
-			settledPromise.catch(() => {});
-			return { kind: "aborted" };
-		}
-		return timedOut ? { kind: "timeout" } : { kind: "settled", settled: outcome };
-	} finally {
-		clearTimeout(timer);
-	}
-}
-
 const MAX_INLINE_IMAGES = 4;
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
 
@@ -374,45 +332,40 @@ async function modelAnswer(
 	const beforePage = await conversation.entries({}, 1, undefined, context);
 	const beforeEntryId = beforePage.items[0]?.id ?? 0;
 	const content = await buildUserInput(deps, batch, model.supportsImage);
-	const submission = await conversation.submit(
-		{
-			type: "input",
-			content,
-			requestId: `ilink:${input.messageId}`,
-			whenBusy: "followUp",
-		},
-		context,
-	);
-	const outcome = await waitForAnswer(
+	const turn = await runConversationTurn({
 		conversation,
-		submission.wait(context),
-		deps.agent.timeoutMs,
-		runtime.signal,
-		deps.logger,
-	);
-	if (outcome.kind === "aborted") return null;
-	if (outcome.kind === "timeout") {
+		content,
+		requestId: `ilink:${input.messageId}`,
+		whenBusy: "followUp",
+		timeoutMs: deps.agent.timeoutMs,
+		signal: runtime.signal,
+		context,
+		limit: 100,
+		sinceEntryId: beforeEntryId,
+		onTimeout: () =>
+			deps.logger.debug("WeChat conversation run timed out; aborting it", {
+				peerId: input.peerId,
+			}),
+	});
+	if (turn.kind === "aborted") return null;
+	if (turn.kind === "timeout") {
 		return { text: "这次思考太久了，已经停止。可以换个说法再试一次。" };
 	}
-	if (outcome.settled.status !== "done") {
+	if (turn.kind === "error") {
+		// A harness failure is retryable at the task level, so surface it instead of
+		// answering as if the model had nothing to say.
+		throw turn.error;
+	}
+	if (turn.kind === "unanswered") {
 		deps.logger.warn("WeChat conversation run did not answer", {
 			peerId: input.peerId,
-			reason: outcome.settled.reason,
+			reason: turn.reason,
 		});
 		return { text: "抱歉，这次没能生成回复，请稍后再试。" };
 	}
-	const page = await conversation.entries({}, 100, undefined, context);
-	const answerEntry =
-		outcome.settled.answer !== undefined
-			? page.items.find((entry) => entry.id === outcome.settled.answer)
-			: undefined;
-	const turnEntries = page.items.filter((entry) => entry.id > beforeEntryId);
-	const cacheMetrics = summarizePromptCache(
-		turnEntries.length > 0 ? turnEntries : answerEntry ? [answerEntry] : page.items,
-	);
 	return {
-		text: assistantText(answerEntry ? [answerEntry] : page.items) || "（没有生成文字回复）",
-		...(cacheMetrics.requests > 0 ? { cacheMetrics } : {}),
+		text: turn.finalText || "（没有生成文字回复）",
+		...(turn.cacheMetrics.requests > 0 ? { cacheMetrics: turn.cacheMetrics } : {}),
 	};
 }
 

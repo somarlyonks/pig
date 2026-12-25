@@ -43,47 +43,6 @@ export const RunnerCallQueueDoc = defineDoc<RunnerCallQueueDocValue>({
 	checkpointWhen: () => false,
 });
 
-/**
- * The single-slot record an older build wrote before the queue existed. Nothing
- * dispatches from it any more: a Durable Object that inherits one reports its
- * outcome once and clears it, so a lost call stays visible and an old record
- * cannot warn on every restart forever.
- */
-export interface LegacyRunnerCallDocValue {
-	[key: string]: JsonValue;
-	callId: string;
-	operation: string;
-	args: JsonValue;
-	createdAt: number;
-	deliveredAt: number | null;
-}
-
-export const LegacyRunnerCallDoc = defineDoc<LegacyRunnerCallDocValue>({
-	kind: "pig.runner-call",
-	version: 1,
-	scope: "session",
-	initial: () => ({
-		callId: "",
-		operation: "",
-		args: {},
-		createdAt: 0,
-		deliveredAt: null,
-	}),
-	checkpointWhen: () => false,
-});
-
-/** What a target host inherits from the single-slot record, if anything. */
-export function legacyRunnerCall(
-	doc: LegacyRunnerCallDocValue | null,
-): { callId: string; operation: string; delivered: boolean } | null {
-	if (!doc || doc.callId === "") return null;
-	return {
-		callId: doc.callId,
-		operation: doc.operation,
-		delivered: doc.deliveredAt !== null,
-	};
-}
-
 export function takeNextCallForDispatch(
 	doc: RunnerCallQueueDocValue | null,
 ): RunnerCall | null {

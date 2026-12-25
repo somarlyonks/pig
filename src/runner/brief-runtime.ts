@@ -33,14 +33,21 @@ import {
 	type ReviewResult,
 } from "../agent/contract.ts";
 import { parseDiff } from "../diff.ts";
-import { assistantText } from "../durable/agent.ts";
+import {
+	describeTurnFailure,
+	readConversationText,
+	runConversationTurn,
+} from "../durable/conversation-run.ts";
 import { harnessSettings } from "../durable/harness-policy.ts";
 import { RepoWorkspace } from "../durable/repo-workspace.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
-import { summarizePromptCache, wrapModelsWithCacheRetention } from "../durable/prompt-cache.ts";
+import { wrapModelsWithCacheRetention } from "../durable/prompt-cache.ts";
 import {
 	RUNNER_MODEL_PROXY_PREFIX,
+	cancelledBriefResult,
+	reviewBriefResult,
 	serializeDiffIndex,
+	workBriefResult,
 	type BriefModelSpec,
 	type ReviewBriefRequest,
 	type ReviewBriefResult,
@@ -73,6 +80,8 @@ import {
 	type BriefSandbox,
 	type BriefSandboxProvider,
 } from "./sandbox.ts";
+import { asRecord } from "../json.ts";
+import { errorMessage } from "../error-text.ts";
 
 const MAX_DIFF_PARSE_BYTES = 5 * 1024 * 1024;
 const REVIEW_WRAPUP_MAX_TURNS = 3;
@@ -172,12 +181,6 @@ const sandboxBashSchema = {
 	additionalProperties: false,
 } as const;
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
-}
-
 function createSubmitReviewTool(
 	recordSubmission: (conversationId: ConversationId, review: ReviewResult) => Promise<void>,
 ): ReturnType<typeof defineTool> {
@@ -258,7 +261,7 @@ function createSandboxBashTool(
 					output: [
 						{
 							type: "text" as const,
-							text: error instanceof Error ? error.message : String(error),
+							text: errorMessage(error),
 						},
 					],
 					isError: true,
@@ -346,7 +349,7 @@ function createGitDiffTool(): ReturnType<typeof defineTool> {
 					output: [
 						{
 							type: "text" as const,
-							text: error instanceof Error ? error.message : String(error),
+							text: errorMessage(error),
 						},
 					],
 					isError: true,
@@ -613,10 +616,6 @@ function writeRepoContextFile(repoDir: string, relativePath: string, content: st
 	const target = join(repoDir, relativePath);
 	mkdirSync(dirname(target), { recursive: true });
 	writeFileSync(target, content, "utf8");
-}
-
-function describeError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 interface ActiveBriefControl {
@@ -969,81 +968,6 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		await this.pruneExpiredBriefs(now).catch(() => undefined);
 	}
 
-	private async submitAndWait(params: {
-		conversation: Conversation;
-		prompt: string;
-		requestId: string;
-		timeoutMs: number;
-		control: ActiveBriefControl;
-	}): Promise<
-		| {
-				kind: "settled";
-				settled: Awaited<ReturnType<Awaited<ReturnType<Conversation["submit"]>>["wait"]>>;
-		  }
-		| { kind: "timeout" }
-		| { kind: "aborted" }
-		| { kind: "error"; message: string; retryable: boolean }
-	> {
-		let submission;
-		try {
-			submission = await params.conversation.submit(
-				{
-					type: "input",
-					content: params.prompt,
-					requestId: params.requestId,
-					whenBusy: "reject",
-				},
-				BACKGROUND_CONTEXT,
-			);
-		} catch (error) {
-			if (params.control.controller.signal.aborted) {
-				return { kind: "aborted" };
-			}
-			return {
-				kind: "error",
-				message: `Could not submit brief to runner Pi: ${describeError(error)}`,
-				retryable: true,
-			};
-		}
-
-		let timedOut = false;
-		const timer = setTimeout(() => {
-			timedOut = true;
-			void params.conversation.abort(BACKGROUND_CONTEXT).catch(() => undefined);
-		}, params.timeoutMs);
-		timer.unref();
-
-		const waitPromise = submission.wait(BACKGROUND_CONTEXT);
-		const abortedPromise = new Promise<"aborted">((resolve) => {
-			const onAbort = () => resolve("aborted");
-			if (params.control.controller.signal.aborted) {
-				onAbort();
-				return;
-			}
-			params.control.controller.signal.addEventListener("abort", onAbort, { once: true });
-		});
-
-		try {
-			const outcome = await Promise.race([waitPromise, abortedPromise]);
-			if (outcome === "aborted") {
-				waitPromise.catch(() => {});
-				return { kind: "aborted" };
-			}
-			if (timedOut) return { kind: "timeout" };
-			if (params.control.controller.signal.aborted) return { kind: "aborted" };
-			return { kind: "settled", settled: outcome };
-		} catch (error) {
-			if (params.control.controller.signal.aborted) return { kind: "aborted" };
-			return {
-				kind: "error",
-				message: `Runner Pi failed: ${describeError(error)}`,
-				retryable: true,
-			};
-		} finally {
-			clearTimeout(timer);
-		}
-	}
-
 	private async readSubmittedReview(conversationId: ConversationId): Promise<ReviewResult | null> {
 		const doc = await this.harness.snapshot(
 			RunnerReviewSubmissionDoc,
@@ -1129,12 +1053,14 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		}
 
 		try {
-			let outcome = await this.submitAndWait({
+			let turn = await runConversationTurn({
 				conversation,
-				prompt: params.prompt,
+				content: params.prompt,
 				requestId: `brief:${params.briefId}`,
+				whenBusy: "reject",
 				timeoutMs: params.timeoutMs,
-				control: params.control,
+				signal: params.control.controller.signal,
+				context: BACKGROUND_CONTEXT,
 			});
 
 			// When a review hits turn_limit before submitting its review, grant one
@@ -1142,23 +1068,23 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			// work is synthesized instead of discarded.
 			if (
 				params.kind === "review" &&
-				outcome.kind === "settled" &&
-				outcome.settled.status !== "done" &&
-				outcome.settled.reason === "turn_limit"
+				turn.kind === "unanswered" &&
+				turn.reason === "turn_limit"
 			) {
 				const existingReview =
 					(await this.readSubmittedReview(conversation.id)) ??
 					parseReviewContent(readOptionalText(join(params.cwd, ".pig/review.json")));
 				if (existingReview) {
-					const page = await conversation.entries({}, 200, undefined, BACKGROUND_CONTEXT);
-					const cacheMetrics = summarizePromptCache(page.items);
+					const page = await readConversationText(conversation, BACKGROUND_CONTEXT);
 					return {
 						status: "done",
-						finalText: assistantText(page.items),
+						finalText: page.finalText,
 						submittedReview: existingReview,
 						error: null,
 						retryable: false,
-						...(cacheMetrics.requests > 0 ? { cacheMetrics } : {}),
+						...(page.cacheMetrics.requests > 0
+							? { cacheMetrics: page.cacheMetrics }
+							: {}),
 					};
 				}
 				this.logger.info("Review brief hit turn_limit; starting wrap-up pass", {
@@ -1173,77 +1099,40 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				const wrapPrompt = params.sandbox
 					? "You have reached the inspection turn budget. Stop running shell commands and reading files now. Immediately call submit_review({ summary, verdict, findings }) with all verified findings you have identified so far, then finish."
 					: "You have reached the inspection turn budget. Stop calling git_diff, read, grep, and find now. Immediately call submit_review (or write .pig/review.json) with your summary, verdict, and all verified findings you have identified so far, then finish.";
-				outcome = await this.submitAndWait({
+				turn = await runConversationTurn({
 					conversation,
-					prompt: wrapPrompt,
+					content: wrapPrompt,
 					requestId: `brief:${params.briefId}:wrapup`,
+					whenBusy: "reject",
 					timeoutMs: remainingMs,
-					control: params.control,
+					signal: params.control.controller.signal,
+					context: BACKGROUND_CONTEXT,
 				});
 			}
 
-			if (outcome.kind === "aborted") {
+			if (turn.kind !== "done") {
+				const failure = describeTurnFailure(turn, {
+					who: "Runner Pi",
+					what: "this brief",
+				});
 				return {
-					status: "aborted",
+					status: failure.status,
 					finalText: "",
-					error: "The runner brief was cancelled.",
-					retryable: false,
-				};
-			}
-			if (outcome.kind === "timeout") {
-				return {
-					status: "timeout",
-					finalText: "",
-					error: "Runner Pi timed out while executing this brief.",
-					retryable: false,
-				};
-			}
-			if (outcome.kind === "error") {
-				return {
-					status: "failed",
-					finalText: "",
-					error: outcome.message,
-					retryable: outcome.retryable,
+					error: failure.error,
+					retryable: failure.retryable,
+					...(failure.reason ? { reason: failure.reason } : {}),
 				};
 			}
 
-			const settled = outcome.settled;
-			if (settled.status !== "done") {
-				const reason = settled.reason;
-				const retryable =
-					reason === "model_error" || reason === "interrupted" || reason === "unknown";
-				const suffix =
-					settled.detail === undefined
-						? ""
-						: `: ${typeof settled.detail === "string" ? settled.detail : JSON.stringify(settled.detail)}`.slice(
-								0,
-								3000,
-							);
-				return {
-					status: "failed",
-					reason,
-					finalText: "",
-					error: `Runner Pi could not finish this brief (${reason})${suffix}`,
-					retryable,
-				};
-			}
-
-			const page = await conversation.entries({}, 200, undefined, BACKGROUND_CONTEXT);
-			const answer =
-				settled.answer !== undefined
-					? page.items.find((entry) => entry.id === settled.answer)
-					: undefined;
-			const cacheMetrics = summarizePromptCache(page.items);
-			const finalText = assistantText(answer ? [answer] : page.items);
 			const submittedReview =
 				params.kind === "review" ? await this.readSubmittedReview(conversation.id) : null;
 			return {
 				status: "done",
-				finalText,
+				finalText: turn.finalText,
 				...(submittedReview ? { submittedReview } : {}),
 				error: null,
 				retryable: false,
-				...(cacheMetrics.requests > 0 ? { cacheMetrics } : {}),
+				...(turn.cacheMetrics.requests > 0 ? { cacheMetrics: turn.cacheMetrics } : {}),
 			};
 		} finally {
 			this.activeSandboxes.delete(convNumericId);
@@ -1352,25 +1241,16 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			});
 			if (!diffText.trim()) {
 				return {
-					kind: "review",
-					briefId: brief.briefId,
+					...reviewBriefResult(brief.briefId),
 					status: "failed",
 					error: "Local git diff was empty for this pull request.",
 					retryable: true,
-					review: null,
-					finalText: "",
 				};
 			}
 			if (Buffer.byteLength(diffText, "utf8") > MAX_DIFF_PARSE_BYTES) {
 				return {
-					kind: "review",
-					briefId: brief.briefId,
-					status: "done",
-					error: null,
-					retryable: false,
+					...reviewBriefResult(brief.briefId),
 					diffTooLarge: true,
-					review: null,
-					finalText: "",
 				};
 			}
 
@@ -1443,13 +1323,11 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 
 			if (run.status !== "done") {
 				return {
-					kind: "review",
-					briefId: brief.briefId,
+					...reviewBriefResult(brief.briefId),
 					status: run.status,
 					...(run.reason ? { reason: run.reason } : {}),
 					error: run.error,
 					retryable: run.retryable,
-					review: null,
 					finalText: run.finalText,
 					diffIndex: serializeDiffIndex(diffIndex),
 					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
@@ -1462,11 +1340,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				parseReviewRecord(extractJsonObject(run.finalText));
 
 			return {
-				kind: "review",
-				briefId: brief.briefId,
-				status: "done",
-				error: null,
-				retryable: false,
+				...reviewBriefResult(brief.briefId),
 				review,
 				finalText: run.finalText,
 				diffIndex: serializeDiffIndex(diffIndex),
@@ -1475,23 +1349,16 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		} catch (error) {
 			if (control.controller.signal.aborted) {
 				return {
-					kind: "review",
-					briefId: brief.briefId,
+					...reviewBriefResult(brief.briefId),
 					status: "aborted",
 					error: "The review brief was cancelled.",
-					retryable: false,
-					review: null,
-					finalText: "",
 				};
 			}
 			return {
-				kind: "review",
-				briefId: brief.briefId,
+				...reviewBriefResult(brief.briefId),
 				status: "failed",
-				error: describeError(error),
+				error: errorMessage(error),
 				retryable: true,
-				review: null,
-				finalText: "",
 			};
 		} finally {
 			if (control.sandbox) {
@@ -1512,18 +1379,9 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 	): Promise<WorkBriefResult> {
 		if (brief.localBranch === brief.defaultBranch) {
 			return {
-				kind: "work",
-				briefId: brief.briefId,
+				...workBriefResult(brief.briefId),
 				status: "failed",
 				error: "Refusing to work directly on the repository default branch.",
-				retryable: false,
-				baseSha: "",
-				finalText: "",
-				workResult: null,
-				changedPaths: [],
-				revertedWorkflows: [],
-				commitSha: null,
-				pushed: false,
 			};
 		}
 
@@ -1591,19 +1449,12 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 
 			if (run.status !== "done") {
 				return {
-					kind: "work",
-					briefId: brief.briefId,
+					...workBriefResult(brief.briefId, baseSha),
 					status: run.status,
 					...(run.reason ? { reason: run.reason } : {}),
 					error: run.error,
 					retryable: run.retryable,
-					baseSha,
 					finalText: run.finalText,
-					workResult: null,
-					changedPaths: [],
-					revertedWorkflows: [],
-					commitSha: null,
-					pushed: false,
 					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 				};
 			}
@@ -1625,33 +1476,16 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		} catch (error) {
 			if (control.controller.signal.aborted) {
 				return {
-					kind: "work",
-					briefId: brief.briefId,
+					...workBriefResult(brief.briefId, baseSha),
 					status: "aborted",
 					error: "The work brief was cancelled.",
-					retryable: false,
-					baseSha,
-					finalText: "",
-					workResult: null,
-					changedPaths: [],
-					revertedWorkflows: [],
-					commitSha: null,
-					pushed: false,
 				};
 			}
 			return {
-				kind: "work",
-				briefId: brief.briefId,
+				...workBriefResult(brief.briefId, baseSha),
 				status: "failed",
-				error: describeError(error),
+				error: errorMessage(error),
 				retryable: true,
-				baseSha,
-				finalText: "",
-				workResult: null,
-				changedPaths: [],
-				revertedWorkflows: [],
-				commitSha: null,
-				pushed: false,
 			};
 		} finally {
 			if (control.sandbox) {
@@ -1665,33 +1499,4 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			}
 		}
 	}
-}
-
-function cancelledBriefResult(brief: RunnerBriefRequest): RunnerBriefResult {
-	if (brief.kind === "review") {
-		return {
-			kind: "review",
-			briefId: brief.briefId,
-			status: "aborted",
-			error: "The review brief was cancelled.",
-			retryable: false,
-			finalText: "",
-			review: null,
-			diffIndex: null,
-		};
-	}
-	return {
-		kind: "work",
-		briefId: brief.briefId,
-		status: "aborted",
-		error: "The work brief was cancelled.",
-		retryable: false,
-		baseSha: "",
-		finalText: "",
-		workResult: null,
-		changedPaths: [],
-		revertedWorkflows: [],
-		commitSha: null,
-		pushed: false,
-	};
 }
