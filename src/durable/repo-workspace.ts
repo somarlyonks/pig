@@ -25,13 +25,31 @@ import {
 } from "../git.ts";
 import type { WorkArtifactWorkspace } from "../jobs/work-artifact.ts";
 
+export class CheckoutPathError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "CheckoutPathError";
+	}
+}
+
+export function isCheckoutPathError(error: unknown): boolean {
+	if (error instanceof CheckoutPathError) {
+		return true;
+	}
+	if (typeof error === "object" && error !== null) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code === "ELOOP" || code === "ENOTDIR";
+	}
+	return false;
+}
+
 function rootPrefixFor(realRoot: string): string {
 	return realRoot.endsWith(sep) ? realRoot : realRoot + sep;
 }
 
 function assertWithinRoot(candidate: string, rootPrefix: string, originalPath: string): void {
 	if (!candidate.startsWith(rootPrefix)) {
-		throw new Error(`Workspace path escapes the checkout: ${originalPath}`);
+		throw new CheckoutPathError(`Workspace path escapes the checkout: ${originalPath}`);
 	}
 }
 
@@ -43,7 +61,7 @@ function assertWithinRoot(candidate: string, rootPrefix: string, originalPath: s
  */
 export function resolveCheckoutPath(repoDir: string, path: string): string {
 	if (!isSafeRepositoryPath(path)) {
-		throw new Error(`Unsafe workspace path: ${path}`);
+		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
 	}
 	const realRoot = realpathSync(repoDir);
 	const rootPrefix = rootPrefixFor(realRoot);
@@ -67,7 +85,7 @@ export function resolveCheckoutPath(repoDir: string, path: string): string {
 		}
 
 		if (stat.isSymbolicLink()) {
-			throw new Error(`Workspace path traverses a symbolic link: ${path}`);
+			throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
 		}
 		assertWithinRoot(realpathSync(current), rootPrefix, path);
 	}
@@ -93,10 +111,10 @@ function ensureCheckoutParentDirs(repoDir: string, path: string): string {
 			}
 			const stat = lstatSync(current);
 			if (stat.isSymbolicLink()) {
-				throw new Error(`Workspace path traverses a symbolic link: ${path}`);
+				throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
 			}
 			if (!stat.isDirectory()) {
-				throw new Error(`Workspace path parent is not a directory: ${path}`);
+				throw new CheckoutPathError(`Workspace path parent is not a directory: ${path}`);
 			}
 			assertWithinRoot(realpathSync(current), rootPrefix, path);
 		}
@@ -173,7 +191,7 @@ export function readCheckoutTextFile(repoDir: string, path: string): string | nu
  */
 export async function removeCheckoutPath(repoDir: string, path: string): Promise<void> {
 	if (!isSafeRepositoryPath(path)) {
-		throw new Error(`Unsafe workspace path: ${path}`);
+		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
 	}
 	let realRoot: string;
 	try {
@@ -202,7 +220,7 @@ export async function removeCheckoutPath(repoDir: string, path: string): Promise
 		}
 
 		if (stat.isSymbolicLink()) {
-			throw new Error(`Workspace path traverses a symbolic link: ${path}`);
+			throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
 		}
 		assertWithinRoot(realpathSync(current), rootPrefix, path);
 	}

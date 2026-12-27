@@ -40,7 +40,9 @@ import {
 } from "../durable/conversation-run.ts";
 import { harnessSettings } from "../durable/harness-policy.ts";
 import {
+	isCheckoutPathError,
 	readCheckoutTextFile,
+	removeCheckoutPath,
 	RepoWorkspace,
 	writeCheckoutFile,
 } from "../durable/repo-workspace.ts";
@@ -1010,7 +1012,9 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			) {
 				const existingReview =
 					(await this.readSubmittedReview(conversation.id)) ??
-					parseReviewContent(readOptionalText(params.cwd, ".pig/review.json"));
+					(params.sandbox
+						? null
+						: parseReviewContent(readOptionalText(params.cwd, ".pig/review.json")));
 				if (existingReview) {
 					const page = await readConversationText(conversation, BACKGROUND_CONTEXT);
 					return {
@@ -1170,6 +1174,8 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				signal: control.controller.signal,
 			});
 
+			await removeCheckoutPath(repoDir, ".pig/review.json");
+
 			const diffText = await diffRange({
 				cwd: mirrorDir,
 				base: brief.baseSha,
@@ -1272,7 +1278,9 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 
 			const review =
 				run.submittedReview ??
-				parseReviewContent(readOptionalText(repoDir, ".pig/review.json")) ??
+				(sandbox
+					? null
+					: parseReviewContent(readOptionalText(repoDir, ".pig/review.json"))) ??
 				parseReviewRecord(extractJsonObject(run.finalText));
 
 			return {
@@ -1294,7 +1302,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				...reviewBriefResult(brief.briefId),
 				status: "failed",
 				error: errorMessage(error),
-				retryable: true,
+				retryable: !isCheckoutPathError(error),
 			};
 		} finally {
 			if (control.sandbox) {
