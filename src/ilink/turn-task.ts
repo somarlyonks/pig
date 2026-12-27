@@ -301,14 +301,21 @@ export async function buildUserInput(
 				continue;
 			}
 			const object = result.value;
-			if (!object || object.body.byteLength === 0 || object.body.byteLength > MAX_INLINE_IMAGE_BYTES) {
-				continue;
+			try {
+				if (!object || object.body.byteLength === 0 || object.body.byteLength > MAX_INLINE_IMAGE_BYTES) {
+					continue;
+				}
+				images.push({
+					type: "image",
+					data: bytesToBase64(object.body),
+					mimeType: object.contentType || ref.contentType || "image/jpeg",
+				});
+			} catch (error) {
+				deps.logger.warn("Could not read WeChat image from R2 for model input", {
+					key: ref.key,
+					error: errorMessage(error),
+				});
 			}
-			images.push({
-				type: "image",
-				data: bytesToBase64(object.body),
-				mimeType: object.contentType || ref.contentType || "image/jpeg",
-			});
 		}
 	}
 	if (images.length === 0) return batch.text;

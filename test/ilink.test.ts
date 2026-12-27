@@ -2560,7 +2560,6 @@ test("relay pollOnce bridges multi-message attachments concurrently up to mediaC
 		},
 	} as unknown as IlinkWorkerClient;
 
-	const startedAt = Date.now();
 	const relay = await startRelay({
 		port: null,
 		secret: "parallel-secret",
@@ -2574,11 +2573,8 @@ test("relay pollOnce bridges multi-message attachments concurrently up to mediaC
 
 	try {
 		await waitUntil(() => postedBatches.length === 1);
-		const elapsedMs = Date.now() - startedAt;
 
-		// Serial sum of download+upload delays is (80+20)+(60+20)+(40+20)+(70+20)+(40+20) = 390ms.
 		assert.equal(maxInFlight, 2);
-		assert.ok(elapsedMs < 350, `expected parallel media bridging (<350ms), took ${elapsedMs}ms`);
 
 		const batch = postedBatches[0]!;
 		assert.deepEqual(
@@ -2777,7 +2773,6 @@ test("buildUserInput fetches up to 4 R2 images concurrently, preserves order, an
 		},
 	};
 
-	const startedA = Date.now();
 	const resultA = await buildUserInput(
 		{ media: mediaA, logger: silentLogger() },
 		{
@@ -2793,12 +2788,9 @@ test("buildUserInput fetches up to 4 R2 images concurrently, preserves order, an
 		},
 		true,
 	);
-	const elapsedA = Date.now() - startedA;
 
 	assert.equal(maxInFlightA, 4);
 	assert.deepEqual(requestedA, ["img-1", "img-2", "img-3", "img-4"]);
-	// Serial sum is 80+60+40+70 = 250ms; parallel should finish near ~80ms.
-	assert.ok(elapsedA < 190, `expected parallel R2 reads (<190ms), took ${elapsedA}ms`);
 	assert(Array.isArray(resultA));
 	assert.deepEqual(
 		resultA
@@ -2827,6 +2819,14 @@ test("buildUserInput fetches up to 4 R2 images concurrently, preserves order, an
 			if (key === "img-2") return null;
 			if (key === "img-3") return { body: new ArrayBuffer(4 * 1024 * 1024 + 1), contentType: "image/png" };
 			if (key === "img-4") throw new Error("r2 read failed");
+			if (key === "img-5") {
+				return {
+					get body(): ArrayBuffer {
+						throw new Error("corrupt r2 buffer");
+					},
+					contentType: "image/png",
+				};
+			}
 			return { body: toArrayBuffer(key), contentType: "image/png" };
 		},
 	};
@@ -2835,7 +2835,7 @@ test("buildUserInput fetches up to 4 R2 images concurrently, preserves order, an
 		{ media: mediaB, logger: loggerB },
 		{
 			text: "补齐图片",
-			media: ["img-1", "img-2", "img-3", "img-4", "img-5", "img-6"].map((key) => ({
+			media: ["img-1", "img-2", "img-3", "img-4", "img-5", "img-6", "img-7"].map((key) => ({
 				key,
 				kind: "image",
 				fileName: null,
@@ -2845,7 +2845,7 @@ test("buildUserInput fetches up to 4 R2 images concurrently, preserves order, an
 		},
 		true,
 	);
-	assert.deepEqual(requestedB, ["img-1", "img-2", "img-3", "img-4", "img-5", "img-6"]);
+	assert.deepEqual(requestedB, ["img-1", "img-2", "img-3", "img-4", "img-5", "img-6", "img-7"]);
 	assert.ok(
 		warningsB.some(
 			(w) =>
@@ -2853,12 +2853,19 @@ test("buildUserInput fetches up to 4 R2 images concurrently, preserves order, an
 				w.fields?.key === "img-4",
 		),
 	);
+	assert.ok(
+		warningsB.some(
+			(w) =>
+				w.message === "Could not read WeChat image from R2 for model input" &&
+				w.fields?.key === "img-5",
+		),
+	);
 	assert(Array.isArray(resultB));
 	assert.deepEqual(
 		resultB
 			.filter((part): part is { type: "image"; data: string; mimeType: string } => part.type === "image")
 			.map((part) => Buffer.from(part.data, "base64").toString("utf8")),
-		["img-1", "img-5", "img-6"],
+		["img-1", "img-6", "img-7"],
 	);
 });
 
@@ -2867,6 +2874,12 @@ test("produceAnswer overlaps setTyping(true) with modelAnswer and settles typing
 	let typingFalseStartedAt: number | null = null;
 	let modelStartedBeforeTypingResolved = false;
 	let failNextTypingTrue = false;
+	let releaseTypingTrue: (() => void) | null = null;
+	const newTypingGate = () =>
+		new Promise<void>((resolve) => {
+			releaseTypingTrue = resolve;
+		});
+	let typingTrueGate = newTypingGate();
 
 	const sentTexts: IlinkTextDelivery[] = [];
 	const sender: IlinkSender = {
@@ -2875,7 +2888,7 @@ test("produceAnswer overlaps setTyping(true) with modelAnswer and settles typing
 		},
 		async setTyping(update) {
 			if (update.typing) {
-				await new Promise((resolve) => setTimeout(resolve, 140));
+				await typingTrueGate;
 				if (failNextTypingTrue) {
 					typingTrueResolvedAt = Date.now();
 					throw new IlinkDeliveryError("typing failed", true);
@@ -2891,8 +2904,6 @@ test("produceAnswer overlaps setTyping(true) with modelAnswer and settles typing
 	const mediaStore: IlinkMediaStore = {
 		async put() {},
 		async get() {
-			// Simulate 100ms of work inside modelAnswer so overlap with 140ms setTyping(true) is measurable.
-			await new Promise((resolve) => setTimeout(resolve, 100));
 			return {
 				body: imgBytes.buffer.slice(imgBytes.byteOffset, imgBytes.byteOffset + imgBytes.byteLength),
 				contentType: "image/png",
@@ -2904,9 +2915,13 @@ test("produceAnswer overlaps setTyping(true) with modelAnswer and settles typing
 	faux.setResponses([
 		() => {
 			modelStartedBeforeTypingResolved = typingTrueResolvedAt === null;
+			releaseTypingTrue?.();
 			return fauxAssistantMessage("第一轮并发回复");
 		},
-		() => fauxAssistantMessage("typing失败也不影响回复"),
+		() => {
+			releaseTypingTrue?.();
+			return fauxAssistantMessage("typing失败也不影响回复");
+		},
 	]);
 	const models = createModels();
 	models.setProvider(faux.provider);
@@ -2929,7 +2944,6 @@ test("produceAnswer overlaps setTyping(true) with modelAnswer and settles typing
 	});
 
 	try {
-		const startedAt = Date.now();
 		await runtime.admitUpdates({
 			cursor: "",
 			nextCursor: "c1",
@@ -2950,7 +2964,6 @@ test("produceAnswer overlaps setTyping(true) with modelAnswer and settles typing
 			],
 		});
 		await waitUntil(() => typingFalseStartedAt !== null);
-		const elapsedMs = Date.now() - startedAt;
 
 		assert.equal(sentTexts.length, 1);
 		assert.equal(sentTexts[0]?.text, "第一轮并发回复");
@@ -2960,13 +2973,12 @@ test("produceAnswer overlaps setTyping(true) with modelAnswer and settles typing
 			typingFalseStartedAt >= typingTrueResolvedAt,
 			"setTyping(false) must not fire before setTyping(true) settles",
 		);
-		// Serial would be >= 140ms + 100ms = 240ms; overlapped should finish well under 220ms.
-		assert.ok(elapsedMs < 220, `expected overlapped typing+model (<220ms), took ${elapsedMs}ms`);
 
 		// Failing setTyping(true) must never fail the turn or block delivery.
 		failNextTypingTrue = true;
 		typingTrueResolvedAt = null;
 		typingFalseStartedAt = null;
+		typingTrueGate = newTypingGate();
 		await runtime.admitUpdates({
 			cursor: "c1",
 			nextCursor: "c2",
