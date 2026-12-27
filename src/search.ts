@@ -4,6 +4,7 @@ import { delimiter, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { isSafeRepositoryPath } from "./diff.ts";
 import { errorMessage } from "./error-text.ts";
+import { buildShellEnvironment } from "./shell-env.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -296,14 +297,13 @@ export function buildFdArgs(options: {
 		".git",
 		"--max-results",
 		String(options.limit + 1),
-		"--search-path",
-		options.relTarget,
+		`--search-path=${options.relTarget}`,
 	];
 	if (options.pattern) {
 		if (options.pattern.includes("/")) {
 			args.push("--full-path");
 		}
-		args.push("--glob", options.pattern);
+		args.push("--glob", "--", options.pattern);
 	}
 	return args;
 }
@@ -370,6 +370,7 @@ export async function findRepositoryFiles(repoDir: string, options: FindOptions 
 		try {
 			const { stdout } = await execFileAsync(fd, args, {
 				cwd: rootReal,
+				env: buildShellEnvironment(),
 				timeout: SEARCH_TIMEOUT_MS,
 				maxBuffer: 2 * 1024 * 1024,
 			});
