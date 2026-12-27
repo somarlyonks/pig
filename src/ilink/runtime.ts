@@ -33,6 +33,7 @@ import {
 	IlinkTurnIndexDoc,
 	MAX_ILINK_TURN_INDEX_ENTRIES,
 	backfillIlinkTurnIndex,
+	isTerminalTurnStatus,
 	messageDocKey,
 	patchIlinkTurnIndex,
 	turnDocKey,
@@ -233,10 +234,6 @@ function turnStatusFromRecord(record: TaskRecord<unknown, unknown, unknown>): Il
 		default:
 			return "failed";
 	}
-}
-
-function isTerminalTurnStatus(status: IlinkTurnStatus): boolean {
-	return status === "delivered" || status === "failed" || status === "cancelled";
 }
 
 function toIlinkTurnSummary(entry: IlinkTurnIndexEntry): IlinkTurnSummary {

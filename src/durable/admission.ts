@@ -124,12 +124,9 @@ async function commitAdmission<S extends { phase: string }, R>(
 			if (!jobIndex.initialized) {
 				const existing = await tx.scanTasks(
 					{ kind: deps.task.definition.name, order: "descending" },
-					300,
+					1,
 				);
-				markJobIndexInitialized = !existing.items.some((record) => {
-					const input = record.input as Partial<JobTaskInput> | undefined;
-					return typeof input?.repo === "string" && repoKey(input.repo) === repo;
-				});
+				markJobIndexInitialized = existing.items.length === 0;
 			}
 			const previousTaskId = admission.chained ? repoDoc.tailTaskId : null;
 			const taskInput: JobTaskInput = {

@@ -309,6 +309,10 @@ export async function patchIlinkTurnIndex(
 	}
 }
 
+export function isTerminalTurnStatus(status: IlinkTurnStatus): boolean {
+	return status === "delivered" || status === "failed" || status === "cancelled";
+}
+
 export async function backfillIlinkTurnIndex(
 	tx: Tx,
 	entries: readonly IlinkTurnIndexEntry[],
@@ -318,12 +322,13 @@ export async function backfillIlinkTurnIndex(
 		return index.entries.map(cloneTurnIndexEntry);
 	}
 	const merged = new Map<string, IlinkTurnIndexEntry>();
-	for (const entry of entries) {
-		merged.set(entry.id, cloneTurnIndexEntry(entry));
-	}
 	for (const existing of index.entries) {
-		if (!merged.has(existing.id)) {
-			merged.set(existing.id, cloneTurnIndexEntry(existing));
+		merged.set(existing.id, cloneTurnIndexEntry(existing));
+	}
+	for (const entry of entries) {
+		const existing = merged.get(entry.id);
+		if (!existing || (!isTerminalTurnStatus(existing.status) && isTerminalTurnStatus(entry.status))) {
+			merged.set(entry.id, cloneTurnIndexEntry(entry));
 		}
 	}
 	const sorted = [...merged.values()]

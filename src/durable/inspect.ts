@@ -17,6 +17,7 @@ import {
 } from "./docs.ts";
 import {
 	backfillRepoJobIndex,
+	isTerminalJobStatus,
 	jobIndexEntryToSummary,
 	patchRepoJobIndex,
 	readJobDoc,
@@ -115,10 +116,6 @@ function toSummary(
 	};
 }
 
-function isTerminalJobStatus(status: JobSummaryStatus): boolean {
-	return status === "succeeded" || status === "failed" || status === "cancelled";
-}
-
 function statusFromRecord(record: TaskRecord<unknown, unknown, unknown>): JobSummaryStatus {
 	return record.state.status === "terminal" || record.state.status === "completing"
 		? mapTerminalStatus(record)
@@ -171,7 +168,7 @@ export async function listJobsForRepo(
 	}
 	const slice = index.entries.slice(0, limit);
 	const hasLiveEntries = slice.some((entry) => !isTerminalJobStatus(entry.status));
-	if (!hasLiveEntries) {
+	if (!hasLiveEntries && index.entries.length >= limit) {
 		return slice.map(jobIndexEntryToSummary);
 	}
 
@@ -187,10 +184,11 @@ export async function listJobsForRepo(
 		taskId: TaskId;
 		patch: RepoJobIndexPatch;
 	}> = [];
-	const seenIds = new Set<string>();
+	const seenIds = new Set(index.entries.map((entry) => entry.id));
+	const oldestSliceId =
+		slice.length >= limit && slice.length > 0 ? Number(slice[slice.length - 1]!.id) : null;
 	const jobs: JobSummary[] = [];
 	for (const entry of slice) {
-		seenIds.add(entry.id);
 		if (isTerminalJobStatus(entry.status)) {
 			jobs.push(jobIndexEntryToSummary(entry));
 			continue;
@@ -232,6 +230,7 @@ export async function listJobsForRepo(
 	let addedUnindexedLive = false;
 	for (const [id, record] of liveRecords) {
 		if (seenIds.has(id)) continue;
+		if (oldestSliceId !== null && Number(id) < oldestSliceId) continue;
 		const input = taskInput(record);
 		if (!repoMatches(input.repo, key)) continue;
 		const doc = await readJobDoc(harness, record.id, BACKGROUND_CONTEXT);

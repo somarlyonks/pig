@@ -157,6 +157,10 @@ export async function patchRepoJobIndex(
 	}
 }
 
+export function isTerminalJobStatus(status: JobSummaryStatus): boolean {
+	return status === "succeeded" || status === "failed" || status === "cancelled";
+}
+
 export async function backfillRepoJobIndex(
 	tx: Tx,
 	repo: string,
@@ -167,12 +171,13 @@ export async function backfillRepoJobIndex(
 		return index.entries.map(toRepoJobIndexEntry);
 	}
 	const merged = new Map<string, RepoJobIndexEntry>();
-	for (const entry of entries) {
-		merged.set(entry.id, toRepoJobIndexEntry(entry));
-	}
 	for (const existing of index.entries) {
-		if (!merged.has(existing.id)) {
-			merged.set(existing.id, toRepoJobIndexEntry(existing));
+		merged.set(existing.id, toRepoJobIndexEntry(existing));
+	}
+	for (const entry of entries) {
+		const existing = merged.get(entry.id);
+		if (!existing || (!isTerminalJobStatus(existing.status) && isTerminalJobStatus(entry.status))) {
+			merged.set(entry.id, toRepoJobIndexEntry(entry));
 		}
 	}
 	const sorted = [...merged.values()]

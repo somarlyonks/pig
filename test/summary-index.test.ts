@@ -23,11 +23,18 @@ import {
 	getJobDetail,
 	listJobsForRepo,
 } from "../src/durable/inspect.ts";
-import { jobKey, patchRepoJobIndex } from "../src/durable/job-docs.ts";
+import {
+	backfillRepoJobIndex,
+	jobKey,
+	patchRepoJobIndex,
+	upsertRepoJobIndex,
+} from "../src/durable/job-docs.ts";
 import type { JobTaskInput } from "../src/durable/task-types.ts";
 import {
+	backfillIlinkTurnIndex,
 	IlinkTurnIndexDoc,
 	MAX_ILINK_TURN_INDEX_ENTRIES,
+	upsertIlinkTurnIndex,
 } from "../src/ilink/docs.ts";
 import { handleIlinkDoRequest, ilinkDoRequest } from "../src/ilink/http.ts";
 import {
@@ -631,4 +638,251 @@ test("GET /api/ilink/<account>/turns runs account, activeTurns, and listTurns co
 	assert.equal(body.account.botId, "bot-1");
 	assert.equal(body.activeTurns, 2);
 	assert.equal(body.turns[0]?.text, "limit=25");
+});
+
+test("listJobsForRepo with more than limit live jobs performs 0 JobDoc snapshots", async () => {
+	const storage = new MemoryStorage();
+	const task = createIndexedProbeTask();
+	const registry = createRegistry();
+	registry.install({ name: "probe", tasks: [task] });
+
+	const harness = await Harness.open(
+		storage,
+		{ models: noModels(), registry },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		const ids: string[] = [];
+		// Admit 25 queued jobs without resuming the harness so all 25 stay live.
+		for (let i = 1; i <= 25; i += 1) {
+			const res = await admitWebhook(
+				{ harness, rootId: root.id, appSlug: "pig", logger: silentLogger(), task },
+				{ event: "issue_comment", deliveryId: `live-${i}`, payload: issueComment("@pig help", 4000 + i) },
+			);
+			assert.equal(res.status, 202);
+			ids.push(String(res.body.jobId));
+		}
+
+		const spy = spyHarnessReads(harness);
+		const listed = await listJobsForRepo(harness, "probe.job", "acme/app", 10);
+		assert.equal(listed.length, 10);
+		assert.deepEqual(spy.snapshotKinds, [RepoJobIndexDoc.definition.kind]);
+		assert.equal(spy.commitCount, 0);
+		assert.equal(listed[0]!.id, ids[24]);
+		assert.equal(listed[9]!.id, ids[15]);
+		for (const job of listed) {
+			assert.equal(job.status, "queued");
+		}
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("backfillRepoJobIndex and backfillIlinkTurnIndex preserve fresher concurrent terminal entries", async () => {
+	const storage = new MemoryStorage();
+	const task = createIndexedProbeTask();
+	const registry = createRegistry();
+	registry.install({ name: "probe", tasks: [task] });
+
+	const harness = await Harness.open(
+		storage,
+		{ models: noModels(), registry },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		// Seed uninitialized RepoJobIndexDoc with concurrent live writes:
+		// - id "2" finished concurrently with status "succeeded" + summary
+		// - id "3" is still non-terminal in the index (e.g. externally faulted)
+		await harness.commit(async (tx) => {
+			await upsertRepoJobIndex(tx, "acme/app", {
+				id: "2",
+				kind: "work",
+				origin: "github",
+				status: "succeeded",
+				attempts: 1,
+				maxAttempts: 3,
+				createdAt: 200,
+				summary: "fresh summary",
+				error: null,
+			});
+			await upsertRepoJobIndex(tx, "acme/app", {
+				id: "3",
+				kind: "work",
+				origin: "github",
+				status: "running",
+				attempts: 1,
+				maxAttempts: 3,
+				createdAt: 300,
+				summary: "",
+				error: null,
+			});
+			return undefined;
+		}, BACKGROUND_CONTEXT);
+
+		const mergedJobs = await harness.commit(
+			(tx) =>
+				backfillRepoJobIndex(tx, "acme/app", [
+					{
+						id: "3",
+						kind: "work",
+						origin: "github",
+						status: "failed",
+						attempts: 1,
+						maxAttempts: 3,
+						createdAt: 300,
+						summary: "",
+						error: "external fault",
+					},
+					{
+						id: "2",
+						kind: "work",
+						origin: "github",
+						status: "running",
+						attempts: 1,
+						maxAttempts: 3,
+						createdAt: 200,
+						summary: "",
+						error: null,
+					},
+					{
+						id: "1",
+						kind: "work",
+						origin: "github",
+						status: "succeeded",
+						attempts: 1,
+						maxAttempts: 3,
+						createdAt: 100,
+						summary: "legacy summary",
+						error: null,
+					},
+				]),
+			BACKGROUND_CONTEXT,
+		);
+		assert.deepEqual(
+			mergedJobs.map((entry) => entry.id),
+			["3", "2", "1"],
+		);
+		assert.equal(mergedJobs[0]!.status, "failed");
+		assert.equal(mergedJobs[0]!.error, "external fault");
+		assert.equal(mergedJobs[1]!.status, "succeeded");
+		assert.equal(mergedJobs[1]!.summary, "fresh summary");
+		assert.equal(mergedJobs[2]!.status, "succeeded");
+		assert.equal(mergedJobs[2]!.summary, "legacy summary");
+
+		const freshCacheMetrics = {
+			requests: 2,
+			inputTokens: 100,
+			outputTokens: 50,
+			cacheReadTokens: 80,
+			cacheWriteTokens: 20,
+			costUsd: 0.01,
+			missedRequests: 0,
+			missedCostUsd: 0,
+		};
+
+		// Seed uninitialized IlinkTurnIndexDoc with concurrent live writes:
+		// - id "2" finished concurrently with status "delivered" + chunks/delivered/cacheMetrics/updatedAt
+		// - id "3" is still non-terminal in the index (e.g. externally aborted)
+		await harness.commit(async (tx) => {
+			await upsertIlinkTurnIndex(tx, {
+				id: "2",
+				peerId: "user-1",
+				messageId: "m-2",
+				messageCount: 1,
+				text: "hello",
+				status: "delivered",
+				attempt: 1,
+				chunks: 3,
+				delivered: 3,
+				error: null,
+				cacheMetrics: freshCacheMetrics,
+				receivedAt: 200,
+				updatedAt: 500,
+			});
+			await upsertIlinkTurnIndex(tx, {
+				id: "3",
+				peerId: "user-1",
+				messageId: "m-3",
+				messageCount: 1,
+				text: "cancel me",
+				status: "answering",
+				attempt: 1,
+				chunks: 0,
+				delivered: 0,
+				error: null,
+				cacheMetrics: null,
+				receivedAt: 300,
+				updatedAt: 400,
+			});
+			return undefined;
+		}, BACKGROUND_CONTEXT);
+
+		const mergedTurns = await harness.commit(
+			(tx) =>
+				backfillIlinkTurnIndex(tx, [
+					{
+						id: "3",
+						peerId: "user-1",
+						messageId: "m-3",
+						messageCount: 1,
+						text: "cancel me",
+						status: "cancelled",
+						attempt: 1,
+						chunks: 0,
+						delivered: 0,
+						error: null,
+						cacheMetrics: null,
+						receivedAt: 300,
+						updatedAt: 450,
+					},
+					{
+						id: "2",
+						peerId: "user-1",
+						messageId: "m-2",
+						messageCount: 1,
+						text: "hello",
+						status: "delivering",
+						attempt: 1,
+						chunks: 1,
+						delivered: 0,
+						error: null,
+						cacheMetrics: null,
+						receivedAt: 200,
+						updatedAt: 250,
+					},
+					{
+						id: "1",
+						peerId: "user-1",
+						messageId: "m-1",
+						messageCount: 1,
+						text: "legacy",
+						status: "delivered",
+						attempt: 1,
+						chunks: 1,
+						delivered: 1,
+						error: null,
+						cacheMetrics: null,
+						receivedAt: 100,
+						updatedAt: 150,
+					},
+				]),
+			BACKGROUND_CONTEXT,
+		);
+		assert.deepEqual(
+			mergedTurns.map((entry) => entry.id),
+			["3", "2", "1"],
+		);
+		assert.equal(mergedTurns[0]!.status, "cancelled");
+		assert.equal(mergedTurns[0]!.updatedAt, 450);
+		assert.equal(mergedTurns[1]!.status, "delivered");
+		assert.equal(mergedTurns[1]!.chunks, 3);
+		assert.equal(mergedTurns[1]!.delivered, 3);
+		assert.deepEqual(mergedTurns[1]!.cacheMetrics, freshCacheMetrics);
+		assert.equal(mergedTurns[1]!.updatedAt, 500);
+		assert.equal(mergedTurns[2]!.status, "delivered");
+		assert.equal(mergedTurns[2]!.text, "legacy");
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
 });
