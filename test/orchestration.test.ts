@@ -171,7 +171,7 @@ async function setup(
 		config: runtimeConfig,
 		clients,
 		logger,
-		...(options.replies ? { models } : {}),
+		models,
 		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
 	});
 	return { runtime, state };

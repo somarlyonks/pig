@@ -84,6 +84,7 @@ export function wrapModelsWithCacheRetention(
 	};
 	return new Proxy(models, {
 		get(target, property) {
+			if (property === Symbol.for("pig.modelsTarget")) return target;
 			if (property === "streamSimple") return streamSimple;
 			if (property === "completeSimple") return completeSimple;
 			const value: unknown = Reflect.get(target, property, target);

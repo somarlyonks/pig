@@ -1,14 +1,20 @@
 import { test } from "node:test";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
+import { createModels } from "@earendil-works/pi-ai/models";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
 	ModelGatewayConfigError,
 	gatewayModel,
 	parseModelGateway,
+	registerModelGateway,
 } from "../src/durable/model-gateway.ts";
-import { createModelRuntime, resolveModel } from "../src/durable/models.ts";
+import {
+	createModelRuntime,
+	lookupBuiltinCatalogModel,
+	resolveModel,
+} from "../src/durable/models.ts";
 
 function userMessage(text: string) {
 	return { role: "user" as const, content: text, timestamp: 0 };
@@ -151,6 +157,7 @@ test("inherits a matching catalog entry, including wire details", () => {
 			cost: null,
 		},
 		"https://gateway.example/v1",
+		lookupBuiltinCatalogModel,
 	);
 	assert.equal(model.api, "openai-completions");
 	assert.equal(model.provider, "gateway");
@@ -179,11 +186,85 @@ test("does not inherit a wire format the gateway cannot serve", () => {
 			cost: null,
 		},
 		"https://gateway.example/v1",
+		lookupBuiltinCatalogModel,
 	);
 	assert.equal(model.api, "openai-completions");
 	assert.equal(model.contextWindow, entry.contextWindow);
 	assert.equal(model.compat, undefined);
 	assert.equal(model.thinkingLevelMap, undefined);
+});
+
+test("resolves explicit gateway fields and defaults without a builtin catalog lookup", async () => {
+	const entry = catalogEntry("deepseek");
+	const defaultModel = gatewayModel(
+		{
+			id: entry.id,
+			alias: `deepseek/${entry.id}`,
+			name: null,
+			reasoning: null,
+			input: null,
+			contextWindow: null,
+			maxTokens: null,
+			cost: null,
+		},
+		"https://gateway.example/v1",
+	);
+	assert.equal(defaultModel.name, entry.id);
+	assert.equal(defaultModel.reasoning, false);
+	assert.deepEqual(defaultModel.input, ["text"]);
+	assert.equal(defaultModel.contextWindow, 128_000);
+	assert.equal(defaultModel.maxTokens, 16_384);
+	assert.deepEqual(defaultModel.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+	assert.equal(defaultModel.compat, undefined);
+	assert.equal(defaultModel.thinkingLevelMap, undefined);
+
+	const explicitGateway = parseModelGateway(
+		JSON.stringify({
+			baseUrl: "https://gateway.example/v1",
+			apiKey: "sk-gateway",
+			models: [
+				{
+					id: "ark/custom",
+					alias: `deepseek/${entry.id}`,
+					name: "Custom Ark",
+					reasoning: true,
+					input: ["text", "image"],
+					contextWindow: 64_000,
+					maxTokens: 4_096,
+					cost: { input: 0.5, output: 1.5 },
+				},
+			],
+		}),
+	);
+	assert.ok(explicitGateway);
+	const leanModels = createModels();
+	registerModelGateway(leanModels, explicitGateway);
+	assert.deepEqual(
+		leanModels.getProviders().map((provider) => provider.id),
+		["gateway"],
+	);
+	const resolved = await resolveModel(leanModels, "gateway/ark/custom", "high");
+	assert.equal(resolved.model.name, "Custom Ark");
+	assert.equal(resolved.model.reasoning, true);
+	assert.deepEqual(resolved.model.input, ["text", "image"]);
+	assert.equal(resolved.model.contextWindow, 64_000);
+	assert.equal(resolved.model.maxTokens, 4_096);
+	assert.deepEqual(resolved.model.cost, { input: 0.5, output: 1.5, cacheRead: 0, cacheWrite: 0 });
+
+	// Node callers using createModelRuntime still inherit alias metadata via the injected catalog lookup.
+	const aliasOnlyGateway = parseModelGateway(
+		JSON.stringify({
+			baseUrl: "https://gateway.example/v1",
+			apiKey: "sk-gateway",
+			models: [{ id: "ark/aliased", alias: `deepseek/${entry.id}` }],
+		}),
+	);
+	assert.ok(aliasOnlyGateway);
+	const nodeModels = createModelRuntime(aliasOnlyGateway);
+	const inherited = await resolveModel(nodeModels, "gateway/ark/aliased", null);
+	assert.equal(inherited.model.name, entry.name);
+	assert.equal(inherited.model.contextWindow, entry.contextWindow);
+	assert.deepEqual(inherited.model.compat, entry.compat);
 });
 
 test("falls back to defaults for a model the catalog does not know", () => {
@@ -222,6 +303,7 @@ test("explicit fields win over the alias", () => {
 			cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
 		},
 		"https://gateway.example/v1",
+		lookupBuiltinCatalogModel,
 	);
 	assert.equal(model.name, "Renamed");
 	assert.equal(model.reasoning, false);

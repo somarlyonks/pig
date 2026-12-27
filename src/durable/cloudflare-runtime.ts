@@ -19,8 +19,8 @@ export interface CloudflareRuntimeOptions {
 	runner?: RunnerBriefTransport;
 	remoteUrlForRepo?: (repo: string) => string;
 	configLoader?: RepoConfigLoader;
-	/** Injected models (tests); defaults to the configured model gateway. */
-	models?: Models;
+	/** Model registry supplied by the Cloudflare host (or tests). */
+	models: Models;
 	decisionFetch?: typeof globalThis.fetch;
 	now?: () => number;
 	onWake?: (wake: Wake) => void;
@@ -56,7 +56,7 @@ export async function createCloudflareRuntime(
 						: {}),
 				}
 			: { kind: "none" },
-		...(options.models ? { models: options.models } : {}),
+		models: options.models,
 		...(options.configLoader ? { configLoader: options.configLoader } : {}),
 		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
 		...(options.now ? { now: options.now } : {}),

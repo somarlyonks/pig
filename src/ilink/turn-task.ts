@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { runConversationTurn } from "../durable/conversation-run.ts";
 import type { IlinkCrashHooks } from "../durable/crash-hooks.ts";
-import { ModelResolutionError, resolveModel } from "../durable/models.ts";
+import { ModelResolutionError, resolveModel } from "../durable/model-resolution.ts";
 import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
 import type { Logger } from "../logger.ts";
 import {

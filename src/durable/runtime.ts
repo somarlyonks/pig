@@ -32,7 +32,6 @@ import {
 	type JobTaskCheckpoint,
 	type JobTaskResult,
 } from "./job-task.ts";
-import { createModelRuntime } from "./models.ts";
 import { wrapModelsWithCacheRetention } from "./prompt-cache.ts";
 import type { PigApp } from "./runtime-types.ts";
 import { jobTaskNameFor, type CodingHost } from "./coding-host.ts";
@@ -44,8 +43,8 @@ export interface PigRuntimeOptions {
 	clients: GitHubClients;
 	storage: Storage;
 	codingHost: CodingHost;
-	/** Injected models (tests); defaults to the configured model gateway. */
-	models?: Models;
+	/** Model registry supplied by the host runtime (Node full catalog or Cloudflare lean registry). */
+	models: Models;
 	configLoader?: RepoConfigLoader;
 	decisionFetch?: typeof globalThis.fetch;
 	now?: () => number;
@@ -63,10 +62,7 @@ export async function createPigRuntime(
 ): Promise<PigApp> {
 	const { config, logger, codingHost } = options;
 	const taskName = jobTaskNameFor(codingHost);
-	const models = wrapModelsWithCacheRetention(
-		options.models ?? createModelRuntime(config.modelGateway),
-		"short",
-	);
+	const models = wrapModelsWithCacheRetention(options.models, "short");
 	const registry = createRegistry();
 	if (codingHost.kind === "local") {
 		registry.install(codingHost.toolExtensions.work);

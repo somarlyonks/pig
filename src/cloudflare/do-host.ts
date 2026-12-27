@@ -1,11 +1,15 @@
 import type { R2Bucket } from "@cloudflare/workers-types";
-import type { MutableModels } from "@earendil-works/pi-ai/models";
 import type { Storage, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
-import { parseModelGateway } from "../durable/model-gateway.ts";
-import { createModelRuntime } from "../durable/models.ts";
 import type { IlinkMediaStore } from "../ilink/http.ts";
-import type { CloudflareEnv } from "./env.ts";
+
+export {
+	CLOUDFLARE_DIRECT_PROVIDERS,
+	openDoModels,
+	seedProviderEnv,
+	type CloudflareProviderFactory,
+	type OpenDoModelsOptions,
+} from "./models.ts";
 
 export function r2MediaStore(bucket: R2Bucket): IlinkMediaStore {
 	return {
@@ -24,28 +28,6 @@ export function r2MediaStore(bucket: R2Bucket): IlinkMediaStore {
 }
 
 export const RECOVERY_ALARM_MS = 60_000;
-
-const PROVIDER_ENV_KEYS = [
-	"ANTHROPIC_API_KEY",
-	"OPENAI_API_KEY",
-	"DEEPSEEK_API_KEY",
-	"GEMINI_API_KEY",
-	"OPENROUTER_API_KEY",
-] as const;
-
-export function seedProviderEnv(env: CloudflareEnv): void {
-	for (const key of PROVIDER_ENV_KEYS) {
-		const value = env[key];
-		if (typeof value === "string" && value !== "") {
-			process.env[key] = value;
-		}
-	}
-}
-
-export function openDoModels(env: CloudflareEnv): MutableModels {
-	seedProviderEnv(env);
-	return createModelRuntime(parseModelGateway(env.PIG_MODEL_GATEWAY));
-}
 
 export function openDoStorage(ctx: DurableObjectState, tablePrefix: string): Promise<Storage> {
 	return openDurableObjectSqliteStorage(
