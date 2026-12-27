@@ -1,9 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Octokit } from "@octokit/rest";
-import type { GitHubClients } from "../src/github/app.ts";
-import { answerRunnerRepos } from "../src/cloudflare/runner-repos.ts";
-import { resolveServedRepos } from "../src/github/served-repos.ts";
+import { createGitHubClients, type GitHubClients } from "../src/github/app.ts";
+import { answerRunnerRepos, createRunnerReposHandler } from "../src/cloudflare/runner-repos.ts";
+import type { CloudflareEnv } from "../src/cloudflare/env.ts";
+import {
+	DEFAULT_INSTALLATION_CONCURRENCY,
+	resolveServedRepos,
+} from "../src/github/served-repos.ts";
 import { fetchServedRepos, parseRunnerUrl } from "../src/runner/repos.ts";
 
 function fakeClients(repositoriesByInstallation: Record<number, unknown[]>) {
@@ -320,4 +324,252 @@ test("an incomplete answer is passed on to the runner", async () => {
 		}),
 		/returned no repository list/,
 	);
+});
+
+test("resolveServedRepos fetches installations concurrently up to the cap and prunes stale clients", async () => {
+	const installationIds = Array.from({ length: 10 }, (_, index) => index + 1);
+	let inFlight = 0;
+	let maxInFlight = 0;
+	let prunedActive: ReadonlySet<number> | null = null;
+
+	const clients = {
+		app: {
+			rest: { apps: { listInstallations: "apps.listInstallations" } },
+			paginate: async () => [
+				{ id: 999, suspended_at: "2026-01-01T00:00:00Z" },
+				...installationIds.map((id) => ({ id, suspended_at: null })),
+			],
+		},
+		installation: (id: number) => ({
+			rest: { apps: { listReposAccessibleToInstallation: "apps.listRepos" } },
+			paginate: async () => {
+				inFlight += 1;
+				maxInFlight = Math.max(maxInFlight, inFlight);
+				await new Promise((resolve) => setTimeout(resolve, 15));
+				inFlight -= 1;
+				return [{ full_name: `Acme/Repo-${String(id).padStart(2, "0")}` }];
+			},
+		}),
+		pruneInstallations(activeIds: ReadonlySet<number>) {
+			prunedActive = activeIds;
+		},
+	} as unknown as GitHubClients;
+
+	const explicit = await resolveServedRepos({ clients, concurrency: 3 });
+	assert.equal(maxInFlight, 3);
+	assert.equal(explicit.complete, true);
+	assert.equal(explicit.repos.length, 10);
+	assert.deepEqual(
+		explicit.repos,
+		installationIds.map((id) => `acme/repo-${String(id).padStart(2, "0")}`),
+	);
+	assert.deepEqual(prunedActive, new Set(installationIds));
+
+	inFlight = 0;
+	maxInFlight = 0;
+	const defaulted = await resolveServedRepos({ clients });
+	assert.equal(maxInFlight, DEFAULT_INSTALLATION_CONCURRENCY);
+	assert.equal(defaulted.complete, true);
+	assert.equal(defaulted.repos.length, 10);
+});
+
+test("concurrent answerRunnerRepos calls on an expired cache coalesce into one enumeration", async () => {
+	let calls = 0;
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const staleCache = { at: 1_000, repos: ["acme/old"], complete: true };
+
+	const request = (now: number) =>
+		answerRunnerRepos({
+			method: "GET",
+			authorization: "Bearer runner-secret",
+			runnerToken: "runner-secret",
+			claimed: () => [],
+			enumerate: async () => {
+				calls += 1;
+				await gate;
+				return { repos: ["acme/fresh"], complete: true };
+			},
+			now,
+			cache: staleCache,
+		});
+
+	const pending = Promise.all([
+		request(1_000 + 61_000),
+		request(1_000 + 61_010),
+		request(1_000 + 61_020),
+	]);
+	// Let all three callers enter answerRunnerRepos before resolving the single upstream call.
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(calls, 1);
+	release();
+
+	const answers = await pending;
+	assert.equal(calls, 1);
+	for (const answer of answers) {
+		assert.equal(answer.status, 200);
+		assert.deepEqual(answer.body, {
+			repos: ["acme/fresh"],
+			source: "installations",
+			complete: true,
+		});
+		assert.deepEqual(answer.cache, {
+			at: 1_000 + 61_000,
+			repos: ["acme/fresh"],
+			complete: true,
+		});
+	}
+});
+
+test("a failed in-flight answerRunnerRepos enumeration clears the coalesced promise for retry", async () => {
+	let calls = 0;
+	const staleCache = { at: 1_000, repos: ["acme/old"], complete: true };
+
+	const failingCall = () =>
+		answerRunnerRepos({
+			method: "GET",
+			authorization: "Bearer runner-secret",
+			runnerToken: "runner-secret",
+			claimed: () => [],
+			enumerate: async () => {
+				calls += 1;
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				throw new Error("github timeout");
+			},
+			now: 1_000 + 61_000,
+			cache: staleCache,
+		});
+
+	const results = await Promise.allSettled([failingCall(), failingCall()]);
+	assert.equal(calls, 1);
+	assert.equal(results[0]?.status, "rejected");
+	assert.equal(results[1]?.status, "rejected");
+	assert.match(String(results[0]?.status === "rejected" ? results[0].reason : ""), /github timeout/);
+
+	const retried = await answerRunnerRepos({
+		method: "GET",
+		authorization: "Bearer runner-secret",
+		runnerToken: "runner-secret",
+		claimed: () => [],
+		enumerate: async () => {
+			calls += 1;
+			return { repos: ["acme/recovered"], complete: true };
+		},
+		now: 1_000 + 62_000,
+		cache: staleCache,
+	});
+	assert.equal(calls, 2);
+	assert.equal(retried.status, 200);
+	assert.deepEqual(retried.body, {
+		repos: ["acme/recovered"],
+		source: "installations",
+		complete: true,
+	});
+});
+
+test("handleRunnerRepos reuses GitHubClients across refreshes and replaces them when credentials change", async () => {
+	let now = 1_000;
+	let createdCount = 0;
+	const seenClients: GitHubClients[] = [];
+
+	const handleRunnerRepos = createRunnerReposHandler({
+		now: () => now,
+		createClients: () => {
+			createdCount += 1;
+			return clientsFor({ 1: [{ full_name: `acme/v${createdCount}` }] });
+		},
+		resolveRepos: async ({ clients }) => {
+			seenClients.push(clients);
+			return resolveServedRepos({ clients });
+		},
+	});
+
+	const baseEnv = {
+		PIG_RUNNER_TOKEN: "runner-secret",
+		PIG_GITHUB_APP_ID: "123",
+		PIG_GITHUB_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----\nkey-v1\n-----END PRIVATE KEY-----",
+		PIG_WEBHOOK_SECRET: "webhook-secret",
+	} as unknown as CloudflareEnv;
+
+	// Unauthenticated probe never reads the App key or constructs clients.
+	const unauth = await handleRunnerRepos(reposRequest(null), {
+		...baseEnv,
+		PIG_GITHUB_PRIVATE_KEY: "",
+	});
+	assert.equal(unauth.status, 401);
+	assert.equal(createdCount, 0);
+
+	// Claimed instance never reads the App key or constructs clients.
+	const claimed = await handleRunnerRepos(reposRequest("Bearer runner-secret"), {
+		...baseEnv,
+		PIG_REPOS: "acme/claimed",
+		PIG_GITHUB_PRIVATE_KEY: "",
+	});
+	assert.equal(claimed.status, 200);
+	assert.deepEqual(await claimed.json(), {
+		repos: ["acme/claimed"],
+		source: "claim",
+		complete: true,
+	});
+	assert.equal(createdCount, 0);
+
+	// First enumeration creates clients.
+	const first = await handleRunnerRepos(reposRequest("Bearer runner-secret"), baseEnv);
+	assert.equal(first.status, 200);
+	assert.deepEqual(await first.json(), {
+		repos: ["acme/v1"],
+		source: "installations",
+		complete: true,
+	});
+	assert.equal(createdCount, 1);
+
+	// After cache TTL expires, identical credentials reuse the exact same GitHubClients instance.
+	now += 61_000;
+	const refreshed = await handleRunnerRepos(reposRequest("Bearer runner-secret"), baseEnv);
+	assert.equal(refreshed.status, 200);
+	assert.equal(createdCount, 1);
+	assert.equal(seenClients[1], seenClients[0]);
+
+	// Rotating the private key creates a fresh GitHubClients instance on the next refresh.
+	now += 61_000;
+	const rotatedKey = await handleRunnerRepos(reposRequest("Bearer runner-secret"), {
+		...baseEnv,
+		PIG_GITHUB_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----\nkey-v2\n-----END PRIVATE KEY-----",
+	});
+	assert.equal(rotatedKey.status, 200);
+	assert.deepEqual(await rotatedKey.json(), {
+		repos: ["acme/v2"],
+		source: "installations",
+		complete: true,
+	});
+	assert.equal(createdCount, 2);
+	assert.notEqual(seenClients[2], seenClients[0]);
+
+	// Changing the App ID also creates a fresh GitHubClients instance.
+	now += 61_000;
+	const rotatedApp = await handleRunnerRepos(reposRequest("Bearer runner-secret"), {
+		...baseEnv,
+		PIG_GITHUB_APP_ID: "456",
+		PIG_GITHUB_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----\nkey-v2\n-----END PRIVATE KEY-----",
+	});
+	assert.equal(rotatedApp.status, 200);
+	assert.equal(createdCount, 3);
+	assert.notEqual(seenClients[3], seenClients[2]);
+});
+
+test("createGitHubClients caches installation clients and prunes removed installations", () => {
+	const clients = createGitHubClients({
+		appId: 123,
+		privateKey: "-----BEGIN PRIVATE KEY-----\nkey-v1\n-----END PRIVATE KEY-----",
+	});
+	const inst1 = clients.installation(1);
+	const inst2 = clients.installation(2);
+	assert.equal(clients.installation(1), inst1);
+	assert.equal(clients.installation(2), inst2);
+
+	clients.pruneInstallations?.(new Set([2]));
+	assert.equal(clients.installation(2), inst2);
+	assert.notEqual(clients.installation(1), inst1);
 });
