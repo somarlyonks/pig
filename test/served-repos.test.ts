@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { Octokit } from "@octokit/rest";
-import { createGitHubClients, type GitHubClients } from "../src/github/app.ts";
+import {
+	createGitHubClients,
+	DEFAULT_MAX_INSTALLATION_CLIENTS,
+	type GitHubClients,
+} from "../src/github/app.ts";
 import { answerRunnerRepos, createRunnerReposHandler } from "../src/cloudflare/runner-repos.ts";
 import type { CloudflareEnv } from "../src/cloudflare/env.ts";
 import {
@@ -373,102 +376,6 @@ test("resolveServedRepos fetches installations concurrently up to the cap and pr
 	assert.equal(defaulted.repos.length, 10);
 });
 
-test("concurrent answerRunnerRepos calls on an expired cache coalesce into one enumeration", async () => {
-	let calls = 0;
-	let release!: () => void;
-	const gate = new Promise<void>((resolve) => {
-		release = resolve;
-	});
-	const staleCache = { at: 1_000, repos: ["acme/old"], complete: true };
-
-	const request = (now: number) =>
-		answerRunnerRepos({
-			method: "GET",
-			authorization: "Bearer runner-secret",
-			runnerToken: "runner-secret",
-			claimed: () => [],
-			enumerate: async () => {
-				calls += 1;
-				await gate;
-				return { repos: ["acme/fresh"], complete: true };
-			},
-			now,
-			cache: staleCache,
-		});
-
-	const pending = Promise.all([
-		request(1_000 + 61_000),
-		request(1_000 + 61_010),
-		request(1_000 + 61_020),
-	]);
-	// Let all three callers enter answerRunnerRepos before resolving the single upstream call.
-	await new Promise((resolve) => setTimeout(resolve, 10));
-	assert.equal(calls, 1);
-	release();
-
-	const answers = await pending;
-	assert.equal(calls, 1);
-	for (const answer of answers) {
-		assert.equal(answer.status, 200);
-		assert.deepEqual(answer.body, {
-			repos: ["acme/fresh"],
-			source: "installations",
-			complete: true,
-		});
-		assert.deepEqual(answer.cache, {
-			at: 1_000 + 61_000,
-			repos: ["acme/fresh"],
-			complete: true,
-		});
-	}
-});
-
-test("a failed in-flight answerRunnerRepos enumeration clears the coalesced promise for retry", async () => {
-	let calls = 0;
-	const staleCache = { at: 1_000, repos: ["acme/old"], complete: true };
-
-	const failingCall = () =>
-		answerRunnerRepos({
-			method: "GET",
-			authorization: "Bearer runner-secret",
-			runnerToken: "runner-secret",
-			claimed: () => [],
-			enumerate: async () => {
-				calls += 1;
-				await new Promise((resolve) => setTimeout(resolve, 10));
-				throw new Error("github timeout");
-			},
-			now: 1_000 + 61_000,
-			cache: staleCache,
-		});
-
-	const results = await Promise.allSettled([failingCall(), failingCall()]);
-	assert.equal(calls, 1);
-	assert.equal(results[0]?.status, "rejected");
-	assert.equal(results[1]?.status, "rejected");
-	assert.match(String(results[0]?.status === "rejected" ? results[0].reason : ""), /github timeout/);
-
-	const retried = await answerRunnerRepos({
-		method: "GET",
-		authorization: "Bearer runner-secret",
-		runnerToken: "runner-secret",
-		claimed: () => [],
-		enumerate: async () => {
-			calls += 1;
-			return { repos: ["acme/recovered"], complete: true };
-		},
-		now: 1_000 + 62_000,
-		cache: staleCache,
-	});
-	assert.equal(calls, 2);
-	assert.equal(retried.status, 200);
-	assert.deepEqual(retried.body, {
-		repos: ["acme/recovered"],
-		source: "installations",
-		complete: true,
-	});
-});
-
 test("handleRunnerRepos reuses GitHubClients across refreshes and replaces them when credentials change", async () => {
 	let now = 1_000;
 	let createdCount = 0;
@@ -572,4 +479,23 @@ test("createGitHubClients caches installation clients and prunes removed install
 	clients.pruneInstallations?.(new Set([2]));
 	assert.equal(clients.installation(2), inst2);
 	assert.notEqual(clients.installation(1), inst1);
+});
+
+test("createGitHubClients evicts the least-recently-used installation client when exceeding the cap", () => {
+	const clients = createGitHubClients({
+		appId: 123,
+		privateKey: "-----BEGIN PRIVATE KEY-----\nkey-v1\n-----END PRIVATE KEY-----",
+	});
+	const first = clients.installation(1);
+	const second = clients.installation(2);
+	for (let id = 3; id <= DEFAULT_MAX_INSTALLATION_CLIENTS; id += 1) {
+		clients.installation(id);
+	}
+	// Refresh installation 1 so installation 2 becomes the least-recently-used entry.
+	assert.equal(clients.installation(1), first);
+
+	// Inserting one more installation evicts installation 2 while keeping installation 1.
+	clients.installation(DEFAULT_MAX_INSTALLATION_CLIENTS + 1);
+	assert.equal(clients.installation(1), first);
+	assert.notEqual(clients.installation(2), second);
 });

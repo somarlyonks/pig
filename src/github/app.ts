@@ -3,7 +3,7 @@ import { createAppAuth } from "@octokit/auth-app";
 import type { AppConfig } from "../config.ts";
 import type { Logger } from "../logger.ts";
 
-const DEFAULT_MAX_INSTALLATION_CLIENTS = 256;
+export const DEFAULT_MAX_INSTALLATION_CLIENTS = 256;
 
 export interface GitHubClients {
 	app: Octokit;

@@ -16,20 +16,11 @@ export interface ServedReposCache {
 	complete: boolean;
 }
 
-export interface RunnerReposInFlight {
-	current: {
-		at: number;
-		promise: Promise<ServedRepos>;
-	} | null;
-}
-
 export interface RunnerReposAnswer {
 	status: number;
 	body: Record<string, unknown>;
 	cache: ServedReposCache | null;
 }
-
-const defaultInFlight: RunnerReposInFlight = { current: null };
 
 /**
  * A runner has to name the repository of every socket it opens, and a Worker
@@ -50,7 +41,6 @@ export async function answerRunnerRepos(options: {
 	enumerate: () => Promise<ServedRepos>;
 	now: number;
 	cache: ServedReposCache | null;
-	inFlight?: RunnerReposInFlight;
 }): Promise<RunnerReposAnswer> {
 	const expected = options.runnerToken?.trim();
 	if (!expected) {
@@ -81,29 +71,14 @@ export async function answerRunnerRepos(options: {
 			cache: options.cache,
 		};
 	}
-	const inFlight = options.inFlight ?? defaultInFlight;
-	let entry = inFlight.current;
-	if (!entry) {
-		entry = {
-			at: options.now,
-			promise: (async () => options.enumerate())(),
-		};
-		inFlight.current = entry;
-	}
-	try {
-		const { repos, complete } = await entry.promise;
-		return {
-			status: 200,
-			body: { repos, source: "installations", complete },
-			// A partial answer is cached too: the next minute would only repeat the same
-			// failing call, and the runner already knows to keep what it serves.
-			cache: { at: entry.at, repos, complete },
-		};
-	} finally {
-		if (inFlight.current === entry) {
-			inFlight.current = null;
-		}
-	}
+	const { repos, complete } = await options.enumerate();
+	return {
+		status: 200,
+		body: { repos, source: "installations", complete },
+		// A partial answer is cached too: the next minute would only repeat the same
+		// failing call, and the runner already knows to keep what it serves.
+		cache: { at: options.now, repos, complete },
+	};
 }
 
 interface CachedGitHubClients {
@@ -125,7 +100,6 @@ export interface RunnerReposHandlerOptions {
 export function createRunnerReposHandler(options?: RunnerReposHandlerOptions) {
 	let cache: ServedReposCache | null = null;
 	let cachedClients: CachedGitHubClients | null = null;
-	const inFlight: RunnerReposInFlight = { current: null };
 
 	const getClients = (
 		config: Pick<AppConfig, "appId" | "privateKey">,
@@ -166,7 +140,6 @@ export function createRunnerReposHandler(options?: RunnerReposHandlerOptions) {
 			},
 			now: (options?.now ?? Date.now)(),
 			cache,
-			inFlight,
 		});
 		if (answer.cache && (!cache || answer.cache.at >= cache.at)) {
 			cache = answer.cache;
