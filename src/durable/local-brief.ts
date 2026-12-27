@@ -6,7 +6,6 @@ import {
 	parseReviewRecord,
 	type ReviewResult,
 } from "../agent/contract.ts";
-import { clearReviewArtifacts } from "../checkout-path.ts";
 import { parseDiff, truncateDiff, type DiffIndex } from "../diff.ts";
 import type {
 	BriefRunner,
@@ -102,7 +101,6 @@ export class LocalBriefRunner implements BriefRunner {
 			detached: true,
 			depth: 10,
 		});
-		clearReviewArtifacts(repoDir);
 		await this.workspace.removePath(".pig/review.json");
 		const diffNote = diffForPrompt.truncated
 			? "\n\n... diff truncated for prompt size. Read the changed files for the remainder.\n"

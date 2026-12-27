@@ -457,12 +457,13 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 		};
 	}
 
-	const reactionId = request.auto
-		? await reactAutoReviewStarted(context, pullRequest.number)
-		: null;
+	const reactionPromise: Promise<number | null> = request.auto
+		? reactAutoReviewStarted(context, pullRequest.number)
+		: Promise.resolve(null);
 	try {
 		return await executeReview(context, request, pullRequest);
 	} finally {
+		const reactionId = await reactionPromise;
 		if (reactionId !== null) {
 			await removeAutoReviewReaction(context, pullRequest.number, reactionId);
 		}
@@ -494,7 +495,10 @@ async function executeReview(
 ): Promise<JobOutcome> {
 	const brief = context.brief;
 	const { owner, name: repo } = context.repoInfo;
-	const changedFiles = await fetchChangedFiles(context.octokit, owner, repo, pullRequest.number);
+	const [changedFiles, gitToken] = await Promise.all([
+		fetchChangedFiles(context.octokit, owner, repo, pullRequest.number),
+		brief.getGitToken ? brief.getGitToken() : Promise.resolve(""),
+	]);
 
 	const totalAdditions = changedFiles.reduce((sum, file) => sum + file.additions, 0);
 	const totalDeletions = changedFiles.reduce((sum, file) => sum + file.deletions, 0);
@@ -534,7 +538,7 @@ async function executeReview(
 		repo: context.repoInfo.fullName,
 		attempt: context.job.attempts,
 		remoteUrl: brief.remoteUrl,
-		gitToken: brief.getGitToken ? await brief.getGitToken() : "",
+		gitToken,
 		prNumber: pullRequest.number,
 		baseRef: pullRequest.base.ref,
 		baseSha: pullRequest.base.sha,

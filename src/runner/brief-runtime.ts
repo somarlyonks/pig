@@ -1,5 +1,5 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Api, ApiKeyAuth, Model, Provider } from "@earendil-works/pi-ai";
@@ -38,7 +38,12 @@ import {
 	runConversationTurn,
 } from "../durable/conversation-run.ts";
 import { harnessSettings } from "../durable/harness-policy.ts";
-import { RepoWorkspace } from "../durable/repo-workspace.ts";
+import {
+	readCheckoutTextFile,
+	removeCheckoutPath,
+	RepoWorkspace,
+	writeCheckoutFile,
+} from "../durable/repo-workspace.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
 import { wrapModelsWithCacheRetention } from "../durable/prompt-cache.ts";
 import {
@@ -62,7 +67,6 @@ import {
 	reviewWriteGuard,
 	wrapCheckoutBoundedTool,
 } from "../durable/tools.ts";
-import { clearReviewArtifacts, readCheckoutTextFile } from "../checkout-path.ts";
 export { isPathInsideCheckout } from "../checkout-path.ts";
 import {
 	checkoutFromMirror,
@@ -543,14 +547,12 @@ function ensureProxiedProvider(
 	);
 }
 
-function readOptionalText(repoDir: string, relativePath: string): string | null {
+export function readOptionalText(repoDir: string, relativePath: string): string | null {
 	return readCheckoutTextFile(repoDir, relativePath);
 }
 
 function writeRepoContextFile(repoDir: string, relativePath: string, content: string): void {
-	const target = join(repoDir, relativePath);
-	mkdirSync(dirname(target), { recursive: true });
-	writeFileSync(target, content, "utf8");
+	writeCheckoutFile(repoDir, relativePath, content);
 }
 
 interface ActiveBriefControl {
@@ -1170,7 +1172,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				signal: control.controller.signal,
 			});
 
-			clearReviewArtifacts(repoDir);
+			removeCheckoutPath(repoDir, ".pig/review.json");
 
 			const diffText = await diffRange({
 				cwd: mirrorDir,

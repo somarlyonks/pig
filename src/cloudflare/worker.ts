@@ -1,6 +1,5 @@
 import type { ExportedHandler } from "@cloudflare/workers-types";
 import { PIG_CAPABILITIES } from "../dispatch/capabilities.ts";
-import { parseServedRepos } from "../config.ts";
 import { parseDispatchEnvelope } from "../dispatch/input.ts";
 import { dispatchIdempotencyKey, dispatchRepository, isValidDispatchKey } from "../dispatch/plan.ts";
 import {
@@ -12,12 +11,8 @@ import { isRepositoryName, repoKey } from "../repositories.ts";
 import { extractRepository } from "../webhooks/extract.ts";
 import { verifyWebhookSignatureWebCrypto } from "../webhooks/verify-webcrypto.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
-import { createGitHubClients } from "../github/app.ts";
-import { resolveServedRepos } from "../github/served-repos.ts";
-import { cloudflareConfig } from "./config.ts";
 import { r2MediaStore } from "./do-host.ts";
-import { createConsoleLogger } from "./logger.ts";
-import { answerRunnerRepos, type ServedReposCache } from "./runner-repos.ts";
+import { createRunnerReposHandler } from "./runner-repos.ts";
 import { bearerEquals } from "./tokens.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { IlinkDurableObject } from "./ilink-do.ts";
@@ -34,27 +29,7 @@ function isAdmin(request: Request, token: string | undefined): boolean {
 	return bearerEquals(request.headers.get("authorization"), token);
 }
 
-let servedReposCache: ServedReposCache | null = null;
-
-async function handleRunnerRepos(request: Request, env: CloudflareEnv): Promise<Response> {
-	const answer = await answerRunnerRepos({
-		method: request.method,
-		authorization: request.headers.get("authorization"),
-		runnerToken: env.PIG_RUNNER_TOKEN,
-		claimed: () => parseServedRepos(env.PIG_REPOS),
-		// Only the enumeration branch needs the App key, so an unauthenticated probe
-		// cannot make a Worker with a broken key look like a broken Worker.
-		enumerate: async () => {
-			const config = cloudflareConfig(env);
-			const logger = createConsoleLogger("info");
-			return resolveServedRepos({ clients: createGitHubClients(config, logger), logger });
-		},
-		now: Date.now(),
-		cache: servedReposCache,
-	});
-	servedReposCache = answer.cache;
-	return json(answer.body, answer.status);
-}
+const handleRunnerRepos = createRunnerReposHandler();
 
 /**
  * Every repository-scoped route resolves its object here, so the canonical key
