@@ -29,13 +29,14 @@ function isMissingPathError(error: unknown): boolean {
 }
 
 function splitPathSegments(raw: string): string[] {
-	return raw.split(/[/\\]+/).filter((segment) => segment !== "" && segment !== ".");
+	const parts = sep === "\\" ? raw.split(/[/\\]+/) : raw.split(/\/+/);
+	return parts.filter((segment) => segment !== "" && segment !== ".");
 }
 
 function stripRootPrefix(absPath: string, realRoot: string, resolvedRoot: string): string | null {
 	for (const root of resolvedRoot !== realRoot ? [realRoot, resolvedRoot] : [realRoot]) {
 		if (absPath === root) return "";
-		if (absPath.startsWith(`${root}/`) || absPath.startsWith(`${root}\\`)) {
+		if (absPath.startsWith(`${root}/`) || (sep === "\\" && absPath.startsWith(`${root}\\`))) {
 			return absPath.slice(root.length + 1);
 		}
 	}
@@ -50,16 +51,15 @@ function hasDisallowedSchemeOrHomePrefix(rawPath: string): boolean {
 }
 
 /**
- * Verifies that `rawPath` resolves strictly inside `rootDir` by walking every
- * path component with `lstatSync` and resolving symbolic links (including
- * dangling links and multi-hop chains) with `readlinkSync`, while rejecting
- * home-directory (`~`) and `file://` expansions that `NodeExecutionEnv` would
- * resolve outside the checkout.
+ * Resolves `rawPath` left-to-right inside `rootDir` (matching kernel `namei`
+ * semantics), expanding every symlink component via `lstatSync` + `readlinkSync`
+ * before processing any subsequent `..` segment. Returns the resolved path
+ * inside `realpathSync(rootDir)` or `null` if invalid, cyclic, or escaping.
  */
-export function isPathInsideCheckout(rootDir: string, rawPath: string): boolean {
-	if (!rootDir || rootDir.includes("\0")) return false;
-	if (!rawPath || rawPath.includes("\0")) return false;
-	if (hasDisallowedSchemeOrHomePrefix(rawPath)) return false;
+function resolveCheckoutPath(rootDir: string, rawPath: string): string | null {
+	if (!rootDir || rootDir.includes("\0")) return null;
+	if (!rawPath || rawPath.includes("\0")) return null;
+	if (hasDisallowedSchemeOrHomePrefix(rawPath)) return null;
 
 	const resolvedRoot = resolve(rootDir);
 	let realRoot: string;
@@ -73,50 +73,58 @@ export function isPathInsideCheckout(rootDir: string, rawPath: string): boolean 
 	let segments: string[];
 	if (isAbsolute(rawPath)) {
 		const suffix = stripRootPrefix(rawPath, realRoot, resolvedRoot);
-		if (suffix === null) return false;
+		if (suffix === null) return null;
 		segments = splitPathSegments(suffix);
 	} else {
 		segments = splitPathSegments(rawPath);
 	}
 
 	let hops = 0;
+	let missing = false;
 	while (segments.length > 0) {
 		const segment = segments.shift()!;
 		if (segment === "..") {
+			if (missing) return null;
 			current = dirname(current);
-			if (!isWithinRoot(realRoot, current)) return false;
+			if (!isWithinRoot(realRoot, current)) return null;
 			continue;
 		}
 
 		const candidate = join(current, segment);
-		if (!isWithinRoot(realRoot, candidate)) return false;
+		if (!isWithinRoot(realRoot, candidate)) return null;
+
+		if (missing) {
+			current = candidate;
+			continue;
+		}
 
 		let stat;
 		try {
 			stat = lstatSync(candidate);
 		} catch (error) {
 			if (isMissingPathError(error)) {
+				missing = true;
 				current = candidate;
 				continue;
 			}
-			return false;
+			return null;
 		}
 
 		if (stat.isSymbolicLink()) {
 			hops += 1;
-			if (hops > MAX_SYMLINK_HOPS) return false;
+			if (hops > MAX_SYMLINK_HOPS) return null;
 
 			let linkTarget: string;
 			try {
 				linkTarget = readlinkSync(candidate);
 			} catch {
-				return false;
+				return null;
 			}
-			if (linkTarget.includes("\0")) return false;
+			if (linkTarget.includes("\0")) return null;
 
 			if (isAbsolute(linkTarget)) {
 				const suffix = stripRootPrefix(linkTarget, realRoot, resolvedRoot);
-				if (suffix === null) return false;
+				if (suffix === null) return null;
 				current = realRoot;
 				segments = [...splitPathSegments(suffix), ...segments];
 			} else {
@@ -126,18 +134,38 @@ export function isPathInsideCheckout(rootDir: string, rawPath: string): boolean 
 			continue;
 		}
 
+		if (!stat.isDirectory() && segments.length > 0) {
+			return null;
+		}
+
 		current = candidate;
 	}
 
-	return isWithinRoot(realRoot, current);
+	return isWithinRoot(realRoot, current) ? current : null;
 }
 
 /**
- * Verifies that `.pig` and `.pig/review.json` inside `rootDir` are not symlinks
- * (whether existing or dangling) and resolve strictly inside `realpathSync(rootDir)`.
+ * Verifies that `rawPath` resolves strictly inside `rootDir` by walking every
+ * path component with `lstatSync` and resolving symbolic links (including
+ * dangling links and multi-hop chains) with `readlinkSync`, while rejecting
+ * home-directory (`~`) and `file://` expansions that `NodeExecutionEnv` would
+ * resolve outside the checkout.
+ */
+export function isPathInsideCheckout(rootDir: string, rawPath: string): boolean {
+	return resolveCheckoutPath(rootDir, rawPath) !== null;
+}
+
+/**
+ * Verifies that `rawPath` resolves directly to `.pig/review.json` inside
+ * `realpathSync(rootDir)` and that neither `.pig` nor `.pig/review.json` is a
+ * symlink (whether existing or dangling).
  */
 export function isSafeReviewWriteTarget(rootDir: string, rawPath: string): boolean {
-	if (!isPathInsideCheckout(rootDir, rawPath)) {
+	if (rawPath.includes("\\")) {
+		return false;
+	}
+	const resolvedTarget = resolveCheckoutPath(rootDir, rawPath);
+	if (resolvedTarget === null) {
 		return false;
 	}
 	let realRoot: string;
@@ -148,6 +176,11 @@ export function isSafeReviewWriteTarget(rootDir: string, rawPath: string): boole
 	}
 
 	const pigDir = join(realRoot, ".pig");
+	const reviewFile = join(pigDir, "review.json");
+	if (resolvedTarget !== reviewFile) {
+		return false;
+	}
+
 	try {
 		const pigStats = lstatSync(pigDir);
 		if (pigStats.isSymbolicLink() || !pigStats.isDirectory()) {
@@ -162,7 +195,6 @@ export function isSafeReviewWriteTarget(rootDir: string, rawPath: string): boole
 		}
 	}
 
-	const reviewFile = join(pigDir, "review.json");
 	try {
 		const reviewStats = lstatSync(reviewFile);
 		if (reviewStats.isSymbolicLink() || !reviewStats.isFile()) {

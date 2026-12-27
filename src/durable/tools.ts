@@ -8,6 +8,12 @@ import {
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import {
+	err,
+	FileError,
+	type ExecutionEnv,
+	type WatchTarget,
+} from "@earendil-works/pi-durable/env";
+import {
 	createBashTool,
 	createEditTool,
 	createReadTool,
@@ -55,6 +61,112 @@ function textResult(text: string, isError = false) {
 	};
 }
 
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+function normalizePiDurableToolPath(path: string): string {
+	const normalized = path.replace(UNICODE_SPACES, " ");
+	return normalized.startsWith("@") ? normalized.slice(1) : normalized;
+}
+
+function checkoutDeniedError(targetPath: string): FileError {
+	return new FileError(
+		"permission_denied",
+		`Access denied: path "${targetPath}" resolves outside the checkout.`,
+		targetPath,
+	);
+}
+
+const SINGLE_PATH_ENV_METHODS = new Set<PropertyKey>([
+	"readTextFile",
+	"openTextLineReader",
+	"readTextLines",
+	"readBinaryFile",
+	"openBinaryReader",
+	"writeFile",
+	"appendFile",
+	"truncateFile",
+	"flushFile",
+	"flushDir",
+	"fileInfo",
+	"listDir",
+	"listFiles",
+	"openDirReader",
+	"exists",
+	"createDir",
+	"remove",
+]);
+
+const RESOLVING_PATH_ENV_METHODS = new Set<PropertyKey>(["absolutePath", "canonicalPath"]);
+
+function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv {
+	return new Proxy(env, {
+		get(target, property) {
+			const value: unknown = Reflect.get(target, property, target);
+			if (typeof value !== "function") {
+				return value;
+			}
+			const bound = value.bind(target) as (...args: unknown[]) => Promise<unknown>;
+
+			if (SINGLE_PATH_ENV_METHODS.has(property)) {
+				return async (targetPath: unknown, ...rest: unknown[]) => {
+					if (typeof targetPath !== "string" || !isPathInsideCheckout(cwd, targetPath)) {
+						return err(checkoutDeniedError(String(targetPath ?? "")));
+					}
+					return bound(targetPath, ...rest);
+				};
+			}
+
+			if (RESOLVING_PATH_ENV_METHODS.has(property)) {
+				return async (targetPath: unknown, ...rest: unknown[]) => {
+					if (typeof targetPath !== "string" || !isPathInsideCheckout(cwd, targetPath)) {
+						return err(checkoutDeniedError(String(targetPath ?? "")));
+					}
+					const result = (await bound(targetPath, ...rest)) as {
+						ok: boolean;
+						value?: unknown;
+					};
+					if (
+						result.ok &&
+						(typeof result.value !== "string" || !isPathInsideCheckout(cwd, result.value))
+					) {
+						return err(checkoutDeniedError(String(result.value ?? targetPath)));
+					}
+					return result;
+				};
+			}
+
+			if (property === "renameFile") {
+				return async (sourcePath: unknown, destinationPath: unknown, ...rest: unknown[]) => {
+					if (typeof sourcePath !== "string" || !isPathInsideCheckout(cwd, sourcePath)) {
+						return err(checkoutDeniedError(String(sourcePath ?? "")));
+					}
+					if (typeof destinationPath !== "string" || !isPathInsideCheckout(cwd, destinationPath)) {
+						return err(checkoutDeniedError(String(destinationPath ?? "")));
+					}
+					return bound(sourcePath, destinationPath, ...rest);
+				};
+			}
+
+			if (property === "watch") {
+				return async (targets: unknown, ...rest: unknown[]) => {
+					if (!Array.isArray(targets)) {
+						return err(checkoutDeniedError(""));
+					}
+					for (const item of targets as readonly WatchTarget[]) {
+						const targetPath = item?.path;
+						if (typeof targetPath !== "string" || !isPathInsideCheckout(cwd, targetPath)) {
+							return err(checkoutDeniedError(String(targetPath ?? "")));
+						}
+					}
+					return bound(targets, ...rest);
+				};
+			}
+
+			return bound;
+		},
+	});
+}
+
 export function wrapCheckoutBoundedTool<T extends ToolRegistration>(tool: T): T {
 	return defineTool({
 		...tool,
@@ -65,13 +177,41 @@ export function wrapCheckoutBoundedTool<T extends ToolRegistration>(tool: T): T 
 				typeof (args as Record<string, unknown>)["path"] === "string"
 					? String((args as Record<string, unknown>)["path"])
 					: "";
-			if (!cwd || !isPathInsideCheckout(cwd, candidate)) {
+			const normalized = normalizePiDurableToolPath(candidate);
+			if (
+				!cwd ||
+				!isPathInsideCheckout(cwd, candidate) ||
+				!isPathInsideCheckout(cwd, normalized)
+			) {
 				return textResult(
 					`Access denied: path "${candidate}" resolves outside the checkout.`,
 					true,
 				);
 			}
-			return tool.execute(args as never, api as never, context);
+			const rawEnv = api.env;
+			const boundedEnv = rawEnv ? createCheckoutBoundedEnv(rawEnv, cwd) : rawEnv;
+			const wrappedApi = new Proxy(api, {
+				get(target, property) {
+					if (property === "env") return boundedEnv;
+					const value: unknown = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			try {
+				return await tool.execute(args as never, wrappedApi as never, context);
+			} catch (error) {
+				if (error instanceof FileError && error.code === "permission_denied") {
+					return textResult(error.message, true);
+				}
+				if (
+					error instanceof Error &&
+					error.cause instanceof FileError &&
+					error.cause.code === "permission_denied"
+				) {
+					return textResult(error.cause.message, true);
+				}
+				throw error;
+			}
 		},
 	}) as T;
 }
@@ -226,8 +366,11 @@ export function normalizeToolPath(path: string): string {
 }
 
 export function isAllowedReviewWritePath(path: string): boolean {
+	if (path.includes("\\") || path.includes("\0")) {
+		return false;
+	}
 	const normalized = normalizeToolPath(path);
-	if (normalized === "" || normalized.startsWith("/") || normalized.includes("\0")) {
+	if (normalized === "" || normalized.startsWith("/")) {
 		return false;
 	}
 	const segments = normalized.split("/");
