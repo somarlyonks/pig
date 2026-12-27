@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { isSafeRepositoryPath } from "../diff.ts";
 import {
@@ -79,7 +80,7 @@ export class RepoWorkspace implements WorkArtifactWorkspace {
 	}
 
 	async removePath(path: string): Promise<void> {
-		rmSync(resolveCheckoutPath(this.repoDir, path), { recursive: true, force: true });
+		await rm(resolveCheckoutPath(this.repoDir, path), { recursive: true, force: true });
 	}
 
 	async listChangedPaths(): Promise<string[]> {

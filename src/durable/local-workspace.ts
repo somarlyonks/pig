@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { ConversationId, Tx } from "@earendil-works/pi-durable";
 import { headCommit, prepareRepository, repositoryUrl, withGitAskpass } from "../git.ts";
@@ -81,7 +82,7 @@ export class LocalJobWorkspace extends RepoWorkspace implements JobWorkspace {
 			return { repoDir: this.repoDir, baseSha: marker.baseSha };
 		}
 
-		rmSync(this.repoDir, { recursive: true, force: true });
+		await rm(this.repoDir, { recursive: true, force: true });
 		mkdirSync(this.workspaceDir, { recursive: true });
 		await withGitAskpass(async (askpassPath) => {
 			await prepareRepository({
@@ -119,7 +120,7 @@ export class LocalJobWorkspace extends RepoWorkspace implements JobWorkspace {
 	}
 
 	async cleanup(): Promise<void> {
-		rmSync(this.workspaceDir, { recursive: true, force: true });
+		await rm(this.workspaceDir, { recursive: true, force: true });
 	}
 }
 

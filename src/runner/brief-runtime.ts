@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -1209,7 +1210,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		const prHeadRef = `refs/pull/${brief.prNumber}/head`;
 
 		try {
-			rmSync(repoDir, { recursive: true, force: true });
+			await rm(repoDir, { recursive: true, force: true });
 			mkdirSync(briefDir, { recursive: true });
 
 			await withGitAskpass(async (askpassPath) => {
@@ -1366,7 +1367,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				control.sandbox = null;
 			}
 			try {
-				rmSync(briefDir, { recursive: true, force: true });
+				await rm(briefDir, { recursive: true, force: true });
 			} catch {
 				// Best-effort cleanup: never discard a finished review result on EBUSY/EPERM.
 			}
@@ -1392,7 +1393,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		let baseSha = "";
 
 		try {
-			rmSync(repoDir, { recursive: true, force: true });
+			await rm(repoDir, { recursive: true, force: true });
 			mkdirSync(briefDir, { recursive: true });
 
 			await withGitAskpass(async (askpassPath) => {
@@ -1493,7 +1494,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				control.sandbox = null;
 			}
 			try {
-				rmSync(briefDir, { recursive: true, force: true });
+				await rm(briefDir, { recursive: true, force: true });
 			} catch {
 				// Best-effort cleanup: never discard an already-pushed work result on EBUSY/EPERM.
 			}
