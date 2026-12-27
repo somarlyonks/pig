@@ -1,11 +1,5 @@
-import {
-	lstatSync,
-	mkdirSync,
-	readlinkSync,
-	realpathSync,
-	rmSync,
-} from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { mkdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Api, ApiKeyAuth, Model, Provider } from "@earendil-works/pi-ai";
@@ -23,7 +17,6 @@ import {
 	type ConversationId,
 	type Extension,
 	type Storage,
-	type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -71,7 +64,9 @@ import {
 	createGrepTool,
 	createWorkTools,
 	reviewWriteGuard,
+	wrapCheckoutBoundedTool,
 } from "../durable/tools.ts";
+export { isPathInsideCheckout } from "../checkout-path.ts";
 import {
 	checkoutFromMirror,
 	diffRange,
@@ -367,137 +362,6 @@ function createGitDiffTool(): ReturnType<typeof defineTool> {
 			}
 		},
 	});
-}
-
-const MAX_SYMLINK_HOPS = 40;
-
-function isWithinRoot(realRoot: string, candidatePath: string): boolean {
-	const rel = relative(realRoot, candidatePath);
-	return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/") && !rel.startsWith("\\"));
-}
-
-function splitPathSegments(raw: string): string[] {
-	return raw.split(/[/\\]+/).filter((segment) => segment !== "" && segment !== ".");
-}
-
-function stripRootPrefix(absPath: string, realRoot: string, resolvedRoot: string): string | null {
-	for (const root of resolvedRoot !== realRoot ? [realRoot, resolvedRoot] : [realRoot]) {
-		if (absPath === root) return "";
-		if (absPath.startsWith(`${root}/`) || absPath.startsWith(`${root}\\`)) {
-			return absPath.slice(root.length + 1);
-		}
-	}
-	return null;
-}
-
-function isMissingPathError(error: unknown): boolean {
-	const code = (error as NodeJS.ErrnoException | null)?.code;
-	return code === "ENOENT" || code === "ENOTDIR";
-}
-
-/**
- * Verifies that `rawPath` resolves strictly inside `rootDir` by walking every
- * path component with `lstatSync` and resolving symbolic links (including
- * dangling links and multi-hop chains) with `readlinkSync`, preventing
- * absolute-path or symlink escapes outside the brief's isolated checkout.
- */
-export function isPathInsideCheckout(rootDir: string, rawPath: string): boolean {
-	if (!rawPath || rawPath.includes("\0")) return false;
-	const resolvedRoot = resolve(rootDir);
-	let realRoot: string;
-	try {
-		realRoot = realpathSync(rootDir);
-	} catch {
-		realRoot = resolvedRoot;
-	}
-
-	let current = realRoot;
-	let segments: string[];
-	if (isAbsolute(rawPath)) {
-		const suffix = stripRootPrefix(rawPath, realRoot, resolvedRoot);
-		if (suffix === null) return false;
-		segments = splitPathSegments(suffix);
-	} else {
-		segments = splitPathSegments(rawPath);
-	}
-
-	let hops = 0;
-	while (segments.length > 0) {
-		const segment = segments.shift()!;
-		if (segment === "..") {
-			current = dirname(current);
-			if (!isWithinRoot(realRoot, current)) return false;
-			continue;
-		}
-
-		const candidate = join(current, segment);
-		if (!isWithinRoot(realRoot, candidate)) return false;
-
-		let stat;
-		try {
-			stat = lstatSync(candidate);
-		} catch (error) {
-			if (isMissingPathError(error)) {
-				current = candidate;
-				continue;
-			}
-			return false;
-		}
-
-		if (stat.isSymbolicLink()) {
-			hops += 1;
-			if (hops > MAX_SYMLINK_HOPS) return false;
-
-			let linkTarget: string;
-			try {
-				linkTarget = readlinkSync(candidate);
-			} catch {
-				return false;
-			}
-			if (linkTarget.includes("\0")) return false;
-
-			if (isAbsolute(linkTarget)) {
-				const suffix = stripRootPrefix(linkTarget, realRoot, resolvedRoot);
-				if (suffix === null) return false;
-				current = realRoot;
-				segments = [...splitPathSegments(suffix), ...segments];
-			} else {
-				// `current` is already the resolved parent directory of `candidate`.
-				segments = [...splitPathSegments(linkTarget), ...segments];
-			}
-			continue;
-		}
-
-		current = candidate;
-	}
-
-	return isWithinRoot(realRoot, current);
-}
-
-function wrapCheckoutBoundedTool<T extends ToolRegistration>(tool: T): T {
-	return defineTool({
-		...tool,
-		execute: async (args, api, context) => {
-			const agent = await api.agent(context);
-			const cwd = agent.cwd;
-			const candidate =
-				typeof (args as Record<string, unknown>)["path"] === "string"
-					? String((args as Record<string, unknown>)["path"])
-					: "";
-			if (!cwd || !isPathInsideCheckout(cwd, candidate)) {
-				return {
-					output: [
-						{
-							type: "text" as const,
-							text: `Access denied: path "${candidate}" resolves outside the brief checkout.`,
-						},
-					],
-					isError: true,
-				};
-			}
-			return tool.execute(args as never, api as never, context);
-		},
-	}) as T;
 }
 
 function createRunnerReviewTools(
