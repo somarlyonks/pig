@@ -289,24 +289,26 @@ async function fetchPullRequestContext(
 		throw new PermanentJobError("PiG will not commit to the default branch.");
 	}
 
-	const { data: comments } = await context.octokit.issues.listComments({
-		owner,
-		repo,
-		issue_number: number,
-		per_page: 50,
-	});
-	const { data: reviews } = await context.octokit.pulls.listReviews({
-		owner,
-		repo,
-		pull_number: number,
-		per_page: 20,
-	});
-	const { data: reviewComments } = await context.octokit.pulls.listReviewComments({
-		owner,
-		repo,
-		pull_number: number,
-		per_page: 50,
-	});
+	const [{ data: comments }, { data: reviews }, { data: reviewComments }] = await Promise.all([
+		context.octokit.issues.listComments({
+			owner,
+			repo,
+			issue_number: number,
+			per_page: 50,
+		}),
+		context.octokit.pulls.listReviews({
+			owner,
+			repo,
+			pull_number: number,
+			per_page: 20,
+		}),
+		context.octokit.pulls.listReviewComments({
+			owner,
+			repo,
+			pull_number: number,
+			per_page: 50,
+		}),
+	]);
 
 	const botLogin = `${context.appSlug}[bot]`.toLowerCase();
 	const conversation = formatComments(

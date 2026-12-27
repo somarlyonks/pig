@@ -457,12 +457,13 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 		};
 	}
 
-	const reactionId = request.auto
-		? await reactAutoReviewStarted(context, pullRequest.number)
-		: null;
+	const reactionPromise: Promise<number | null> = request.auto
+		? reactAutoReviewStarted(context, pullRequest.number)
+		: Promise.resolve(null);
 	try {
 		return await executeReview(context, request, pullRequest);
 	} finally {
+		const reactionId = await reactionPromise;
 		if (reactionId !== null) {
 			await removeAutoReviewReaction(context, pullRequest.number, reactionId);
 		}
@@ -494,8 +495,13 @@ async function executeReview(
 ): Promise<JobOutcome> {
 	const brief = context.brief;
 	const { owner, name: repo } = context.repoInfo;
-	const preparation: ReviewPreparation = brief.prepareReview
-		? await brief.prepareReview({
+	let preparation: ReviewPreparation;
+	let changedFiles: ChangedFile[];
+	let gitToken: string;
+
+	if (brief.prepareReview) {
+		[preparation, gitToken] = await Promise.all([
+			brief.prepareReview({
 				prNumber: pullRequest.number,
 				baseRef: pullRequest.base.ref,
 				baseSha: pullRequest.base.sha,
@@ -507,18 +513,25 @@ async function executeReview(
 				focus: request.focus,
 				inlineContext: request.trigger.reviewComment,
 				maxFiles: MAX_FILES,
-			})
-		: { status: "ready", diffTruncated: false };
-	if (preparation.status === "diff_too_large") {
-		if (request.auto) {
-			return skippedOutcome("The pull request diff is too large for an automatic review.");
+			}),
+			brief.getGitToken ? brief.getGitToken() : Promise.resolve(""),
+		]);
+		if (preparation.status === "diff_too_large") {
+			if (request.auto) {
+				return skippedOutcome("The pull request diff is too large for an automatic review.");
+			}
+			throw new PermanentJobError("The pull request diff is too large to review.");
 		}
-		throw new PermanentJobError("The pull request diff is too large to review.");
+		changedFiles = preparation.changedFiles
+			? preparation.changedFiles.slice(0, MAX_FILES)
+			: await fetchChangedFiles(context.octokit, owner, repo, pullRequest.number);
+	} else {
+		preparation = { status: "ready", diffTruncated: false };
+		[changedFiles, gitToken] = await Promise.all([
+			fetchChangedFiles(context.octokit, owner, repo, pullRequest.number),
+			brief.getGitToken ? brief.getGitToken() : Promise.resolve(""),
+		]);
 	}
-
-	const changedFiles = preparation.changedFiles
-		? preparation.changedFiles.slice(0, MAX_FILES)
-		: await fetchChangedFiles(context.octokit, owner, repo, pullRequest.number);
 
 	const totalAdditions = changedFiles.reduce((sum, file) => sum + file.additions, 0);
 	const totalDeletions = changedFiles.reduce((sum, file) => sum + file.deletions, 0);
@@ -536,7 +549,7 @@ async function executeReview(
 		repo: context.repoInfo.fullName,
 		attempt: context.job.attempts,
 		remoteUrl: brief.remoteUrl,
-		gitToken: brief.getGitToken ? await brief.getGitToken() : "",
+		gitToken,
 		prNumber: pullRequest.number,
 		baseRef: pullRequest.base.ref,
 		baseSha: pullRequest.base.sha,
