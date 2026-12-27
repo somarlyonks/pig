@@ -1,6 +1,17 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	realpathSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { rm } from "node:fs/promises";
-import { dirname, resolve, sep } from "node:path";
+import { resolve, sep } from "node:path";
 import { isSafeRepositoryPath } from "../diff.ts";
 import {
 	commitAll,
@@ -14,17 +25,213 @@ import {
 } from "../git.ts";
 import type { WorkArtifactWorkspace } from "../jobs/work-artifact.ts";
 
-/** Rejects a workspace path that escapes, or leaves, the checkout. */
+function rootPrefixFor(realRoot: string): string {
+	return realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+}
+
+function assertWithinRoot(candidate: string, rootPrefix: string, originalPath: string): void {
+	if (!candidate.startsWith(rootPrefix)) {
+		throw new Error(`Workspace path escapes the checkout: ${originalPath}`);
+	}
+}
+
+/**
+ * Resolves a repository-relative path inside `repoDir` while walking every
+ * component with `lstatSync` and verifying `realpathSync` containment. Rejects
+ * any existing or dangling symbolic link segment and any path that escapes the
+ * checkout root.
+ */
 export function resolveCheckoutPath(repoDir: string, path: string): string {
 	if (!isSafeRepositoryPath(path)) {
 		throw new Error(`Unsafe workspace path: ${path}`);
 	}
-	const absolute = resolve(repoDir, path);
-	const root = resolve(repoDir) + sep;
-	if (!absolute.startsWith(root)) {
-		throw new Error(`Workspace path escapes the checkout: ${path}`);
+	const realRoot = realpathSync(repoDir);
+	const rootPrefix = rootPrefixFor(realRoot);
+	const segments = path.split("/");
+
+	let current = realRoot;
+	for (const segment of segments) {
+		current = resolve(current, segment);
+		assertWithinRoot(current, rootPrefix, path);
+
+		let stat;
+		try {
+			stat = lstatSync(current);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+				const finalPath = resolve(realRoot, ...segments);
+				assertWithinRoot(finalPath, rootPrefix, path);
+				return finalPath;
+			}
+			throw error;
+		}
+
+		if (stat.isSymbolicLink()) {
+			throw new Error(`Workspace path traverses a symbolic link: ${path}`);
+		}
+		assertWithinRoot(realpathSync(current), rootPrefix, path);
 	}
-	return absolute;
+
+	return current;
+}
+
+function ensureCheckoutParentDirs(repoDir: string, path: string): string {
+	const realRoot = realpathSync(repoDir);
+	const rootPrefix = rootPrefixFor(realRoot);
+	const segments = path.split("/");
+	const parentSegments = segments.slice(0, -1);
+
+	let current = realRoot;
+	for (const segment of parentSegments) {
+		current = resolve(current, segment);
+		assertWithinRoot(current, rootPrefix, path);
+		try {
+			mkdirSync(current);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+				throw error;
+			}
+			const stat = lstatSync(current);
+			if (stat.isSymbolicLink()) {
+				throw new Error(`Workspace path traverses a symbolic link: ${path}`);
+			}
+			if (!stat.isDirectory()) {
+				throw new Error(`Workspace path parent is not a directory: ${path}`);
+			}
+			assertWithinRoot(realpathSync(current), rootPrefix, path);
+		}
+	}
+
+	const finalPath = resolve(realRoot, ...segments);
+	assertWithinRoot(finalPath, rootPrefix, path);
+	return finalPath;
+}
+
+/**
+ * Safely writes a file inside `repoDir`, rejecting symlinked parents or targets
+ * and opening the target with `O_NOFOLLOW` to prevent TOCTOU symlink races.
+ */
+export function writeCheckoutFile(
+	repoDir: string,
+	path: string,
+	content: string | Uint8Array,
+): void {
+	resolveCheckoutPath(repoDir, path);
+	const absolute = ensureCheckoutParentDirs(repoDir, path);
+	const flags =
+		constants.O_WRONLY |
+		constants.O_CREAT |
+		constants.O_TRUNC |
+		(constants.O_NOFOLLOW ?? 0);
+	const fd = openSync(absolute, flags, 0o666);
+	try {
+		writeFileSync(fd, content);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * Safely reads a UTF-8 text file inside `repoDir`, returning `null` if the file
+ * does not exist, a parent segment is not a directory, or the target is not a
+ * regular file (e.g. directory or FIFO), while rejecting any symlink traversal
+ * or checkout escape.
+ */
+export function readCheckoutTextFile(repoDir: string, path: string): string | null {
+	let absolute: string;
+	try {
+		absolute = resolveCheckoutPath(repoDir, path);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return null;
+		throw error;
+	}
+	let fd: number;
+	try {
+		fd = openSync(
+			absolute,
+			constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+		);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return null;
+		throw error;
+	}
+	try {
+		if (!fstatSync(fd).isFile()) return null;
+		return readFileSync(fd, "utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * Safely removes a path inside `repoDir`. Rejects any symlinked parent
+ * directories or checkout escapes so deletion cannot reach outside `repoDir`,
+ * while allowing a final-component symbolic link to be unlinked without
+ * touching its target.
+ */
+export async function removeCheckoutPath(repoDir: string, path: string): Promise<void> {
+	if (!isSafeRepositoryPath(path)) {
+		throw new Error(`Unsafe workspace path: ${path}`);
+	}
+	let realRoot: string;
+	try {
+		realRoot = realpathSync(repoDir);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return;
+		throw error;
+	}
+	const rootPrefix = rootPrefixFor(realRoot);
+	const segments = path.split("/");
+	const parentSegments = segments.slice(0, -1);
+
+	let current = realRoot;
+	for (const segment of parentSegments) {
+		current = resolve(current, segment);
+		assertWithinRoot(current, rootPrefix, path);
+
+		let stat;
+		try {
+			stat = lstatSync(current);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") return;
+			throw error;
+		}
+
+		if (stat.isSymbolicLink()) {
+			throw new Error(`Workspace path traverses a symbolic link: ${path}`);
+		}
+		assertWithinRoot(realpathSync(current), rootPrefix, path);
+	}
+
+	const target = resolve(current, segments[segments.length - 1]!);
+	assertWithinRoot(target, rootPrefix, path);
+
+	let targetStat;
+	try {
+		targetStat = lstatSync(target);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return;
+		throw error;
+	}
+
+	if (targetStat.isSymbolicLink()) {
+		try {
+			unlinkSync(target);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				throw error;
+			}
+		}
+		return;
+	}
+
+	assertWithinRoot(realpathSync(target), rootPrefix, path);
+	await rm(target, { recursive: true, force: true });
 }
 
 export interface RepoWorkspaceOptions {
@@ -64,23 +271,15 @@ export class RepoWorkspace implements WorkArtifactWorkspace {
 	}
 
 	async writeFile(path: string, content: string | Uint8Array): Promise<void> {
-		const absolute = resolveCheckoutPath(this.repoDir, path);
-		mkdirSync(dirname(absolute), { recursive: true });
-		writeFileSync(absolute, content);
+		writeCheckoutFile(this.repoDir, path, content);
 	}
 
 	async readTextFile(path: string): Promise<string | null> {
-		const absolute = resolveCheckoutPath(this.repoDir, path);
-		try {
-			return readFileSync(absolute, "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-			throw error;
-		}
+		return readCheckoutTextFile(this.repoDir, path);
 	}
 
 	async removePath(path: string): Promise<void> {
-		await rm(resolveCheckoutPath(this.repoDir, path), { recursive: true, force: true });
+		await removeCheckoutPath(this.repoDir, path);
 	}
 
 	async listChangedPaths(): Promise<string[]> {

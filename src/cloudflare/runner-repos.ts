@@ -1,3 +1,10 @@
+import { parseServedRepos, type AppConfig } from "../config.ts";
+import { createGitHubClients, type GitHubClients } from "../github/app.ts";
+import { resolveServedRepos, type ServedRepos } from "../github/served-repos.ts";
+import type { Logger } from "../logger.ts";
+import { cloudflareConfig } from "./config.ts";
+import type { CloudflareEnv } from "./env.ts";
+import { createConsoleLogger } from "./logger.ts";
 import { bearerEquals } from "./tokens.ts";
 
 /** Enumerating installations is a handful of HTTPS calls; a runner asks once a minute. */
@@ -31,7 +38,7 @@ export async function answerRunnerRepos(options: {
 	runnerToken: string | undefined;
 	/** Lazily, so an unauthenticated probe never parses (or trips over) the claim. */
 	claimed: () => readonly string[];
-	enumerate: () => Promise<{ repos: string[]; complete: boolean }>;
+	enumerate: () => Promise<ServedRepos>;
 	now: number;
 	cache: ServedReposCache | null;
 }): Promise<RunnerReposAnswer> {
@@ -71,5 +78,72 @@ export async function answerRunnerRepos(options: {
 		// A partial answer is cached too: the next minute would only repeat the same
 		// failing call, and the runner already knows to keep what it serves.
 		cache: { at: options.now, repos, complete },
+	};
+}
+
+interface CachedGitHubClients {
+	appId: number;
+	privateKey: string;
+	clients: GitHubClients;
+}
+
+export interface RunnerReposHandlerOptions {
+	now?: () => number;
+	createClients?: (
+		config: Pick<AppConfig, "appId" | "privateKey">,
+		logger?: Logger,
+	) => GitHubClients;
+	resolveRepos?: typeof resolveServedRepos;
+	logger?: Logger;
+}
+
+export function createRunnerReposHandler(options?: RunnerReposHandlerOptions) {
+	let cache: ServedReposCache | null = null;
+	let cachedClients: CachedGitHubClients | null = null;
+
+	const getClients = (
+		config: Pick<AppConfig, "appId" | "privateKey">,
+		logger: Logger,
+	): GitHubClients => {
+		if (
+			cachedClients &&
+			cachedClients.appId === config.appId &&
+			cachedClients.privateKey === config.privateKey
+		) {
+			return cachedClients.clients;
+		}
+		const clients = (options?.createClients ?? createGitHubClients)(config, logger);
+		cachedClients = {
+			appId: config.appId,
+			privateKey: config.privateKey,
+			clients,
+		};
+		return clients;
+	};
+
+	return async function handleRunnerRepos(
+		request: Request,
+		env: CloudflareEnv,
+	): Promise<Response> {
+		const answer = await answerRunnerRepos({
+			method: request.method,
+			authorization: request.headers.get("authorization"),
+			runnerToken: env.PIG_RUNNER_TOKEN,
+			claimed: () => parseServedRepos(env.PIG_REPOS),
+			// Only the enumeration branch needs the App key, so an unauthenticated probe
+			// cannot make a Worker with a broken key look like a broken Worker.
+			enumerate: async () => {
+				const config = cloudflareConfig(env);
+				const logger = options?.logger ?? createConsoleLogger("info");
+				const clients = getClients(config, logger);
+				return (options?.resolveRepos ?? resolveServedRepos)({ clients, logger });
+			},
+			now: (options?.now ?? Date.now)(),
+			cache,
+		});
+		if (answer.cache && (!cache || answer.cache.at >= cache.at)) {
+			cache = answer.cache;
+		}
+		return Response.json(answer.body, { status: answer.status });
 	};
 }
