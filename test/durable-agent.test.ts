@@ -20,6 +20,7 @@ import {
 import { runDurableAgent } from "../src/durable/agent.ts";
 import { JobDoc } from "../src/durable/docs.ts";
 import { ModelResolutionError, resolveModel } from "../src/durable/models.ts";
+import { wrapModelsWithCacheRetention } from "../src/durable/prompt-cache.ts";
 import {
 	buildShellEnvironment,
 	createReviewTools,
@@ -80,6 +81,64 @@ test("rejects unknown models and invalid thinking levels", async () => {
 		() => resolveModel(models, "faux-1:ultra", null),
 		(error: unknown) => error instanceof ModelResolutionError && /Could not find model/.test(error.message),
 	);
+});
+
+test("memoizes resolveModel per Models instance across raw and cache-retention wrapped instances", async () => {
+	const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-2" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+
+	let getAvailableCalls = 0;
+	const originalGetAvailable = models.getAvailable.bind(models);
+	models.getAvailable = async (...args) => {
+		getAvailableCalls += 1;
+		return originalGetAvailable(...args);
+	};
+
+	const wrappedShort = wrapModelsWithCacheRetention(models, "short");
+	const wrappedLong = wrapModelsWithCacheRetention(models, "long-when-supported");
+
+	const first = await resolveModel(models, "faux/faux-1:high", null);
+	const second = await resolveModel(models, "faux/faux-1", "high");
+	const third = await resolveModel(wrappedShort, "  faux/faux-1  ", "high");
+	const fourth = await resolveModel(wrappedLong, "faux/faux-1:high", undefined);
+
+	assert.equal(getAvailableCalls, 1);
+	assert.deepEqual(second, first);
+	assert.deepEqual(third, first);
+	assert.deepEqual(fourth, first);
+
+	// A separate wrapped-only Models instance also invokes getAvailable() only once.
+	const secondModels = createModels();
+	secondModels.setProvider(faux.provider);
+	let wrappedOnlyCalls = 0;
+	const origSecondGetAvailable = secondModels.getAvailable.bind(secondModels);
+	secondModels.getAvailable = async (...args) => {
+		wrappedOnlyCalls += 1;
+		return origSecondGetAvailable(...args);
+	};
+	const wrappedOnly = wrapModelsWithCacheRetention(secondModels, "short");
+	await resolveModel(wrappedOnly, "faux-1", null);
+	await resolveModel(wrappedOnly, "faux-1", null);
+	assert.equal(wrappedOnlyCalls, 1);
+
+	// Explicit uncached check bypasses the memoization cache.
+	await resolveModel(wrappedShort, "faux/faux-1", "high", { bypassCache: true });
+	assert.equal(getAvailableCalls, 2);
+
+	// Mutating providers via setProvider or deleteProvider invalidates cached resolutions.
+	const replacement = fauxProvider({ models: [{ id: "faux-1", name: "Updated Faux" }] });
+	models.setProvider(replacement.provider);
+	const afterSet = await resolveModel(wrappedShort, "faux/faux-1", "high");
+	assert.equal(getAvailableCalls, 3);
+	assert.equal(afterSet.model.name, "Updated Faux");
+
+	models.deleteProvider("faux");
+	await assert.rejects(
+		() => resolveModel(models, "faux/faux-1", "high"),
+		(error: unknown) => error instanceof ModelResolutionError,
+	);
+	assert.equal(getAvailableCalls, 4);
 });
 
 test("builds a minimal shell environment for agent commands", () => {

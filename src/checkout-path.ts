@@ -7,7 +7,11 @@ function isWithinRoot(realRoot: string, targetPath: string): boolean {
 	const rel = relative(realRoot, targetPath);
 	return (
 		rel === "" ||
-		(rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../") && !isAbsolute(rel))
+		(rel !== ".." &&
+			!rel.startsWith(`..${sep}`) &&
+			!rel.startsWith("../") &&
+			!rel.startsWith("..\\") &&
+			!isAbsolute(rel))
 	);
 }
 
@@ -19,6 +23,25 @@ function errorCode(error: unknown): string | undefined {
 	return undefined;
 }
 
+function isMissingPathError(error: unknown): boolean {
+	const code = errorCode(error);
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function splitPathSegments(raw: string): string[] {
+	return raw.split(/[/\\]+/).filter((segment) => segment !== "" && segment !== ".");
+}
+
+function stripRootPrefix(absPath: string, realRoot: string, resolvedRoot: string): string | null {
+	for (const root of resolvedRoot !== realRoot ? [realRoot, resolvedRoot] : [realRoot]) {
+		if (absPath === root) return "";
+		if (absPath.startsWith(`${root}/`) || absPath.startsWith(`${root}\\`)) {
+			return absPath.slice(root.length + 1);
+		}
+	}
+	return null;
+}
+
 function hasDisallowedSchemeOrHomePrefix(rawPath: string): boolean {
 	if (rawPath === "~" || rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
 		return true;
@@ -27,78 +50,86 @@ function hasDisallowedSchemeOrHomePrefix(rawPath: string): boolean {
 }
 
 /**
- * Verifies that `rawPath` resolves strictly inside `rootDir` after resolving
- * symlinks on the target and its nearest existing ancestor (including dangling
- * symlinks), rejecting home-directory (`~`) and `file://` expansions that
- * `NodeExecutionEnv` would resolve outside the checkout.
+ * Verifies that `rawPath` resolves strictly inside `rootDir` by walking every
+ * path component with `lstatSync` and resolving symbolic links (including
+ * dangling links and multi-hop chains) with `readlinkSync`, while rejecting
+ * home-directory (`~`) and `file://` expansions that `NodeExecutionEnv` would
+ * resolve outside the checkout.
  */
 export function isPathInsideCheckout(rootDir: string, rawPath: string): boolean {
 	if (!rootDir || rootDir.includes("\0")) return false;
 	if (!rawPath || rawPath.includes("\0")) return false;
 	if (hasDisallowedSchemeOrHomePrefix(rawPath)) return false;
 
+	const resolvedRoot = resolve(rootDir);
 	let realRoot: string;
 	try {
-		realRoot = realpathSync(resolve(rootDir));
+		realRoot = realpathSync(resolvedRoot);
 	} catch {
-		realRoot = resolve(rootDir);
+		realRoot = resolvedRoot;
 	}
 
-	let currentTarget = resolve(realRoot, rawPath);
-	for (let hops = 0; hops <= MAX_SYMLINK_HOPS; hops += 1) {
-		let probe = currentTarget;
-		const trailingSegments: string[] = [];
-		let probeStats: ReturnType<typeof lstatSync> | null = null;
+	let current = realRoot;
+	let segments: string[];
+	if (isAbsolute(rawPath)) {
+		const suffix = stripRootPrefix(rawPath, realRoot, resolvedRoot);
+		if (suffix === null) return false;
+		segments = splitPathSegments(suffix);
+	} else {
+		segments = splitPathSegments(rawPath);
+	}
 
-		while (true) {
-			try {
-				probeStats = lstatSync(probe);
-				break;
-			} catch (error) {
-				const code = errorCode(error);
-				if (code !== "ENOENT" && code !== "ENOTDIR") {
-					return false;
-				}
-				const parent = dirname(probe);
-				if (parent === probe) return false;
-				trailingSegments.unshift(probe.slice(parent.length).replace(/^[/\\]+/, ""));
-				probe = parent;
-			}
+	let hops = 0;
+	while (segments.length > 0) {
+		const segment = segments.shift()!;
+		if (segment === "..") {
+			current = dirname(current);
+			if (!isWithinRoot(realRoot, current)) return false;
+			continue;
 		}
 
+		const candidate = join(current, segment);
+		if (!isWithinRoot(realRoot, candidate)) return false;
+
+		let stat;
 		try {
-			const realProbe = realpathSync(probe);
-			const finalPath =
-				trailingSegments.length > 0 ? join(realProbe, ...trailingSegments) : realProbe;
-			return isWithinRoot(realRoot, finalPath);
+			stat = lstatSync(candidate);
 		} catch (error) {
-			if (!probeStats.isSymbolicLink()) {
-				return false;
+			if (isMissingPathError(error)) {
+				current = candidate;
+				continue;
 			}
-			const code = errorCode(error);
-			if (code !== "ENOENT" && code !== "ENOTDIR") {
-				return false;
-			}
-			// Dangling symlink: resolve its link target relative to its real parent
-			// and re-validate so dangling symlinks pointing outside `realRoot` are rejected.
-			if (hops === MAX_SYMLINK_HOPS) {
-				return false;
-			}
+			return false;
+		}
+
+		if (stat.isSymbolicLink()) {
+			hops += 1;
+			if (hops > MAX_SYMLINK_HOPS) return false;
+
 			let linkTarget: string;
-			let realParent: string;
 			try {
-				linkTarget = readlinkSync(probe);
-				realParent = realpathSync(dirname(probe));
+				linkTarget = readlinkSync(candidate);
 			} catch {
 				return false;
 			}
-			const resolvedLink = resolve(realParent, linkTarget);
-			currentTarget =
-				trailingSegments.length > 0 ? join(resolvedLink, ...trailingSegments) : resolvedLink;
+			if (linkTarget.includes("\0")) return false;
+
+			if (isAbsolute(linkTarget)) {
+				const suffix = stripRootPrefix(linkTarget, realRoot, resolvedRoot);
+				if (suffix === null) return false;
+				current = realRoot;
+				segments = [...splitPathSegments(suffix), ...segments];
+			} else {
+				// `current` is already the resolved parent directory of `candidate`.
+				segments = [...splitPathSegments(linkTarget), ...segments];
+			}
+			continue;
 		}
+
+		current = candidate;
 	}
 
-	return false;
+	return isWithinRoot(realRoot, current);
 }
 
 /**
