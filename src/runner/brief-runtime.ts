@@ -1,5 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	readlinkSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Api, ApiKeyAuth, Model, Provider } from "@earendil-works/pi-ai";
@@ -359,40 +368,109 @@ function createGitDiffTool(): ReturnType<typeof defineTool> {
 	});
 }
 
+const MAX_SYMLINK_HOPS = 40;
+
+function isWithinRoot(realRoot: string, candidatePath: string): boolean {
+	const rel = relative(realRoot, candidatePath);
+	return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/") && !rel.startsWith("\\"));
+}
+
+function splitPathSegments(raw: string): string[] {
+	return raw.split(/[/\\]+/).filter((segment) => segment !== "" && segment !== ".");
+}
+
+function stripRootPrefix(absPath: string, realRoot: string, resolvedRoot: string): string | null {
+	for (const root of resolvedRoot !== realRoot ? [realRoot, resolvedRoot] : [realRoot]) {
+		if (absPath === root) return "";
+		if (absPath.startsWith(`${root}/`) || absPath.startsWith(`${root}\\`)) {
+			return absPath.slice(root.length + 1);
+		}
+	}
+	return null;
+}
+
+function isMissingPathError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | null)?.code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
 /**
- * Verifies that `rawPath` resolves strictly inside `rootDir` after resolving
- * symlinks on the nearest existing ancestor, preventing absolute-path or
- * symlink escapes outside the brief's isolated checkout.
+ * Verifies that `rawPath` resolves strictly inside `rootDir` by walking every
+ * path component with `lstatSync` and resolving symbolic links (including
+ * dangling links and multi-hop chains) with `readlinkSync`, preventing
+ * absolute-path or symlink escapes outside the brief's isolated checkout.
  */
 export function isPathInsideCheckout(rootDir: string, rawPath: string): boolean {
 	if (!rawPath || rawPath.includes("\0")) return false;
+	const resolvedRoot = resolve(rootDir);
 	let realRoot: string;
 	try {
 		realRoot = realpathSync(rootDir);
 	} catch {
-		realRoot = resolve(rootDir);
+		realRoot = resolvedRoot;
 	}
-	const resolvedTarget = resolve(realRoot, rawPath);
-	// Walk up until we find an existing ancestor so symlinked parents are resolved
-	// even when writing a brand-new file.
-	let probe = resolvedTarget;
-	const trailingSegments: string[] = [];
-	while (!existsSync(probe)) {
-		const parent = dirname(probe);
-		if (parent === probe) return false;
-		trailingSegments.unshift(probe.slice(parent.length).replace(/^[/\\]+/, ""));
-		probe = parent;
+
+	let current = realRoot;
+	let segments: string[];
+	if (isAbsolute(rawPath)) {
+		const suffix = stripRootPrefix(rawPath, realRoot, resolvedRoot);
+		if (suffix === null) return false;
+		segments = splitPathSegments(suffix);
+	} else {
+		segments = splitPathSegments(rawPath);
 	}
-	let realProbe: string;
-	try {
-		realProbe = realpathSync(probe);
-	} catch {
-		return false;
+
+	let hops = 0;
+	while (segments.length > 0) {
+		const segment = segments.shift()!;
+		if (segment === "..") {
+			current = dirname(current);
+			if (!isWithinRoot(realRoot, current)) return false;
+			continue;
+		}
+
+		const candidate = join(current, segment);
+		if (!isWithinRoot(realRoot, candidate)) return false;
+
+		let stat;
+		try {
+			stat = lstatSync(candidate);
+		} catch (error) {
+			if (isMissingPathError(error)) {
+				current = candidate;
+				continue;
+			}
+			return false;
+		}
+
+		if (stat.isSymbolicLink()) {
+			hops += 1;
+			if (hops > MAX_SYMLINK_HOPS) return false;
+
+			let linkTarget: string;
+			try {
+				linkTarget = readlinkSync(candidate);
+			} catch {
+				return false;
+			}
+			if (linkTarget.includes("\0")) return false;
+
+			if (isAbsolute(linkTarget)) {
+				const suffix = stripRootPrefix(linkTarget, realRoot, resolvedRoot);
+				if (suffix === null) return false;
+				current = realRoot;
+				segments = [...splitPathSegments(suffix), ...segments];
+			} else {
+				// `current` is already the resolved parent directory of `candidate`.
+				segments = [...splitPathSegments(linkTarget), ...segments];
+			}
+			continue;
+		}
+
+		current = candidate;
 	}
-	const finalPath =
-		trailingSegments.length > 0 ? join(realProbe, ...trailingSegments) : realProbe;
-	const rel = relative(realRoot, finalPath);
-	return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/") && !rel.startsWith("\\"));
+
+	return isWithinRoot(realRoot, current);
 }
 
 function wrapCheckoutBoundedTool<T extends ToolRegistration>(tool: T): T {
