@@ -9,7 +9,8 @@ import {
 } from "../dispatch/plan.ts";
 import { repoKey } from "../repositories.ts";
 import { planWebhook, type AdmissionPlan } from "../webhooks/plan.ts";
-import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc } from "./docs.ts";
+import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc, RepoJobIndexDoc } from "./docs.ts";
+import { upsertRepoJobIndex } from "./job-docs.ts";
 import type { JobTaskInput } from "./task-types.ts";
 
 export interface WebhookInput {
@@ -118,6 +119,15 @@ async function commitAdmission<S extends { phase: string }, R>(
 			// read is only for records written before the key was canonical.
 			const repo = repoKey(admission.repo);
 			const repoDoc = await tx.doc(RepoDoc, repo, null);
+			const jobIndex = await tx.doc(RepoJobIndexDoc, repo, null);
+			let markJobIndexInitialized = false;
+			if (!jobIndex.initialized) {
+				const existing = await tx.scanTasks(
+					{ kind: deps.task.definition.name, order: "descending" },
+					1,
+				);
+				markJobIndexInitialized = existing.items.length === 0;
+			}
 			const previousTaskId = admission.chained ? repoDoc.tailTaskId : null;
 			const taskInput: JobTaskInput = {
 				installationId: admission.installationId,
@@ -140,6 +150,22 @@ async function commitAdmission<S extends { phase: string }, R>(
 			const jobDoc = await tx.doc(JobDoc, String(taskId), null);
 			jobDoc.status = "queued";
 			jobDoc.updatedAt = options.now;
+			await upsertRepoJobIndex(
+				tx,
+				repo,
+				{
+					id: String(taskId),
+					kind: admission.request.kind,
+					origin: admission.request.origin,
+					status: "queued",
+					attempts: 1,
+					maxAttempts: admission.maxAttempts,
+					createdAt: admission.request.receivedAt,
+					summary: "",
+					error: null,
+				},
+				{ markInitialized: markJobIndexInitialized },
+			);
 		}
 		delivery.processed = true;
 		delivery.at = options.now;

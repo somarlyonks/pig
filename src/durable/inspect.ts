@@ -5,11 +5,26 @@ import type {
 	JobSummary,
 	JobSummaryStatus,
 } from "../jobs/context.ts";
-import type { JobKind, JobRequest } from "../jobs/types.ts";
+import type { JobRequest } from "../jobs/types.ts";
 import { repoKey } from "../repositories.ts";
 import { commandDocKey } from "./admission.ts";
-import { CommandDoc, JobDoc } from "./docs.ts";
-import { readJobDoc } from "./job-docs.ts";
+import {
+	CommandDoc,
+	JobDoc,
+	MAX_JOB_INDEX_ENTRIES,
+	RepoJobIndexDoc,
+	type RepoJobIndexEntry,
+} from "./docs.ts";
+import {
+	backfillRepoJobIndex,
+	isTerminalJobStatus,
+	jobIndexEntryToSummary,
+	patchRepoJobIndex,
+	readJobDoc,
+	resolvedJobKind,
+	toRepoJobIndexEntry,
+	type RepoJobIndexPatch,
+} from "./job-docs.ts";
 import type { JobTaskCheckpoint, JobTaskInput } from "./task-types.ts";
 
 function taskInput(record: TaskRecord<unknown, unknown, unknown>): JobTaskInput {
@@ -79,24 +94,6 @@ function taskError(record: TaskRecord<unknown, unknown, unknown>): string | null
 	return null;
 }
 
-function resolvedKind(
-	input: JobTaskInput,
-	doc: { resolvedIntent?: unknown } | undefined,
-): JobKind {
-	const intent = doc?.resolvedIntent as { kind?: unknown } | null | undefined;
-	switch (intent?.kind) {
-		case "work":
-		case "review":
-			return intent.kind;
-		case "cancel":
-		case "help":
-		case "reply":
-			return "control";
-		default:
-			return input.request.kind as JobKind;
-	}
-}
-
 function toSummary(
 	record: TaskRecord<unknown, unknown, unknown>,
 	doc: { summary: string | null; error: string | null; attempt: number; resolvedIntent?: unknown } | undefined,
@@ -108,7 +105,7 @@ function toSummary(
 			: mapLiveStatus(record.state.status);
 	return {
 		id: String(record.id),
-		kind: resolvedKind(input, doc),
+		kind: resolvedJobKind(input, doc?.resolvedIntent),
 		origin: input.request.origin,
 		status,
 		attempts: taskAttempt(record, doc?.attempt),
@@ -119,6 +116,12 @@ function toSummary(
 	};
 }
 
+function statusFromRecord(record: TaskRecord<unknown, unknown, unknown>): JobSummaryStatus {
+	return record.state.status === "terminal" || record.state.status === "completing"
+		? mapTerminalStatus(record)
+		: mapLiveStatus(record.state.status);
+}
+
 /**
  * A record's repository compared by key. A record that carries no repository
  * matches nothing, so one malformed record cannot break a whole listing.
@@ -127,24 +130,127 @@ function repoMatches(recorded: unknown, key: string): boolean {
 	return typeof recorded === "string" && repoKey(recorded) === key;
 }
 
+async function backfillJobsForRepo(
+	harness: Harness,
+	taskName: string,
+	key: string,
+): Promise<RepoJobIndexEntry[]> {
+	const page = await harness.commit(
+		(tx) => tx.scanTasks({ kind: taskName, order: "descending" }, 300),
+		BACKGROUND_CONTEXT,
+	);
+	const backfilled: RepoJobIndexEntry[] = [];
+	for (const record of page.items) {
+		const input = taskInput(record);
+		if (!repoMatches(input.repo, key)) continue;
+		const doc = await readJobDoc(harness, record.id, BACKGROUND_CONTEXT);
+		backfilled.push(toRepoJobIndexEntry(toSummary(record, doc)));
+		if (backfilled.length >= MAX_JOB_INDEX_ENTRIES) break;
+	}
+	return harness.commit(
+		(tx) => backfillRepoJobIndex(tx, key, backfilled),
+		BACKGROUND_CONTEXT,
+	);
+}
+
 export async function listJobsForRepo(
 	harness: Harness,
 	taskName: string,
 	repo: string,
 	limit: number,
 ): Promise<JobSummary[]> {
-	const page = await harness.commit(
-		(tx) => tx.scanTasks({ kind: taskName, order: "descending" }, 300),
-		BACKGROUND_CONTEXT,
-	);
+	if (limit <= 0) return [];
 	const key = repoKey(repo);
+	const index = await harness.snapshot(RepoJobIndexDoc, key, BACKGROUND_CONTEXT);
+	if (!index || !index.initialized) {
+		const entries = await backfillJobsForRepo(harness, taskName, key);
+		return entries.slice(0, limit).map(jobIndexEntryToSummary);
+	}
+	const slice = index.entries.slice(0, limit);
+	const hasLiveEntries = slice.some((entry) => !isTerminalJobStatus(entry.status));
+	if (!hasLiveEntries && index.entries.length >= limit) {
+		return slice.map(jobIndexEntryToSummary);
+	}
+
+	const inspection = await harness.inspect(BACKGROUND_CONTEXT);
+	const liveRecords = new Map<string, TaskRecord<unknown, unknown, unknown>>();
+	for (const item of inspection.tasks) {
+		if (item.record.kind === taskName) {
+			liveRecords.set(String(item.record.id), item.record);
+		}
+	}
+
+	const repairs: Array<{
+		taskId: TaskId;
+		patch: RepoJobIndexPatch;
+	}> = [];
+	const seenIds = new Set(index.entries.map((entry) => entry.id));
+	const oldestSliceId =
+		slice.length >= limit && slice.length > 0 ? Number(slice[slice.length - 1]!.id) : null;
 	const jobs: JobSummary[] = [];
-	for (const record of page.items) {
+	for (const entry of slice) {
+		if (isTerminalJobStatus(entry.status)) {
+			jobs.push(jobIndexEntryToSummary(entry));
+			continue;
+		}
+		const live = liveRecords.get(entry.id);
+		if (live) {
+			jobs.push({
+				...jobIndexEntryToSummary(entry),
+				status: statusFromRecord(live),
+				attempts: taskAttempt(live, entry.attempts),
+			});
+			continue;
+		}
+		const taskId = Number(entry.id) as TaskId;
+		const record = await harness.getTask(taskId, BACKGROUND_CONTEXT);
+		if (!record || record.kind !== taskName) {
+			jobs.push(jobIndexEntryToSummary(entry));
+			continue;
+		}
+		const status = statusFromRecord(record);
+		const summary = entry.summary || taskSummary(record);
+		const error = entry.error ?? taskError(record);
+		const attempts = taskAttempt(record, entry.attempts);
+		jobs.push({
+			...jobIndexEntryToSummary(entry),
+			status,
+			attempts,
+			summary,
+			error,
+		});
+		if (record.state.status === "terminal") {
+			repairs.push({
+				taskId,
+				patch: { status, attempts, summary, error },
+			});
+		}
+	}
+
+	let addedUnindexedLive = false;
+	for (const [id, record] of liveRecords) {
+		if (seenIds.has(id)) continue;
+		if (oldestSliceId !== null && Number(id) < oldestSliceId) continue;
 		const input = taskInput(record);
 		if (!repoMatches(input.repo, key)) continue;
 		const doc = await readJobDoc(harness, record.id, BACKGROUND_CONTEXT);
 		jobs.push(toSummary(record, doc));
-		if (jobs.length >= limit) break;
+		addedUnindexedLive = true;
+	}
+	if (addedUnindexedLive) {
+		jobs.sort((a, b) => Number(b.id) - Number(a.id));
+		if (jobs.length > limit) {
+			jobs.length = limit;
+		}
+	}
+
+	if (repairs.length > 0) {
+		await harness.commit(async (tx) => {
+			for (const repair of repairs) {
+				await patchRepoJobIndex(tx, key, repair.taskId, repair.patch);
+			}
+			return undefined;
+		}, BACKGROUND_CONTEXT);
 	}
 	return jobs;
 }

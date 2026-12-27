@@ -313,11 +313,12 @@ export async function handleIlinkDoRequest(request: Request, runtime: IlinkRunti
 		if (request.method === "GET" && operation === "turns") {
 			const raw = Number(url.searchParams.get("limit") ?? 20);
 			const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 100) : 20;
-			return json({
-				account: await runtime.account(),
-				activeTurns: await runtime.activeTurns(),
-				turns: await runtime.listTurns(limit),
-			});
+			const [account, activeTurns, turns] = await Promise.all([
+				runtime.account(),
+				runtime.activeTurns(),
+				runtime.listTurns(limit),
+			]);
+			return json({ account, activeTurns, turns });
 		}
 		return json({ error: "not found" }, 404);
 	} catch (error) {

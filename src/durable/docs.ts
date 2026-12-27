@@ -1,8 +1,31 @@
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDocFamily } from "@earendil-works/pi-durable";
+import type { JobSummaryStatus } from "../jobs/context.ts";
+import type { JobKind, JobOrigin } from "../jobs/types.ts";
 import type { PromptCacheMetrics } from "./prompt-cache.ts";
 
 export type DurableJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+
+export const MAX_JOB_INDEX_ENTRIES = 100;
+
+export interface RepoJobIndexEntry {
+	[key: string]: JsonValue;
+	id: string;
+	kind: JobKind;
+	origin: JobOrigin;
+	status: JobSummaryStatus;
+	attempts: number;
+	maxAttempts: number;
+	createdAt: number;
+	summary: string;
+	error: string | null;
+}
+
+export interface RepoJobIndexValue {
+	[key: string]: JsonValue;
+	initialized: boolean;
+	entries: RepoJobIndexEntry[];
+}
 
 export interface JobDocValue {
 	[key: string]: JsonValue;
@@ -95,6 +118,15 @@ export const RepoDoc = defineDocFamily<RepoDocValue, null>({
 	scope: "session",
 	family: true,
 	initial: () => ({ tailTaskId: null }),
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= CHECKPOINT_EVERY,
+});
+
+export const RepoJobIndexDoc = defineDocFamily<RepoJobIndexValue, null>({
+	kind: "pig.repo.job-index",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: () => ({ initialized: false, entries: [] }),
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= CHECKPOINT_EVERY,
 });
 

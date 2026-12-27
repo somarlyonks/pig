@@ -30,9 +30,16 @@ import {
 	IlinkMessageDoc,
 	IlinkPeerDoc,
 	IlinkTurnDoc,
+	IlinkTurnIndexDoc,
+	MAX_ILINK_TURN_INDEX_ENTRIES,
+	backfillIlinkTurnIndex,
+	isTerminalTurnStatus,
 	messageDocKey,
+	patchIlinkTurnIndex,
 	turnDocKey,
+	upsertIlinkTurnIndex,
 	type IlinkAccountStatus,
+	type IlinkTurnIndexEntry,
 	type IlinkTurnMessage,
 	type IlinkTurnStatus,
 } from "./docs.ts";
@@ -227,6 +234,24 @@ function turnStatusFromRecord(record: TaskRecord<unknown, unknown, unknown>): Il
 		default:
 			return "failed";
 	}
+}
+
+function toIlinkTurnSummary(entry: IlinkTurnIndexEntry): IlinkTurnSummary {
+	return {
+		id: entry.id,
+		peerId: entry.peerId,
+		messageId: entry.messageId,
+		messageCount: entry.messageCount,
+		text: entry.text,
+		status: entry.status,
+		attempt: entry.attempt,
+		chunks: entry.chunks,
+		delivered: entry.delivered,
+		error: entry.error,
+		...(entry.cacheMetrics ? { cacheMetrics: entry.cacheMetrics } : {}),
+		receivedAt: entry.receivedAt,
+		updatedAt: entry.updatedAt,
+	};
 }
 
 function mediaUrl(baseUrl: string | null | undefined, key: string): string | null {
@@ -529,6 +554,31 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 								queueSignal(pendingId, existingTask, pendingTurn.coalesceSeq);
 							}
 							pendingTurn.updatedAt = at;
+							const combinedBatch = combineBatchMessages(nextMessages);
+							await patchIlinkTurnIndex(
+								tx,
+								pendingId,
+								{
+									messageCount: nextMessages.length,
+									text: combinedBatch.text.slice(0, 200),
+									updatedAt: at,
+								},
+								() => ({
+									id: turnDocKey(pendingId),
+									peerId: pendingInput.peerId,
+									messageId: pendingInput.messageId,
+									messageCount: nextMessages.length,
+									text: combinedBatch.text.slice(0, 200),
+									status: pendingTurn.status,
+									attempt: pendingTurn.attempt,
+									chunks: pendingTurn.chunks,
+									delivered: pendingTurn.delivered,
+									error: pendingTurn.error,
+									cacheMetrics: pendingTurn.cacheMetrics,
+									receivedAt: pendingInput.receivedAt,
+									updatedAt: at,
+								}),
+							);
 							record.taskId = pendingId;
 							admitted += 1;
 							continue;
@@ -538,6 +588,7 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 						const prevUntil = pendingTurn.coalesceUntil ?? null;
 						pendingTurn.coalesceUntil = null;
 						pendingTurn.updatedAt = at;
+						await patchIlinkTurnIndex(tx, pendingId, { updatedAt: at });
 						if (prevUntil !== null) {
 							queueSignal(pendingId, existingTask, pendingTurn.coalesceSeq);
 						}
@@ -557,6 +608,18 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 					openPlannedByPeer.set(message.fromUserId, planned);
 				}
 				admitted += 1;
+			}
+
+			let markTurnIndexInitialized = false;
+			if (plannedTurns.length > 0) {
+				const turnIndex = await tx.doc(IlinkTurnIndexDoc);
+				if (!turnIndex.initialized) {
+					const existingTurns = await tx.scanTasks(
+						{ kind: ILINK_TURN_TASK_NAME, order: "descending" },
+						1,
+					);
+					markTurnIndexInitialized = existingTurns.items.length === 0;
+				}
 			}
 
 			// Phase 2: deliver every wake signal concurrently before any `tx.createTask()` write.
@@ -594,6 +657,27 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 				turn.firstAdmittedAt = at;
 				turn.coalesceUntil = planned.coalesceUntil;
 				turn.updatedAt = at;
+				const combined = combineBatchMessages(planned.messages);
+				await upsertIlinkTurnIndex(
+					tx,
+					{
+						id: turnDocKey(taskId),
+						peerId: planned.peerId,
+						messageId: first.messageId,
+						messageCount: planned.messages.length,
+						text: combined.text.slice(0, 200),
+						status: "queued",
+						attempt: 1,
+						chunks: 0,
+						delivered: 0,
+						error: null,
+						cacheMetrics: null,
+						receivedAt: first.receivedAt,
+						updatedAt: at,
+					},
+					{ markInitialized: markTurnIndexInitialized },
+				);
+				markTurnIndexInitialized = false;
 				for (const item of planned.messages) {
 					const record = await tx.doc(IlinkMessageDoc, messageDocKey(item.messageId), null);
 					record.taskId = taskId;
@@ -702,18 +786,22 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 				};
 	}
 
-	async function listTurns(limit: number): Promise<IlinkTurnSummary[]> {
+	async function backfillTurns(): Promise<IlinkTurnIndexEntry[]> {
 		const page = await opened.commit(
-			(tx) => tx.scanTasks({ kind: ILINK_TURN_TASK_NAME, order: "descending" }, limit),
+			(tx) =>
+				tx.scanTasks(
+					{ kind: ILINK_TURN_TASK_NAME, order: "descending" },
+					MAX_ILINK_TURN_INDEX_ENTRIES,
+				),
 			BACKGROUND_CONTEXT,
 		);
-		const turns: IlinkTurnSummary[] = [];
+		const backfilled: IlinkTurnIndexEntry[] = [];
 		for (const record of page.items) {
 			const input = record.input as IlinkTurnInput;
 			const doc = await opened.snapshot(IlinkTurnDoc, turnDocKey(record.id), BACKGROUND_CONTEXT);
 			const messages = resolveBatchMessages(input, doc);
 			const combined = combineBatchMessages(messages);
-			turns.push({
+			backfilled.push({
 				id: String(record.id),
 				peerId: input.peerId,
 				messageId: input.messageId,
@@ -724,10 +812,60 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 				chunks: doc?.chunks ?? 0,
 				delivered: doc?.delivered ?? 0,
 				error: doc?.error ?? null,
-				...(doc?.cacheMetrics ? { cacheMetrics: doc.cacheMetrics } : {}),
+				cacheMetrics: doc?.cacheMetrics ?? null,
 				receivedAt: input.receivedAt,
 				updatedAt: doc?.updatedAt ?? 0,
 			});
+		}
+		return opened.commit((tx) => backfillIlinkTurnIndex(tx, backfilled), BACKGROUND_CONTEXT);
+	}
+
+	async function listTurns(limit: number): Promise<IlinkTurnSummary[]> {
+		if (limit <= 0) return [];
+		const index = await opened.snapshot(IlinkTurnIndexDoc, BACKGROUND_CONTEXT);
+		if (!index || !index.initialized) {
+			const entries = await backfillTurns();
+			return entries.slice(0, limit).map(toIlinkTurnSummary);
+		}
+		const slice = index.entries.slice(0, limit);
+		const hasLiveEntries = slice.some((entry) => !isTerminalTurnStatus(entry.status));
+		if (!hasLiveEntries) {
+			return slice.map(toIlinkTurnSummary);
+		}
+
+		const inspection = await opened.inspect(BACKGROUND_CONTEXT);
+		const liveIds = new Set<string>();
+		for (const item of inspection.tasks) {
+			if (item.record.kind === ILINK_TURN_TASK_NAME) {
+				liveIds.add(String(item.record.id));
+			}
+		}
+
+		const repairs: Array<{ taskId: number; status: IlinkTurnStatus }> = [];
+		const turns: IlinkTurnSummary[] = [];
+		for (const entry of slice) {
+			if (isTerminalTurnStatus(entry.status) || liveIds.has(entry.id)) {
+				turns.push(toIlinkTurnSummary(entry));
+				continue;
+			}
+			const taskId = Number(entry.id);
+			const record = await opened.getTask(taskId as TaskId, BACKGROUND_CONTEXT);
+			const terminalStatus = record ? turnStatusFromRecord(record) : null;
+			if (terminalStatus) {
+				turns.push({ ...toIlinkTurnSummary(entry), status: terminalStatus });
+				repairs.push({ taskId, status: terminalStatus });
+			} else {
+				turns.push(toIlinkTurnSummary(entry));
+			}
+		}
+
+		if (repairs.length > 0) {
+			await opened.commit(async (tx) => {
+				for (const repair of repairs) {
+					await patchIlinkTurnIndex(tx, repair.taskId, { status: repair.status });
+				}
+				return undefined;
+			}, BACKGROUND_CONTEXT);
 		}
 		return turns;
 	}
