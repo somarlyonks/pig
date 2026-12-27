@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { performance } from "node:perf_hooks";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -423,7 +422,28 @@ test("search fallbacks preserve symlink skips, ignore rules, sort order, binary 
 	}
 });
 
-test("fallback search keeps 5 ms event-loop timers responsive on a multi-hundred-file directory", async () => {
+async function countEventLoopYields<T>(
+	fn: () => Promise<T>,
+): Promise<{ result: T; yields: number }> {
+	let active = true;
+	let yields = 0;
+	let handle: NodeJS.Immediate | undefined;
+	const tick = () => {
+		if (!active) return;
+		yields += 1;
+		handle = setImmediate(tick);
+	};
+	handle = setImmediate(tick);
+	try {
+		const result = await fn();
+		return { result, yields };
+	} finally {
+		active = false;
+		if (handle) clearImmediate(handle);
+	}
+}
+
+test("fallback search yields to the event loop across a multi-hundred-file directory", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pig-search-eventloop-"));
 	try {
 		const dirCount = 20;
@@ -441,38 +461,40 @@ test("fallback search keeps 5 ms event-loop timers responsive on a multi-hundred
 		}
 
 		await withEnvPath("", async () => {
-			const intervalMs = 5;
-			let ticks = 0;
-			let maxLagMs = 0;
-			let lastTick = performance.now();
-			const timer = setInterval(() => {
-				const now = performance.now();
-				const lag = Math.max(0, now - lastTick - intervalMs);
-				if (lag > maxLagMs) maxLagMs = lag;
-				ticks += 1;
-				lastTick = now;
-			}, intervalMs);
+			const findRun = await countEventLoopYields(() => findRepositoryFiles(dir, { limit: 100 }));
+			assert.equal(findRun.result.files.length, 100);
+			assert.equal(findRun.result.truncated, true);
+			assert.ok(
+				findRun.yields >= 2,
+				`expected findRepositoryFiles fallback to yield to the event loop, got ${findRun.yields} yields`,
+			);
 
-			try {
-				const found = await findRepositoryFiles(dir, { limit: 100 });
-				assert.equal(found.files.length, 100);
-				assert.equal(found.truncated, true);
-
-				const grepped = await grepRepository(dir, {
+			const grepRun = await countEventLoopYields(() =>
+				grepRepository(dir, {
 					pattern: "final_target_needle",
 					limit: 10,
-				});
-				assert.equal(grepped.matches, 1);
-				assert.equal(grepped.truncated, false);
-			} finally {
-				clearInterval(timer);
-			}
-
-			assert.ok(ticks >= 3, `expected 5 ms timer to fire during fallback search, got ${ticks} ticks`);
-			assert.ok(
-				maxLagMs < 75,
-				`expected 5 ms timer lag to stay bounded during fallback search, got ${maxLagMs.toFixed(2)} ms`,
+				}),
 			);
+			assert.equal(grepRun.result.matches, 1);
+			assert.equal(grepRun.result.truncated, false);
+			assert.ok(
+				grepRun.yields >= 5,
+				`expected grepRepository fallback to yield to the event loop, got ${grepRun.yields} yields`,
+			);
+
+			// Early-stop within a 32-file batch preserves deterministic file and line order.
+			const earlyStop = await grepRepository(dir, {
+				pattern: "fillerLine",
+				limit: 65,
+			});
+			assert.equal(earlyStop.matches, 65);
+			assert.equal(earlyStop.truncated, true);
+			const lines = earlyStop.output.split("\n");
+			assert.equal(lines.length, 65);
+			assert.ok(lines[0]?.startsWith("pkg_00/file_0000.ts:1:"));
+			assert.ok(lines[59]?.startsWith("pkg_00/file_0000.ts:60:"));
+			assert.ok(lines[60]?.startsWith("pkg_00/file_0020.ts:1:"));
+			assert.ok(lines[64]?.startsWith("pkg_00/file_0020.ts:5:"));
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

@@ -15,6 +15,7 @@ const MAX_FALLBACK_FILE_BYTES = 512 * 1024;
 const MAX_LINE_CHARS = 500;
 const SEARCH_TIMEOUT_MS = 15_000;
 const FS_BATCH_CONCURRENCY = 32;
+const GREP_READ_CONCURRENCY = 8;
 const PATH_COLLATOR = new Intl.Collator();
 
 export interface GrepOptions {
@@ -166,36 +167,26 @@ async function walkFiles(
 	for (const entry of entries) {
 		if (entry.name === ".git" || entry.name === "node_modules") continue;
 		const full = join(dir, entry.name);
-		if (entry.isSymbolicLink()) continue;
-		if (entry.isDirectory()) {
+		let kind: {
+			isSymbolicLink(): boolean;
+			isDirectory(): boolean;
+			isFile(): boolean;
+		} = entry;
+		if (!kind.isSymbolicLink() && !kind.isDirectory() && !kind.isFile()) {
+			// Fallback for filesystems where Dirent omits d_type (DT_UNKNOWN).
+			try {
+				kind = await lstat(full);
+			} catch {
+				continue;
+			}
+		}
+		if (kind.isSymbolicLink()) continue;
+		if (kind.isDirectory()) {
 			if (await walkFiles(rootReal, full, out, maxFiles)) {
 				truncated = true;
 				break;
 			}
-			continue;
-		}
-		if (entry.isFile()) {
-			if (out.length >= maxFiles) {
-				truncated = true;
-				break;
-			}
-			out.push(relative(rootReal, full).replace(/\\/g, "/"));
-			continue;
-		}
-		// Fallback for filesystems where Dirent omits d_type (DT_UNKNOWN).
-		let stats;
-		try {
-			stats = await lstat(full);
-		} catch {
-			continue;
-		}
-		if (stats.isSymbolicLink()) continue;
-		if (stats.isDirectory()) {
-			if (await walkFiles(rootReal, full, out, maxFiles)) {
-				truncated = true;
-				break;
-			}
-		} else if (stats.isFile()) {
+		} else if (kind.isFile()) {
 			if (out.length >= maxFiles) {
 				truncated = true;
 				break;
@@ -302,37 +293,91 @@ export async function grepRepository(repoDir: string, options: GrepOptions): Pro
 	let truncated = false;
 	for (let i = 0; i < candidates.length && !truncated; i += FS_BATCH_CONCURRENCY) {
 		const batch = candidates.slice(i, i + FS_BATCH_CONCURRENCY);
-		const batchHits = await Promise.all(
-			batch.map(async (rel): Promise<string[]> => {
+		const remainingBudget = limit + 1 - hits.length;
+		const batchEntries = await Promise.all(
+			batch.map(async (rel): Promise<{ rel: string; full: string } | null> => {
 				const full = join(rootReal, rel);
-				let stats;
 				try {
-					stats = await lstat(full);
-				} catch {
-					return [];
-				}
-				if (stats.size > MAX_FALLBACK_FILE_BYTES) return [];
-				let content: string;
-				try {
-					const buf = await readFile(full);
-					if (buf.includes(0)) return [];
-					content = buf.toString("utf8");
-				} catch {
-					return [];
-				}
-				const fileHits: string[] = [];
-				const lines = content.split(/\r?\n/);
-				for (let idx = 0; idx < lines.length; idx += 1) {
-					const line = lines[idx]!;
-					if (matcher.test(line)) {
-						fileHits.push(`${rel}:${idx + 1}:${line}`);
-						if (fileHits.length > limit) break;
+					const stats = await lstat(full);
+					if (
+						stats.isSymbolicLink() ||
+						!stats.isFile() ||
+						stats.size > MAX_FALLBACK_FILE_BYTES
+					) {
+						return null;
 					}
+					return { rel, full };
+				} catch {
+					return null;
 				}
-				return fileHits;
 			}),
 		);
-		for (const fileHits of batchHits) {
+
+		let stopAtIndex = batchEntries.length;
+		let nextIndex = 0;
+		let committedIndex = 0;
+		let committedHits = 0;
+		const completed: Array<string[] | undefined> = new Array(batchEntries.length);
+
+		const advanceCommitted = () => {
+			while (committedIndex < stopAtIndex && completed[committedIndex] !== undefined) {
+				committedHits += completed[committedIndex]!.length;
+				committedIndex += 1;
+				if (committedHits >= remainingBudget) {
+					stopAtIndex = committedIndex;
+					break;
+				}
+			}
+		};
+
+		const workerCount = Math.min(GREP_READ_CONCURRENCY, batchEntries.length);
+		await Promise.all(
+			Array.from({ length: workerCount }, async () => {
+				while (nextIndex < stopAtIndex) {
+					const batchIdx = nextIndex;
+					nextIndex += 1;
+					const entry = batchEntries[batchIdx];
+					if (!entry || batchIdx >= stopAtIndex) {
+						completed[batchIdx] = [];
+						advanceCommitted();
+						continue;
+					}
+					let content: string;
+					try {
+						const buf = await readFile(entry.full);
+						if (batchIdx >= stopAtIndex || buf.includes(0)) {
+							completed[batchIdx] = [];
+							advanceCommitted();
+							continue;
+						}
+						content = buf.toString("utf8");
+					} catch {
+						completed[batchIdx] = [];
+						advanceCommitted();
+						continue;
+					}
+					const fileBudget = Math.max(1, remainingBudget - committedHits);
+					const fileHits: string[] = [];
+					const lines = content.split(/\r?\n/);
+					for (let idx = 0; idx < lines.length; idx += 1) {
+						const line = lines[idx]!;
+						if (matcher.test(line)) {
+							fileHits.push(`${entry.rel}:${idx + 1}:${line}`);
+							if (fileHits.length >= fileBudget) {
+								if (batchIdx + 1 < stopAtIndex) stopAtIndex = batchIdx + 1;
+								break;
+							}
+						}
+					}
+					completed[batchIdx] = fileHits;
+					advanceCommitted();
+				}
+			}),
+		);
+
+		for (let batchIdx = 0; batchIdx < stopAtIndex; batchIdx += 1) {
+			const fileHits = completed[batchIdx];
+			if (!fileHits) continue;
 			for (const hit of fileHits) {
 				hits.push(hit);
 				if (hits.length > limit) {
