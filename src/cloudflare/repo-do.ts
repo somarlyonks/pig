@@ -16,7 +16,7 @@ import {
 	type RunnerCallRecord,
 } from "../durable/outbound-runner.ts";
 import { cloudflareConfig } from "./config.ts";
-import { AlarmScheduler, RECOVERY_ALARM_MS, openDoStorage, seedProviderEnv } from "./do-host.ts";
+import { AlarmScheduler, RECOVERY_ALARM_MS, openDoModels, openDoStorage } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { createConsoleLogger } from "./logger.ts";
 import { errorMessage } from "../error-text.ts";
@@ -63,7 +63,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		const logger = createConsoleLogger("info");
 		const config = cloudflareConfig(this.env);
 		const clients = createGitHubClients(config, logger);
-		seedProviderEnv(this.env);
+		const models = openDoModels(this.env);
 		// The runner opens the connection to this Worker; the presence of its token
 		// is the only switch between full mode and orchestration-only mode.
 		const runnerToken = this.env.PIG_RUNNER_TOKEN?.trim();
@@ -164,6 +164,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 			config,
 			clients,
 			logger,
+			models,
 			...(runner ? { runner } : {}),
 			recoveryMs: RECOVERY_ALARM_MS,
 			onWake: this.#alarms.onWake,
