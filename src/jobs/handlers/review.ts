@@ -20,7 +20,7 @@ import {
 import { skippedOutcome, type CodingJobContext, type JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
 import type { ReviewJobRequest } from "../types.ts";
-import { assertBriefCompleted, briefIdFor } from "../brief.ts";
+import { assertBriefCompleted, briefIdFor, type ReviewPreparation } from "../brief.ts";
 import { asRecord } from "../../json.ts";
 
 const MAX_FILES = 300;
@@ -494,13 +494,7 @@ async function executeReview(
 ): Promise<JobOutcome> {
 	const brief = context.brief;
 	const { owner, name: repo } = context.repoInfo;
-	const changedFiles = await fetchChangedFiles(context.octokit, owner, repo, pullRequest.number);
-
-	const totalAdditions = changedFiles.reduce((sum, file) => sum + file.additions, 0);
-	const totalDeletions = changedFiles.reduce((sum, file) => sum + file.deletions, 0);
-	const diffSummary = `${changedFiles.length} file${changedFiles.length === 1 ? "" : "s"}, +${totalAdditions}/-${totalDeletions}`;
-
-	const preparation = brief.prepareReview
+	const preparation: ReviewPreparation = brief.prepareReview
 		? await brief.prepareReview({
 				prNumber: pullRequest.number,
 				baseRef: pullRequest.base.ref,
@@ -512,15 +506,23 @@ async function executeReview(
 				author: pullRequest.user?.login ?? "unknown",
 				focus: request.focus,
 				inlineContext: request.trigger.reviewComment,
-				changedFiles,
+				maxFiles: MAX_FILES,
 			})
-		: ({ status: "ready", diffTruncated: false } as const);
+		: { status: "ready", diffTruncated: false };
 	if (preparation.status === "diff_too_large") {
 		if (request.auto) {
 			return skippedOutcome("The pull request diff is too large for an automatic review.");
 		}
 		throw new PermanentJobError("The pull request diff is too large to review.");
 	}
+
+	const changedFiles = preparation.changedFiles
+		? preparation.changedFiles.slice(0, MAX_FILES)
+		: await fetchChangedFiles(context.octokit, owner, repo, pullRequest.number);
+
+	const totalAdditions = changedFiles.reduce((sum, file) => sum + file.additions, 0);
+	const totalDeletions = changedFiles.reduce((sum, file) => sum + file.deletions, 0);
+	const diffSummary = `${changedFiles.length} file${changedFiles.length === 1 ? "" : "s"}, +${totalAdditions}/-${totalDeletions}`;
 
 	const budget = reviewTurnBudget(changedFiles.length);
 	// Keyed by the admitted repository string (`job.repo`), the same one the
@@ -586,9 +588,11 @@ async function executeReview(
 		throw new TransientJobError("Pi did not produce a valid review result.");
 	}
 
-	const diffIndex = result.diffIndex
-		? deserializeDiffIndex(result.diffIndex)
-		: await fetchDiffIndex(context, pullRequest.number);
+	const diffIndex =
+		preparation.diffIndex ??
+		(result.diffIndex
+			? deserializeDiffIndex(result.diffIndex)
+			: await fetchDiffIndex(context, pullRequest.number));
 
 	return finalizeReview(context, request, pullRequest, result.review, diffIndex);
 }

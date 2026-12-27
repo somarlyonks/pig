@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import type { TaskInspection } from "@earendil-works/pi-durable";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { openDoModels } from "../src/cloudflare/models.ts";
+import { handleRunner } from "../src/cloudflare/runner-complete.ts";
 import type { CloudflareEnv } from "../src/cloudflare/env.ts";
 import { nextAlarmForTasks } from "../src/durable/alarm.ts";
 import { ModelResolutionError, resolveModel } from "../src/durable/model-resolution.ts";
@@ -194,4 +195,151 @@ test("RepoDurableObject and IlinkDurableObject share openDoModels and surface Mo
 				/@earendil-works\/pi-ai\/providers\/openai/.test(error.message),
 		);
 	}
+});
+
+test("handleRunner forwards raw body when repo is in query string or header and falls back to JSON body for legacy runners", async () => {
+	const forwarded: Array<{
+		repoId: string;
+		url: string;
+		method: string | undefined;
+		contentType: string | undefined;
+		rawText: string;
+	}> = [];
+	const env = {
+		PIG_RUNNER_TOKEN: "runner-secret",
+		REPOS: {
+			idFromName: (name: string) => name,
+			get: (repoId: string) => ({
+				fetch: async (
+					input: string,
+					init?: {
+						method?: string;
+						headers?: Record<string, string>;
+						body?: RequestInit["body"];
+					},
+				) => {
+					const rawText = init?.body ? await new Response(init.body).text() : "";
+					forwarded.push({
+						repoId,
+						url: input,
+						method: init?.method,
+						contentType: init?.headers?.["content-type"],
+						rawText,
+					});
+					return Response.json({ ok: true });
+				},
+			}),
+		},
+	};
+
+	// Unconfigured token returns 404.
+	const unconfigured = await handleRunner(
+		new Request("https://pig.example/api/runner/complete?repo=acme/app", {
+			method: "POST",
+			headers: { authorization: "Bearer runner-secret" },
+			body: "{}",
+		}),
+		{ ...env, PIG_RUNNER_TOKEN: undefined },
+		"/runner/complete",
+	);
+	assert.equal(unconfigured.status, 404);
+
+	// Wrong token returns 401.
+	const unauth = await handleRunner(
+		new Request("https://pig.example/api/runner/complete?repo=acme/app", {
+			method: "POST",
+			headers: { authorization: "Bearer wrong" },
+			body: "{}",
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(unauth.status, 401);
+
+	// Invalid repo in query string returns 400 without forwarding.
+	const badQueryRepo = await handleRunner(
+		new Request("https://pig.example/api/runner/complete?repo=invalid", {
+			method: "POST",
+			headers: { authorization: "Bearer runner-secret" },
+			body: "{}",
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(badQueryRepo.status, 400);
+	assert.equal(forwarded.length, 0);
+
+	// Query string `?repo=...` forwards the exact raw body bytes without JSON.parse/JSON.stringify.
+	// Using non-canonical formatting (whitespace/key order) proves the body was not re-stringified.
+	const rawQueryBody = '{  "callId": "c-1",  "repo": "Acme/App",  "result": { "ok": true } }';
+	const queryRes = await handleRunner(
+		new Request("https://pig.example/api/runner/complete?repo=Acme%2FApp", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-type": "application/json",
+			},
+			body: rawQueryBody,
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(queryRes.status, 200);
+	assert.equal(forwarded.length, 1);
+	assert.equal(forwarded[0]?.repoId, "acme/app");
+	assert.equal(forwarded[0]?.url, "https://pig-do/runner/complete");
+	assert.equal(forwarded[0]?.rawText, rawQueryBody);
+
+	// Header `x-pig-repo` also forwards the exact raw body bytes without parsing JSON.
+	const rawHeaderBody = '{   "callId": "c-2",   "result": null }';
+	const headerRes = await handleRunner(
+		new Request("https://pig.example/api/runner/complete", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"x-pig-repo": "Acme/HeaderRepo",
+				"content-type": "application/json",
+			},
+			body: rawHeaderBody,
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(headerRes.status, 200);
+	assert.equal(forwarded.length, 2);
+	assert.equal(forwarded[1]?.repoId, "acme/headerrepo");
+	assert.equal(forwarded[1]?.rawText, rawHeaderBody);
+
+	// Legacy runner omits query param and header: falls back to JSON body for `repo`
+	// and still forwards the original raw text without re-stringifying.
+	const rawLegacyBody = '{   "repo": "Acme/Legacy",   "callId": "c-3", "result": { "done": true } }';
+	const legacyRes = await handleRunner(
+		new Request("https://pig.example/api/runner/complete", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-type": "application/json",
+			},
+			body: rawLegacyBody,
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(legacyRes.status, 200);
+	assert.equal(forwarded.length, 3);
+	assert.equal(forwarded[2]?.repoId, "acme/legacy");
+	assert.equal(forwarded[2]?.rawText, rawLegacyBody);
+
+	// Legacy runner with malformed JSON returns 400.
+	const badLegacyRes = await handleRunner(
+		new Request("https://pig.example/api/runner/complete", {
+			method: "POST",
+			headers: { authorization: "Bearer runner-secret" },
+			body: "{not-json",
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(badLegacyRes.status, 400);
+	assert.equal(forwarded.length, 3);
 });

@@ -3,6 +3,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { Extension, Harness, TaskId } from "@earendil-works/pi-durable";
 
+import type { DiffIndex } from "../diff.ts";
 import type { RepositoryInfo } from "../github/repo.ts";
 import type { Logger } from "../logger.ts";
 import { repoDigest } from "../repositories.ts";
@@ -28,7 +29,12 @@ import type { AgentRunOptions, AgentRunResult } from "./context.ts";
  * a review can run at all.
  */
 export type ReviewPreparation =
-	| { status: "ready"; diffTruncated: boolean }
+	| {
+			status: "ready";
+			diffTruncated: boolean;
+			changedFiles?: ReviewBriefChangedFile[];
+			diffIndex?: DiffIndex;
+	  }
 	| { status: "diff_too_large" };
 
 /** Everything a review needs before its prompt exists. */
@@ -44,8 +50,10 @@ export type ReviewPreparationInput = Pick<
 	| "author"
 	| "focus"
 	| "inlineContext"
-	| "changedFiles"
->;
+> & {
+	changedFiles?: ReviewBriefChangedFile[];
+	maxFiles?: number;
+};
 
 /**
  * What a Durable Object needs from the coding runner: one brief, and its

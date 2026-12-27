@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+	extractChangedFiles,
 	isSafeRepositoryPath,
 	isValidReviewLocation,
 	parseDiff,
@@ -89,4 +90,55 @@ test("truncates a diff at a line boundary", () => {
 	const unchanged = truncateDiff("short\n", 100);
 	assert.equal(unchanged.truncated, false);
 	assert.equal(unchanged.text, "short\n");
+});
+
+test("extracts per-file metadata (status, additions, deletions) including renames, copies, binary, and empty files", () => {
+	const sampleIndex = parseDiff(SAMPLE_DIFF);
+	assert.deepEqual(extractChangedFiles(sampleIndex), [
+		{ filename: "src/a.ts", status: "modified", additions: 3, deletions: 2 },
+		{ filename: "deleted.txt", status: "removed", additions: 0, deletions: 2 },
+		{ filename: "new.txt", status: "added", additions: 2, deletions: 0 },
+	]);
+	assert.deepEqual(extractChangedFiles(sampleIndex, 2), [
+		{ filename: "src/a.ts", status: "modified", additions: 3, deletions: 2 },
+		{ filename: "deleted.txt", status: "removed", additions: 0, deletions: 2 },
+	]);
+
+	const edgeDiff = [
+		"diff --git a/old-name.ts b/new-name.ts",
+		"similarity index 100%",
+		"rename from old-name.ts",
+		"rename to new-name.ts",
+		"diff --git a/renamed-edit.ts b/renamed-edited.ts",
+		"similarity index 80%",
+		"rename from renamed-edit.ts",
+		"rename to renamed-edited.ts",
+		"--- a/renamed-edit.ts",
+		"+++ b/renamed-edited.ts",
+		"@@ -1,2 +1,2 @@",
+		" keep",
+		"-old",
+		"+new",
+		"diff --git a/src.ts b/copied.ts",
+		"similarity index 100%",
+		"copy from src.ts",
+		"copy to copied.ts",
+		"diff --git a/empty.txt b/empty.txt",
+		"new file mode 100644",
+		"index 0000000..e69de29",
+		"diff --git a/logo.png b/logo.png",
+		"new file mode 100644",
+		"index 0000000..1234567",
+		"Binary files /dev/null and b/logo.png differ",
+		"",
+	].join("\n");
+
+	const edgeIndex = parseDiff(edgeDiff);
+	assert.deepEqual(extractChangedFiles(edgeIndex), [
+		{ filename: "new-name.ts", status: "renamed", additions: 0, deletions: 0 },
+		{ filename: "renamed-edited.ts", status: "renamed", additions: 1, deletions: 1 },
+		{ filename: "copied.ts", status: "copied", additions: 0, deletions: 0 },
+		{ filename: "empty.txt", status: "added", additions: 0, deletions: 0 },
+		{ filename: "logo.png", status: "added", additions: 0, deletions: 0 },
+	]);
 });

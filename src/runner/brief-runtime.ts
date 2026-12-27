@@ -1268,7 +1268,6 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					error: run.error,
 					retryable: run.retryable,
 					finalText: run.finalText,
-					diffIndex: serializeDiffIndex(diffIndex),
 					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 				};
 			}
@@ -1282,7 +1281,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				...reviewBriefResult(brief.briefId),
 				review,
 				finalText: run.finalText,
-				diffIndex: serializeDiffIndex(diffIndex),
+				...(review ? { diffIndex: serializeDiffIndex(diffIndex) } : {}),
 				...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 			};
 		} catch (error) {

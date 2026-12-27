@@ -22,10 +22,16 @@ import {
 	type RunnerCallQueueDocValue,
 } from "../src/durable/outbound-runner.ts";
 import {
+	deserializeDiffIndex,
 	serializeBriefModel,
+	serializeDiffIndex,
 	type ReviewBriefRequest,
+	type SerializedDiffIndex,
 	type WorkBriefRequest,
 } from "../src/durable/runner-brief.ts";
+import { createLocalBriefRunner } from "../src/durable/local-brief.ts";
+import type { JobWorkspace } from "../src/durable/workspace.ts";
+import { parseDiff, type DiffIndex } from "../src/diff.ts";
 import { runGit } from "../src/git.ts";
 import type { CodingJobContext } from "../src/jobs/context.ts";
 import { runReviewJob } from "../src/jobs/handlers/review.ts";
@@ -1399,4 +1405,512 @@ test("RunnerBriefRuntime enforces the maxConcurrentBriefs cap", async () => {
 		rmSync(repo.root, { recursive: true, force: true });
 		rmSync(wsRoot, { recursive: true, force: true });
 	}
+});
+
+test("serializeDiffIndex and deserializeDiffIndex round-trip compact [start, end] ranges and decode legacy flat arrays", () => {
+	const index: DiffIndex = {
+		files: new Map([
+			[
+				"single.ts",
+				{ path: "single.ts", leftLines: new Set([7]), rightLines: new Set([12]) },
+			],
+			[
+				"gaps.ts",
+				{
+					path: "gaps.ts",
+					leftLines: new Set([10, 2, 3, 4, 8, 9, 15]),
+					rightLines: new Set([1, 2, 5, 6, 7, 20]),
+				},
+			],
+			[
+				"multi-hunk.ts",
+				{
+					path: "multi-hunk.ts",
+					leftLines: new Set([1, 2, 3, 4, 5, 40, 41, 42, 100]),
+					rightLines: new Set([1, 2, 3, 4, 5, 6, 42, 43, 44, 45]),
+				},
+			],
+			[
+				"empty.ts",
+				{ path: "empty.ts", leftLines: new Set(), rightLines: new Set() },
+			],
+		]),
+		additions: 12,
+		deletions: 7,
+		truncated: false,
+	};
+
+	const serialized = serializeDiffIndex(index);
+	assert.deepEqual(serialized.files, [
+		{ path: "single.ts", leftLines: [[7, 7]], rightLines: [[12, 12]] },
+		{
+			path: "gaps.ts",
+			leftLines: [
+				[2, 4],
+				[8, 10],
+				[15, 15],
+			],
+			rightLines: [
+				[1, 2],
+				[5, 7],
+				[20, 20],
+			],
+		},
+		{
+			path: "multi-hunk.ts",
+			leftLines: [
+				[1, 5],
+				[40, 42],
+				[100, 100],
+			],
+			rightLines: [
+				[1, 6],
+				[42, 45],
+			],
+		},
+		{ path: "empty.ts", leftLines: [], rightLines: [] },
+	]);
+
+	const roundTripped = deserializeDiffIndex(
+		JSON.parse(JSON.stringify(serialized)) as SerializedDiffIndex,
+	);
+	assert.equal(roundTripped.additions, index.additions);
+	assert.equal(roundTripped.deletions, index.deletions);
+	assert.equal(roundTripped.truncated, index.truncated);
+	assert.equal(roundTripped.files.size, index.files.size);
+	for (const [path, expected] of index.files) {
+		const actual = roundTripped.files.get(path);
+		assert.ok(actual, `missing file ${path}`);
+		assert.deepEqual(actual.leftLines, expected.leftLines);
+		assert.deepEqual(actual.rightLines, expected.rightLines);
+	}
+
+	// Legacy flat number[] payloads remain readable during rolling deploys and 24h cache retention.
+	const legacyPayload: SerializedDiffIndex = {
+		files: [
+			{ path: "legacy.ts", leftLines: [1, 2, 3, 10], rightLines: [1, 2, 10, 11, 12] },
+			{ path: "empty.ts", leftLines: [], rightLines: [] },
+		],
+		additions: 3,
+		deletions: 2,
+		truncated: true,
+	};
+	const decodedLegacy = deserializeDiffIndex(legacyPayload);
+	assert.equal(decodedLegacy.additions, 3);
+	assert.equal(decodedLegacy.deletions, 2);
+	assert.equal(decodedLegacy.truncated, true);
+	assert.deepEqual(decodedLegacy.files.get("legacy.ts")?.leftLines, new Set([1, 2, 3, 10]));
+	assert.deepEqual(decodedLegacy.files.get("legacy.ts")?.rightLines, new Set([1, 2, 10, 11, 12]));
+	assert.deepEqual(decodedLegacy.files.get("empty.ts")?.leftLines, new Set());
+	assert.deepEqual(decodedLegacy.files.get("empty.ts")?.rightLines, new Set());
+});
+
+test("serializeDiffIndex shrinks 200-file multi-hunk diff JSON by at least 80% compared to flat arrays", () => {
+	const fileCount = 200;
+	const hunksPerFile = 5;
+	const linesPerHunk = 50;
+	const diffChunks: string[] = [];
+
+	for (let f = 0; f < fileCount; f += 1) {
+		const path = `src/module-${String(f).padStart(3, "0")}/feature.ts`;
+		diffChunks.push(`diff --git a/${path} b/${path}`);
+		diffChunks.push(`--- a/${path}`);
+		diffChunks.push(`+++ b/${path}`);
+		for (let h = 0; h < hunksPerFile; h += 1) {
+			const start = h * 200 + 1;
+			diffChunks.push(`@@ -${start},${linesPerHunk} +${start},${linesPerHunk} @@`);
+			for (let l = 0; l < linesPerHunk; l += 1) {
+				if (l % 5 === 0) {
+					diffChunks.push(`-const old_${l} = ${l};`);
+					diffChunks.push(`+const new_${l} = ${l + 1};`);
+				} else {
+					diffChunks.push(` const ctx_${l} = ${l};`);
+				}
+			}
+		}
+	}
+
+	const diffIndex = parseDiff(diffChunks.join("\n"));
+	const compact = serializeDiffIndex(diffIndex);
+
+	// Fail immediately if flat integer array encoding ever returns.
+	for (const entry of compact.files) {
+		for (const item of entry.leftLines) {
+			assert.ok(Array.isArray(item) && item.length === 2, "leftLines must use [start, end] ranges");
+		}
+		for (const item of entry.rightLines) {
+			assert.ok(Array.isArray(item) && item.length === 2, "rightLines must use [start, end] ranges");
+		}
+	}
+
+	const flatPayload = {
+		files: [...diffIndex.files.values()].map((file) => ({
+			path: file.path,
+			leftLines: [...file.leftLines],
+			rightLines: [...file.rightLines],
+		})),
+		additions: diffIndex.additions,
+		deletions: diffIndex.deletions,
+		truncated: diffIndex.truncated,
+	};
+
+	const flatBytes = Buffer.byteLength(JSON.stringify(flatPayload), "utf8");
+	const compactBytes = Buffer.byteLength(JSON.stringify(compact), "utf8");
+	const reduction = 1 - compactBytes / flatBytes;
+	assert.ok(
+		reduction >= 0.8,
+		`Expected >= 80% JSON size reduction, got ${(reduction * 100).toFixed(2)}% (flat=${flatBytes}B, compact=${compactBytes}B)`,
+	);
+
+	// Verify exact round-trip fidelity on the 200-file diff.
+	const restored = deserializeDiffIndex(
+		JSON.parse(JSON.stringify(compact)) as SerializedDiffIndex,
+	);
+	assert.equal(restored.files.size, fileCount);
+	assert.deepEqual(
+		restored.files.get("src/module-000/feature.ts")?.rightLines,
+		diffIndex.files.get("src/module-000/feature.ts")?.rightLines,
+	);
+});
+
+test("RunnerBriefRuntime omits diffIndex when run.status !== done or review === null", async () => {
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-brief-omit-diff-"));
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const fauxModel = models.getModel(faux.provider.id, "faux-1")!;
+	const modelSpec = serializeBriefModel(fauxModel, null);
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+	});
+
+	const makeReviewBrief = (briefId: string, maxTurns = 10): ReviewBriefRequest => ({
+		kind: "review",
+		briefId,
+		jobId: "job-omit",
+		repo: "acme/app",
+		attempt: 1,
+		remoteUrl: repo.bare,
+		gitToken: "fake-token",
+		prNumber: 42,
+		baseRef: "main",
+		baseSha: repo.baseSha,
+		headRef: "feat/split",
+		headSha: repo.commit2Sha,
+		title: "Omit diffIndex PR",
+		body: "",
+		author: "alice",
+		focus: null,
+		inlineContext: null,
+		changedFiles: [{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 }],
+		maxFindings: 10,
+		maxTurns,
+		timeoutMs: 30_000,
+		model: modelSpec,
+		instructions: "Review.",
+		prompt: "Review.",
+	});
+
+	try {
+		// 1. Done run that produces no valid review JSON (review === null) omits diffIndex.
+		faux.setResponses([fauxAssistantMessage("Not valid JSON at all.")]);
+		const nullReviewRes = await runtime.runBrief(makeReviewBrief("omit:null-review"));
+		assert.equal(nullReviewRes.kind, "review");
+		assert.equal(nullReviewRes.status, "done");
+		assert.equal(nullReviewRes.review, null);
+		assert.equal("diffIndex" in nullReviewRes, false);
+
+		// 2. Non-done run (turn_limit even after wrap-up) omits diffIndex.
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("git_diff", { path: "a.ts" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("git_diff", { path: "b.ts" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("git_diff", { path: "a.ts" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("git_diff", { path: "b.ts" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("git_diff", { path: "a.ts" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("git_diff", { path: "b.ts" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("git_diff", { path: "a.ts" }), { stopReason: "toolUse" }),
+		]);
+		const failedRes = await runtime.runBrief(makeReviewBrief("omit:turn-limit", 1));
+		assert.equal(failedRes.kind, "review");
+		assert.notEqual(failedRes.status, "done");
+		assert.equal("diffIndex" in failedRes, false);
+	} finally {
+		await runtime.close();
+		rmSync(repo.root, { recursive: true, force: true });
+		rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
+
+test("LocalBriefRunner omits diffIndex on non-done/null-review runs and skips pulls.listFiles in executeReview", async () => {
+	const faux = fauxProvider({ models: [{ id: "faux-local" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const fauxModel = models.getModel(faux.provider.id, "faux-local")!;
+
+	const diffText = [
+		"diff --git a/src/a.ts b/src/a.ts",
+		"index 1111111..2222222 100644",
+		"--- a/src/a.ts",
+		"+++ b/src/a.ts",
+		"@@ -1,2 +1,3 @@",
+		" export const a = 1;",
+		"-export const oldVal = 2;",
+		"+export const newVal = 2;",
+		"+export const extraVal = 3;",
+		"",
+	].join("\n");
+
+	const makeWorkspace = () => {
+		const files = new Map<string, string>();
+		const workspace: JobWorkspace = {
+			prepareCheckout: async () => ({ repoDir: "/tmp/fake-repo", baseSha: "0".repeat(40) }),
+			writeFile: async (path: string, content: string) => {
+				files.set(path, content);
+			},
+			readTextFile: async (path: string) => files.get(path) ?? null,
+			initConversation: async () => {},
+		} as unknown as JobWorkspace;
+		return { workspace, files };
+	};
+
+	let listFilesCalls = 0;
+	let diffFetchCalls = 0;
+	const postedReviews: { body: string; event: string; comments: unknown[] }[] = [];
+	const octokit = {
+		request: async () => {
+			diffFetchCalls += 1;
+			return { data: diffText };
+		},
+		pulls: {
+			get: async () => ({
+				data: {
+					number: 7,
+					title: "Local review PR",
+					body: "Body",
+					state: "open",
+					merged: false,
+					draft: false,
+					user: { login: "alice" },
+					base: { ref: "main", sha: "0".repeat(40) },
+					head: { ref: "feat", sha: "1".repeat(40) },
+				},
+			}),
+			listFiles: async () => {
+				listFilesCalls += 1;
+				throw new Error("pulls.listFiles should not be called in local mode");
+			},
+			listReviews: async () => ({ data: [] }),
+			createReview: async (params: { body: string; event: string; comments: unknown[] }) => {
+				postedReviews.push(params);
+				return { data: { html_url: "https://github.com/acme/app/pull/7#review-1" } };
+			},
+		},
+	} as unknown as Octokit;
+
+	// 1. Direct LocalBriefRunner.runReviewBrief: non-done and review===null omit diffIndex.
+	for (const scenario of [
+		{ status: "failed" as const, finalText: "", error: "boom", retryable: true },
+		{ status: "done" as const, finalText: "not json", error: null, retryable: false },
+	]) {
+		const { workspace } = makeWorkspace();
+		const runner = createLocalBriefRunner({
+			logger: silentLogger(),
+			harness: {} as never,
+			octokit,
+			repoInfo: {
+				owner: "acme",
+				name: "app",
+				fullName: "acme/app",
+				defaultBranch: "main",
+				archived: false,
+			},
+			jobId: "job-local-omit",
+			taskId: 1 as never,
+			attempt: 1,
+			model: fauxModel,
+			thinking: null,
+			instructions: { work: "Work", review: "Review" },
+			toolExtensions: { work: {} as never, review: {} as never },
+			workspace,
+			context: {} as never,
+			remoteUrl: "https://github.com/acme/app.git",
+			getGitToken: async () => "",
+			addEvent: async () => {},
+			recordCacheMetrics: async () => {},
+			runAgent: async () => ({
+				status: scenario.status,
+				finalText: scenario.finalText,
+				error: scenario.error,
+				retryable: scenario.retryable,
+			}),
+		});
+		const prep = await runner.prepareReview!({
+			prNumber: 7,
+			baseRef: "main",
+			baseSha: "0".repeat(40),
+			headRef: "feat",
+			headSha: "1".repeat(40),
+			title: "Local review PR",
+			body: "",
+			author: "alice",
+			focus: null,
+			inlineContext: null,
+		});
+		assert.equal(prep.status, "ready");
+		const res = await runner.runReviewBrief(
+			{
+				kind: "review",
+				briefId: "local-omit:a1",
+				jobId: "job-local-omit",
+				repo: "acme/app",
+				attempt: 1,
+				remoteUrl: "https://github.com/acme/app.git",
+				gitToken: "",
+				prNumber: 7,
+				baseRef: "main",
+				baseSha: "0".repeat(40),
+				headRef: "feat",
+				headSha: "1".repeat(40),
+				title: "Local review PR",
+				body: "",
+				author: "alice",
+				focus: null,
+				inlineContext: null,
+				changedFiles: prep.changedFiles ?? [],
+				maxFindings: 10,
+				maxTurns: 10,
+				timeoutMs: 30_000,
+				model: runner.model,
+				instructions: "Review",
+				prompt: "Review",
+			},
+			new AbortController().signal,
+		);
+		assert.equal("diffIndex" in res, false);
+	}
+
+	// 2. Full runReviewJob with LocalBriefRunner fetches the diff once and never calls pulls.listFiles.
+	diffFetchCalls = 0;
+	listFilesCalls = 0;
+	const { workspace, files } = makeWorkspace();
+	const localBrief = createLocalBriefRunner({
+		logger: silentLogger(),
+		harness: {} as never,
+		octokit,
+		repoInfo: {
+			owner: "acme",
+			name: "app",
+			fullName: "acme/app",
+			defaultBranch: "main",
+			archived: false,
+		},
+		jobId: "job-local-review",
+		taskId: 2 as never,
+		attempt: 1,
+		model: fauxModel,
+		thinking: null,
+		instructions: { work: "Work", review: "Review" },
+		toolExtensions: { work: {} as never, review: {} as never },
+		workspace,
+		context: {} as never,
+		remoteUrl: "https://github.com/acme/app.git",
+		getGitToken: async () => "",
+		addEvent: async () => {},
+		recordCacheMetrics: async () => {},
+		runAgent: async () => {
+			await workspace.writeFile(
+				".pig/review.json",
+				JSON.stringify({
+					summary: "Checked src/a.ts.",
+					verdict: "comment",
+					findings: [
+						{
+							path: "src/a.ts",
+							line: 3,
+							side: "RIGHT",
+							severity: "issue",
+							body: "Verify extraVal.",
+						},
+					],
+				}),
+			);
+			return { status: "done", finalText: "Done", error: null, retryable: false };
+		},
+	});
+
+	const reviewRequest: ReviewJobRequest = {
+		kind: "review",
+		origin: "github",
+		auto: false,
+		headSha: "1".repeat(40),
+		focus: null,
+		actor: "alice",
+		source: { type: "pull_request", number: 7, title: "Local review PR" },
+		trigger: {
+			commentId: 1,
+			commentBody: "@pig review",
+			commentAuthor: "alice",
+			reviewComment: null,
+		},
+		receivedAt: Date.now(),
+	};
+	const context: CodingJobContext = {
+		job: {
+			id: "job-local-review",
+			installationId: 1,
+			repo: "acme/app",
+			kind: "review",
+			attempts: 1,
+			maxAttempts: 2,
+			createdAt: Date.now(),
+		},
+		request: reviewRequest,
+		repoInfo: {
+			owner: "acme",
+			name: "app",
+			fullName: "acme/app",
+			defaultBranch: "main",
+			archived: false,
+		},
+		config: defaultRepoConfig(),
+		octokit,
+		appSlug: "pig",
+		appId: 1,
+		logger: silentLogger(),
+		signal: new AbortController().signal,
+		checkpoint: null,
+		setCheckpoint: async () => {},
+		updateProgress: async () => {},
+		setProgressAnchor: () => {},
+		cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
+		listJobs: async () => [],
+		addEvent: async () => {},
+		now: () => Date.now(),
+		settings: {
+			model: { provider: fauxModel.provider, modelId: fauxModel.id },
+			thinking: null,
+			timeoutMs: 30_000,
+		},
+		brief: localBrief,
+	};
+
+	const outcome = await runReviewJob(context);
+	assert.equal(listFilesCalls, 0, "LocalBriefRunner must skip octokit.pulls.listFiles");
+	assert.equal(diffFetchCalls, 1, "LocalBriefRunner must fetch the unified diff only once");
+	assert.equal(postedReviews.length, 1);
+	assert.equal(postedReviews[0]?.comments.length, 1);
+	assert.equal(outcome.result.findings, 1);
+
+	const prJson = JSON.parse(files.get(".pig/context/pr.json") ?? "{}") as {
+		changedFiles?: Array<{ filename: string; status: string; additions: number; deletions: number }>;
+	};
+	assert.deepEqual(prJson.changedFiles, [
+		{ filename: "src/a.ts", status: "modified", additions: 2, deletions: 1 },
+	]);
 });

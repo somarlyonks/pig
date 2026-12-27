@@ -1,7 +1,19 @@
+export type DiffFileStatus = "added" | "removed" | "modified" | "renamed" | "copied";
+
 export interface DiffFile {
 	path: string;
 	leftLines: Set<number>;
 	rightLines: Set<number>;
+	status?: DiffFileStatus;
+	additions?: number;
+	deletions?: number;
+}
+
+export interface DiffChangedFile {
+	filename: string;
+	status: DiffFileStatus;
+	additions: number;
+	deletions: number;
 }
 
 export interface DiffIndex {
@@ -43,11 +55,27 @@ function pathFromHeader(line: string, prefix: "--- " | "+++ "): string | null {
 	return stripPrefix(raw);
 }
 
+function pathFromDiffGitHeader(line: string): string | null {
+	const quoted = /^diff --git "a\/((?:[^"\\]|\\.)+)" "b\/((?:[^"\\]|\\.)+)"$/.exec(line);
+	if (quoted?.[2]) {
+		return unquoteGitPath(`"${quoted[2]}"`);
+	}
+	const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+	if (match?.[1] && match[1] === match[2]) {
+		return unquoteGitPath(match[1]);
+	}
+	if (match?.[2]) {
+		return unquoteGitPath(match[2]);
+	}
+	return null;
+}
+
 export function parseDiff(diff: string, truncated = false): DiffIndex {
 	const files = new Map<string, DiffFile>();
 	let current: DiffFile | null = null;
 	let pendingOldPath: string | null = null;
 	let fallbackPath: string | null = null;
+	let pendingStatus: DiffFileStatus | null = null;
 
 	let inHunk = false;
 	let leftRemaining = 0;
@@ -58,30 +86,47 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 	let additions = 0;
 	let deletions = 0;
 
-	const ensureFile = (path: string): DiffFile => {
+	const ensureFile = (path: string, status: DiffFileStatus | null = pendingStatus): DiffFile => {
 		let file = files.get(path);
 		if (!file) {
-			file = { path, leftLines: new Set(), rightLines: new Set() };
+			file = {
+				path,
+				leftLines: new Set(),
+				rightLines: new Set(),
+				status: status ?? "modified",
+				additions: 0,
+				deletions: 0,
+			};
 			files.set(path, file);
+		} else if (status && file.status === "modified") {
+			file.status = status;
 		}
 		return file;
 	};
 
 	const finishCurrent = () => {
-		if (!current) {
-			return;
+		if (!current && fallbackPath) {
+			current = ensureFile(fallbackPath, pendingStatus);
 		}
-		if (current.path !== fallbackPath) {
-			const existing = files.get(fallbackPath ?? "");
-			if (existing && existing !== current) {
-				for (const line of existing.leftLines) current.leftLines.add(line);
-				for (const line of existing.rightLines) current.rightLines.add(line);
+		if (current) {
+			if (pendingStatus && current.status === "modified") {
+				current.status = pendingStatus;
+			}
+			if (current.path !== fallbackPath) {
+				const existing = files.get(fallbackPath ?? "");
+				if (existing && existing !== current) {
+					for (const line of existing.leftLines) current.leftLines.add(line);
+					for (const line of existing.rightLines) current.rightLines.add(line);
+					current.additions = (current.additions ?? 0) + (existing.additions ?? 0);
+					current.deletions = (current.deletions ?? 0) + (existing.deletions ?? 0);
+				}
 			}
 		}
 		current = null;
 		inHunk = false;
 		fallbackPath = null;
 		pendingOldPath = null;
+		pendingStatus = null;
 	};
 
 	for (const rawLine of diff.split("\n")) {
@@ -89,20 +134,45 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 
 		if (line.startsWith("diff --git ")) {
 			finishCurrent();
-			const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-			if (match?.[1] && match[1] === match[2]) {
-				fallbackPath = unquoteGitPath(match[1]);
-			} else if (match?.[2]) {
-				fallbackPath = unquoteGitPath(match[2]);
-			} else {
-				fallbackPath = null;
-			}
+			fallbackPath = pathFromDiffGitHeader(line);
 			continue;
+		}
+
+		if (!inHunk) {
+			if (line.startsWith("new file mode ")) {
+				pendingStatus = "added";
+				continue;
+			}
+			if (line.startsWith("deleted file mode ")) {
+				pendingStatus = "removed";
+				continue;
+			}
+			if (line.startsWith("rename from ")) {
+				pendingStatus = "renamed";
+				continue;
+			}
+			if (line.startsWith("rename to ")) {
+				pendingStatus = "renamed";
+				fallbackPath = unquoteGitPath(line.slice("rename to ".length));
+				continue;
+			}
+			if (line.startsWith("copy from ")) {
+				pendingStatus = "copied";
+				continue;
+			}
+			if (line.startsWith("copy to ")) {
+				pendingStatus = "copied";
+				fallbackPath = unquoteGitPath(line.slice("copy to ".length));
+				continue;
+			}
 		}
 
 		if (line.startsWith("--- ")) {
 			const path = pathFromHeader(line, "--- ");
 			pendingOldPath = path;
+			if (path === null && pendingStatus === null) {
+				pendingStatus = "added";
+			}
 			if (!line.includes("/dev/null")) {
 				inHunk = false;
 			}
@@ -111,9 +181,12 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 
 		if (line.startsWith("+++ ")) {
 			const newPath = pathFromHeader(line, "+++ ");
+			if (newPath === null && pendingStatus === null) {
+				pendingStatus = "removed";
+			}
 			const resolved = newPath ?? pendingOldPath ?? fallbackPath;
 			if (resolved) {
-				current = ensureFile(resolved);
+				current = ensureFile(resolved, pendingStatus);
 				if (fallbackPath && fallbackPath !== resolved) {
 					files.delete(fallbackPath);
 					current.path = resolved;
@@ -136,7 +209,7 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 			rightRemaining = newCount;
 			inHunk = leftRemaining > 0 || rightRemaining > 0;
 			if (!current && fallbackPath) {
-				current = ensureFile(fallbackPath);
+				current = ensureFile(fallbackPath, pendingStatus);
 			}
 			continue;
 		}
@@ -153,11 +226,13 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 			rightLine += 1;
 			rightRemaining -= 1;
 			additions += 1;
+			current.additions = (current.additions ?? 0) + 1;
 		} else if (line.startsWith("-")) {
 			if (leftLine > 0) current.leftLines.add(leftLine);
 			leftLine += 1;
 			leftRemaining -= 1;
 			deletions += 1;
+			current.deletions = (current.deletions ?? 0) + 1;
 		} else if (line.startsWith(" ") || line === "") {
 			if (leftLine > 0) current.leftLines.add(leftLine);
 			if (rightLine > 0) current.rightLines.add(rightLine);
@@ -180,6 +255,20 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 
 	finishCurrent();
 	return { files, additions, deletions, truncated };
+}
+
+export function extractChangedFiles(index: DiffIndex, maxFiles?: number): DiffChangedFile[] {
+	const files: DiffChangedFile[] = [];
+	for (const file of index.files.values()) {
+		if (maxFiles !== undefined && files.length >= maxFiles) break;
+		files.push({
+			filename: file.path,
+			status: file.status ?? "modified",
+			additions: file.additions ?? 0,
+			deletions: file.deletions ?? 0,
+		});
+	}
+	return files;
 }
 
 export type ReviewSide = "LEFT" | "RIGHT";

@@ -6,7 +6,7 @@ import {
 	parseReviewRecord,
 	type ReviewResult,
 } from "../agent/contract.ts";
-import { parseDiff, truncateDiff, type DiffIndex } from "../diff.ts";
+import { extractChangedFiles, parseDiff, truncateDiff } from "../diff.ts";
 import type {
 	BriefRunner,
 	BriefRunnerOptions,
@@ -20,7 +20,6 @@ import { runDurableAgent } from "./agent.ts";
 import {
 	reviewBriefResult,
 	serializeBriefModel,
-	serializeDiffIndex,
 	type ReviewBriefRequest,
 	type ReviewBriefResult,
 	workBriefResult,
@@ -68,7 +67,7 @@ export class LocalBriefRunner implements BriefRunner {
 	private readonly options: BriefRunnerOptions;
 	private readonly workspace: JobWorkspace;
 	private readonly toolExtensions: NonNullable<BriefRunnerOptions["toolExtensions"]>;
-	private prepared: { repoDir: string; diffIndex: DiffIndex } | null = null;
+	private prepared: { repoDir: string } | null = null;
 
 	constructor(options: BriefRunnerOptions) {
 		if (!options.workspace || !options.toolExtensions) {
@@ -95,6 +94,8 @@ export class LocalBriefRunner implements BriefRunner {
 		if (Buffer.byteLength(diffText, "utf8") > MAX_DIFF_PARSE_BYTES) {
 			return { status: "diff_too_large" };
 		}
+		const diffIndex = parseDiff(diffText);
+		const changedFiles = input.changedFiles ?? extractChangedFiles(diffIndex, input.maxFiles);
 		const diffForPrompt = truncateDiff(diffText, MAX_DIFF_PROMPT_BYTES);
 		const { repoDir } = await this.workspace.prepareCheckout({
 			ref: `pull/${input.prNumber}/head`,
@@ -117,14 +118,14 @@ export class LocalBriefRunner implements BriefRunner {
 					baseSha: input.baseSha,
 					head: input.headRef,
 					headSha: input.headSha,
-					changedFiles: input.changedFiles,
+					changedFiles,
 				},
 				null,
 				2,
 			),
 		);
-		this.prepared = { repoDir, diffIndex: parseDiff(diffText) };
-		return { status: "ready", diffTruncated: diffForPrompt.truncated };
+		this.prepared = { repoDir };
+		return { status: "ready", diffTruncated: diffForPrompt.truncated, changedFiles, diffIndex };
 	}
 
 	async runReviewBrief(
@@ -137,7 +138,6 @@ export class LocalBriefRunner implements BriefRunner {
 		}
 		try {
 			const run = await this.#run(brief, "review", prepared.repoDir, signal);
-			const diffIndex = serializeDiffIndex(prepared.diffIndex);
 			if (run.status !== "done") {
 				return {
 					...reviewBriefResult(brief.briefId),
@@ -146,7 +146,6 @@ export class LocalBriefRunner implements BriefRunner {
 					error: run.error,
 					retryable: run.retryable,
 					finalText: run.finalText,
-					diffIndex,
 					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 				};
 			}
@@ -157,7 +156,6 @@ export class LocalBriefRunner implements BriefRunner {
 				...reviewBriefResult(brief.briefId),
 				review,
 				finalText: run.finalText,
-				diffIndex,
 				...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 			};
 		} catch (error) {

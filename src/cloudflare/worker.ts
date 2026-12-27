@@ -18,6 +18,7 @@ import { cloudflareConfig } from "./config.ts";
 import { r2MediaStore } from "./do-host.ts";
 import { createConsoleLogger } from "./logger.ts";
 import { answerRunnerRepos, type ServedReposCache } from "./runner-repos.ts";
+import { handleRunner } from "./runner-complete.ts";
 import { bearerEquals } from "./tokens.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { IlinkDurableObject } from "./ilink-do.ts";
@@ -91,26 +92,6 @@ async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Resp
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ event, deliveryId, payload }),
-	});
-}
-
-/**
- * The outbound runner reports to the Worker because a Durable Object has no
- * address of its own; the repository decides which DO receives the result.
- */
-async function handleRunner(request: Request, env: CloudflareEnv, path: string): Promise<Response> {
-	const expected = env.PIG_RUNNER_TOKEN?.trim();
-	if (!expected) return json({ error: "no runner is configured" }, 404);
-	if (!bearerEquals(request.headers.get("authorization"), expected)) {
-		return json({ error: "unauthorized" }, 401);
-	}
-	const body = (await request.json().catch(() => null)) as { repo?: unknown } | null;
-	const repo = body?.repo;
-	if (!isRepositoryName(repo)) return json({ error: "repo must be owner/name" }, 400);
-	return stubFor(env, repo).fetch(`https://pig-do${path}`, {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify(body),
 	});
 }
 
@@ -218,7 +199,12 @@ const worker: ExportedHandler<CloudflareEnv> = {
 				if (request.method !== "POST") {
 					return json({ error: "method not allowed" }, 405);
 				}
-				return await handleRunner(request, env, url.pathname.slice("/api".length));
+				return (await handleRunner(
+					request as unknown as Request,
+					env as unknown as Parameters<typeof handleRunner>[1],
+					url.pathname.slice("/api".length),
+					url,
+				)) as unknown as ReturnType<NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>>;
 			}
 			if (url.pathname.startsWith(RUNNER_MODEL_PROXY_PREFIX)) {
 				return (await handleRunnerModelProxy(
