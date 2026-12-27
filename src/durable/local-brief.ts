@@ -14,7 +14,9 @@ import type {
 	ReviewPreparationInput,
 } from "../jobs/brief.ts";
 import type { AgentRunResult } from "../jobs/context.ts";
+import { PermanentJobError } from "../jobs/errors.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
+import { isCheckoutPathError } from "./repo-workspace.ts";
 import type { JobWorkspace } from "./workspace.ts";
 import { runDurableAgent } from "./agent.ts";
 import {
@@ -101,28 +103,36 @@ export class LocalBriefRunner implements BriefRunner {
 			detached: true,
 			depth: 10,
 		});
-		const diffNote = diffForPrompt.truncated
-			? "\n\n... diff truncated for prompt size. Read the changed files for the remainder.\n"
-			: "\n";
-		await this.workspace.writeFile(".pig/context/pr.diff", diffForPrompt.text + diffNote);
-		await this.workspace.writeFile(
-			".pig/context/pr.json",
-			JSON.stringify(
-				{
-					number: input.prNumber,
-					title: input.title,
-					body: input.body.slice(0, 20_000),
-					author: input.author,
-					base: input.baseRef,
-					baseSha: input.baseSha,
-					head: input.headRef,
-					headSha: input.headSha,
-					changedFiles: input.changedFiles,
-				},
-				null,
-				2,
-			),
-		);
+		try {
+			await this.workspace.removePath(".pig/review.json");
+			const diffNote = diffForPrompt.truncated
+				? "\n\n... diff truncated for prompt size. Read the changed files for the remainder.\n"
+				: "\n";
+			await this.workspace.writeFile(".pig/context/pr.diff", diffForPrompt.text + diffNote);
+			await this.workspace.writeFile(
+				".pig/context/pr.json",
+				JSON.stringify(
+					{
+						number: input.prNumber,
+						title: input.title,
+						body: input.body.slice(0, 20_000),
+						author: input.author,
+						base: input.baseRef,
+						baseSha: input.baseSha,
+						head: input.headRef,
+						headSha: input.headSha,
+						changedFiles: input.changedFiles,
+					},
+					null,
+					2,
+				),
+			);
+		} catch (error) {
+			if (isCheckoutPathError(error)) {
+				throw new PermanentJobError(errorMessage(error));
+			}
+			throw error;
+		}
 		this.prepared = { repoDir, diffIndex: parseDiff(diffText) };
 		return { status: "ready", diffTruncated: diffForPrompt.truncated };
 	}
@@ -172,7 +182,7 @@ export class LocalBriefRunner implements BriefRunner {
 				...reviewBriefResult(brief.briefId),
 				status: "failed",
 				error: errorMessage(error),
-				retryable: true,
+				retryable: !isCheckoutPathError(error),
 			};
 		}
 	}
