@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Octokit } from "@octokit/rest";
@@ -933,8 +933,144 @@ test("buildAppleContainerStartArgs enforces offline read-only isolation for revi
 		assert.equal(isPathInsideCheckout(checkout, "../secret.env"), false);
 		assert.equal(isPathInsideCheckout(checkout, outside), false);
 		assert.equal(isPathInsideCheckout(checkout, "leak.env"), false);
+
+		// Leaf dangling symlink pointing outside checkout.
+		const outsideMissing = join(base, "outside-canary.txt");
+		symlinkSync(outsideMissing, join(checkout, "dangling-leaf"));
+		assert.equal(isPathInsideCheckout(checkout, "dangling-leaf"), false);
+
+		// Intermediate dangling directory symlink pointing outside checkout.
+		const outsideMissingDir = join(base, "outside-dir");
+		symlinkSync(outsideMissingDir, join(checkout, "dangling-dir"));
+		assert.equal(isPathInsideCheckout(checkout, "dangling-dir/nested/file.txt"), false);
+
+		// Multi-hop symlink chain ending outside checkout.
+		symlinkSync("hop-2", join(checkout, "hop-1"));
+		symlinkSync("src/hop-3", join(checkout, "hop-2"));
+		symlinkSync("../../outside-hop-target.txt", join(checkout, "src", "hop-3"));
+		assert.equal(isPathInsideCheckout(checkout, "hop-1"), false);
+
+		// Relative symlink that escapes and tries to re-enter checkout.
+		symlinkSync("../repo/src/app.ts", join(checkout, "escape-reenter"));
+		assert.equal(isPathInsideCheckout(checkout, "escape-reenter"), false);
+
+		// Symlink loop fails closed.
+		symlinkSync("loop-b", join(checkout, "loop-a"));
+		symlinkSync("loop-a", join(checkout, "loop-b"));
+		assert.equal(isPathInsideCheckout(checkout, "loop-a"), false);
+
+		// Valid relative symlinks staying inside checkout remain allowed.
+		symlinkSync("./app.ts", join(checkout, "src", "app-link.ts"));
+		symlinkSync("./new-file.ts", join(checkout, "src", "dangling-inside.ts"));
+		symlinkSync("src", join(checkout, "src-link"));
+		assert.equal(isPathInsideCheckout(checkout, "src/app-link.ts"), true);
+		assert.equal(isPathInsideCheckout(checkout, "src/dangling-inside.ts"), true);
+		assert.equal(isPathInsideCheckout(checkout, "src-link/new-dir/new.ts"), true);
 	} finally {
 		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("RunnerBriefRuntime denies writes through a committed dangling .pig/review.json symlink", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-dangling-review-"));
+	const work = join(root, "work");
+	const wsRoot = join(root, "ws");
+	const outsideCanary = join(root, "outside-review-canary.json");
+	mkdirSync(join(work, ".pig"), { recursive: true });
+	await runGit(["init", "-q", "-b", "main"], { cwd: work });
+	writeFileSync(join(work, "a.ts"), "export const a = 1;\n");
+	await runGit(["add", "."], { cwd: work });
+	await runGit(
+		["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-q", "-m", "initial"],
+		{ cwd: work },
+	);
+	const baseSha = (await runGit(["rev-parse", "HEAD"], { cwd: work })).stdout.trim();
+
+	await runGit(["checkout", "-q", "-b", "feat/dangling"], { cwd: work });
+	symlinkSync(outsideCanary, join(work, ".pig", "review.json"));
+	await runGit(["add", ".pig/review.json"], { cwd: work });
+	await runGit(
+		["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-q", "-m", "add dangling symlink"],
+		{ cwd: work },
+	);
+	const headSha = (await runGit(["rev-parse", "HEAD"], { cwd: work })).stdout.trim();
+
+	const bare = join(root, "bare.git");
+	await runGit(["clone", "-q", "--bare", work, bare], { cwd: root });
+	await runGit(["update-ref", "refs/pull/99/head", headSha], { cwd: bare });
+
+	const faux = fauxProvider({ models: [{ id: "faux-dangling" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const modelSpec = serializeBriefModel(models.getModel(faux.provider.id, "faux-dangling")!, null);
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+	});
+
+	try {
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("write", {
+					path: ".pig/review.json",
+					content: JSON.stringify({
+						summary: "Escaped write.",
+						verdict: "approve",
+						findings: [],
+					}),
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				fauxToolCall("submit_review", {
+					summary: "Safe review after denied write.",
+					verdict: "approve",
+					findings: [],
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done."),
+		]);
+
+		const result = await runtime.runBrief({
+			kind: "review",
+			briefId: "dangling-review:a1",
+			jobId: "job-99",
+			repo: "acme/app",
+			attempt: 1,
+			remoteUrl: bare,
+			gitToken: "fake-token",
+			prNumber: 99,
+			baseRef: "main",
+			baseSha,
+			headRef: "feat/dangling",
+			headSha,
+			title: "Dangling symlink PR",
+			body: "",
+			author: "mallory",
+			focus: null,
+			inlineContext: null,
+			changedFiles: [{ filename: ".pig/review.json", status: "added", additions: 1, deletions: 0 }],
+			maxFindings: 5,
+			maxTurns: 5,
+			timeoutMs: 30_000,
+			model: modelSpec,
+			instructions: "Review.",
+			prompt: "Review.",
+		});
+
+		assert.equal(existsSync(outsideCanary), false);
+		assert.equal(result.status, "done");
+		if (result.status === "done" && result.kind === "review") {
+			assert.equal(result.review?.summary, "Safe review after denied write.");
+		}
+	} finally {
+		await runtime.close();
+		rmSync(root, { recursive: true, force: true });
 	}
 });
 

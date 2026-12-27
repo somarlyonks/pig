@@ -42,7 +42,7 @@ import { runReviewJob } from "../jobs/handlers/review.ts";
 import { runWorkJob } from "../jobs/handlers/work.ts";
 import type { Logger } from "../logger.ts";
 import type { RepoConfig } from "../repo-config.ts";
-import { ModelResolutionError, resolveModel } from "./models.ts";
+import { ModelResolutionError, resolveModel } from "./model-resolution.ts";
 import { resolveIntentForJob } from "./intent-step.ts";
 import { JobDoc, RepoDoc, appendEvent, type JobDocValue } from "./docs.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";

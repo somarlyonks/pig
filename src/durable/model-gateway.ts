@@ -6,7 +6,6 @@ import type {
 	ModelInputModality,
 } from "@earendil-works/pi-ai";
 import { createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
-import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { asRecord } from "../json.ts";
 import { errorMessage } from "../error-text.ts";
@@ -56,6 +55,12 @@ export interface ModelGatewayConfig {
 	models: ModelGatewayModel[];
 }
 
+/** Optional lookup for inheriting metadata from a model catalog without statically bundling it. */
+export type CatalogModelLookup = (
+	provider: string,
+	modelId: string,
+) => Model<Api> | undefined;
+
 /**
  * Parses a gateway declaration: an OpenAI-compatible endpoint plus the models
  * it serves. Returns null when nothing is configured; throws on malformed input
@@ -89,10 +94,11 @@ export function parseModelGateway(
 	};
 }
 
-/** Registers the gateway over the built-in providers of a model runtime. */
+/** Registers the gateway over the providers of a model runtime. */
 export function registerModelGateway(
 	models: MutableModels,
 	gateway: ModelGatewayConfig,
+	lookupCatalogModel?: CatalogModelLookup,
 ): void {
 	models.setProvider(
 		createProvider({
@@ -100,7 +106,9 @@ export function registerModelGateway(
 			name: "Model gateway",
 			baseUrl: gateway.baseUrl,
 			auth: { apiKey: literalApiKeyAuth(gateway.apiKey) },
-			models: gateway.models.map((entry) => gatewayModel(entry, gateway.baseUrl)),
+			models: gateway.models.map((entry) =>
+				gatewayModel(entry, gateway.baseUrl, lookupCatalogModel),
+			),
 			api: openAICompletionsApi(),
 		}),
 	);
@@ -108,17 +116,18 @@ export function registerModelGateway(
 
 /**
  * Builds a model from the gateway entry: explicit fields win, then the alias'
- * catalog entry, then defaults. A catalog entry contributes wire details
- * (`compat`, `thinkingLevelMap`) only when it speaks the OpenAI chat API the
- * gateway is registered with, so an aliased Anthropic or Google model cannot
- * make PiG send a protocol the gateway cannot relay. Its wire-agnostic metadata
- * (name, limits, cost) still applies.
+ * catalog entry (when a catalog lookup is supplied), then defaults. A catalog
+ * entry contributes wire details (`compat`, `thinkingLevelMap`) only when it
+ * speaks the OpenAI chat API the gateway is registered with, so an aliased
+ * Anthropic or Google model cannot make PiG send a protocol the gateway cannot
+ * relay. Its wire-agnostic metadata (name, limits, cost) still applies.
  */
 export function gatewayModel(
 	entry: ModelGatewayModel,
 	baseUrl: string,
+	lookupCatalogModel?: CatalogModelLookup,
 ): Model<Api> {
-	const spec = catalogModel(entry.alias ?? entry.id);
+	const spec = catalogModel(entry.alias ?? entry.id, lookupCatalogModel);
 	const wire = spec?.api === CHAT_COMPLETIONS_API ? spec : undefined;
 	const thinkingLevelMap = wire?.thinkingLevelMap;
 	const compat = wire?.compat;
@@ -145,18 +154,20 @@ function literalApiKeyAuth(apiKey: string): ApiKeyAuth {
 	};
 }
 
-const builtinCatalogModels = getBuiltinModels as unknown as (
-	provider: string,
-) => Model<Api>[];
-
-function catalogModel(spec: string): Model<Api> | undefined {
+function catalogModel(
+	spec: string,
+	lookupCatalogModel?: CatalogModelLookup,
+): Model<Api> | undefined {
+	if (!lookupCatalogModel) {
+		return undefined;
+	}
 	const slash = spec.indexOf("/");
 	if (slash <= 0 || slash === spec.length - 1) {
 		return undefined;
 	}
 	const provider = spec.slice(0, slash);
 	const modelId = spec.slice(slash + 1);
-	return builtinCatalogModels(provider).find((model) => model.id === modelId);
+	return lookupCatalogModel(provider, modelId);
 }
 
 function readModels(value: unknown, variable: string): ModelGatewayModel[] {

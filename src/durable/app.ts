@@ -6,6 +6,7 @@ import type { Logger } from "../logger.ts";
 import { collectSecretsFromEnv, SecretMasker } from "../secrets.ts";
 import { createLocalBriefRunner } from "./local-brief.ts";
 import { createLocalWorkspace } from "./local-workspace.ts";
+import { createModelRuntime } from "./models.ts";
 import { createPigRuntime } from "./runtime.ts";
 import type { PigApp } from "./runtime-types.ts";
 import { createReviewTools, createWorkTools } from "./tools.ts";
@@ -36,6 +37,7 @@ export async function openPigApp(
 		logger,
 		clients,
 		storage,
+		models: createModelRuntime(config.modelGateway),
 		codingHost: {
 			kind: "local",
 			workspaceFactory: (options) => createLocalWorkspace(options),
