@@ -1,12 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Logger } from "../../logger.ts";
 import {
+	MAX_INBOUND_MEDIA_ITEMS,
 	normalizeInbound,
 	type IlinkInboundMessage,
 	type IlinkMediaRef,
 } from "../messages.ts";
 import { IlinkApiError, IlinkClient, type IlinkCredentials } from "../protocol.ts";
-import type { IlinkRelayState } from "../runtime.ts";
+import { isAllowedPeer, type IlinkCredentialsInput, type IlinkRelayState } from "../runtime.ts";
 import type { IlinkOutboxItem } from "../sender.ts";
 import { ILINK_SIGNATURE_HEADER, ILINK_TIMESTAMP_HEADER, verifyIlinkRequest } from "../signing.ts";
 import {
@@ -291,7 +292,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		}
 	}
 
-	function activeCredentials(): IlinkCredentials | null {
+	function activeCredentials(): IlinkCredentialsInput | null {
 		return state?.status === "active" && state.credentials ? state.credentials : null;
 	}
 
@@ -299,7 +300,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		rawMessage: Parameters<typeof extractRawMedia>[0],
 		messageId: string,
 	): Promise<IlinkMediaRef[]> {
-		const descriptors = extractRawMedia(rawMessage);
+		const descriptors = extractRawMedia(rawMessage).slice(0, MAX_INBOUND_MEDIA_ITEMS);
 		if (descriptors.length === 0) return [];
 		const refs: IlinkMediaRef[] = [];
 		for (let index = 0; index < descriptors.length; index += 1) {
@@ -335,7 +336,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		return refs;
 	}
 
-	async function pollOnce(credentials: IlinkCredentials, current: IlinkRelayState): Promise<void> {
+	async function pollOnce(credentials: IlinkCredentialsInput, current: IlinkRelayState): Promise<void> {
 		const startedAt = now();
 		const updates = await clientFor(credentials).getUpdates(
 			pollCursor,
@@ -355,7 +356,10 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 			if (message.contextToken) {
 				latestContextTokens.set(message.fromUserId, message.contextToken);
 			}
-			if (current.mediaEnabled) {
+			if (
+				current.mediaEnabled &&
+				isAllowedPeer(message.fromUserId, current.allowedUsers ?? null, credentials.ownerUserId ?? null)
+			) {
 				const media = await bridgeInboundMedia(raw, message.messageId);
 				if (media.length > 0) message.media = media;
 			}
