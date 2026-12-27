@@ -336,26 +336,107 @@ export async function pushBranch(options: {
 	});
 }
 
-const mirrorLocks = new Map<string, Promise<void>>();
+interface MirrorLockState {
+	locked: boolean;
+	waiters: Array<() => void>;
+}
 
-async function withMirrorLock<T>(mirrorDir: string, operation: () => Promise<T>): Promise<T> {
+const mirrorLocks = new Map<string, MirrorLockState>();
+
+function abortError(signal: AbortSignal): Error {
+	if (signal.reason instanceof Error) {
+		return signal.reason;
+	}
+	const error = new Error(
+		typeof signal.reason === "string" && signal.reason.length > 0
+			? signal.reason
+			: "The operation was aborted",
+	);
+	error.name = "AbortError";
+	return error;
+}
+
+function releaseMirrorLock(key: string, state: MirrorLockState): void {
+	const next = state.waiters.shift();
+	if (next) {
+		next();
+		return;
+	}
+	state.locked = false;
+	if (mirrorLocks.get(key) === state) {
+		mirrorLocks.delete(key);
+	}
+}
+
+export async function withMirrorLock<T>(
+	mirrorDir: string,
+	operation: () => Promise<T>,
+	signal?: AbortSignal | undefined,
+): Promise<T> {
+	if (signal?.aborted) {
+		throw abortError(signal);
+	}
 	const key = resolve(mirrorDir);
-	const previous = mirrorLocks.get(key) ?? Promise.resolve();
-	let release!: () => void;
-	const current = new Promise<void>((resolvePromise) => {
-		release = resolvePromise;
-	});
-	const chained = previous.then(() => current);
-	mirrorLocks.set(key, chained);
-	await previous;
+	let state = mirrorLocks.get(key);
+	if (!state) {
+		state = { locked: false, waiters: [] };
+		mirrorLocks.set(key, state);
+	}
+
+	if (!state.locked) {
+		state.locked = true;
+	} else {
+		const lockState = state;
+		await new Promise<void>((resolvePromise, rejectPromise) => {
+			let settled = false;
+			const onAbort = () => {
+				if (settled) return;
+				settled = true;
+				const index = lockState.waiters.indexOf(wake);
+				if (index >= 0) {
+					lockState.waiters.splice(index, 1);
+				}
+				if (
+					!lockState.locked &&
+					lockState.waiters.length === 0 &&
+					mirrorLocks.get(key) === lockState
+				) {
+					mirrorLocks.delete(key);
+				}
+				rejectPromise(abortError(signal!));
+			};
+			const wake = () => {
+				if (settled) return;
+				settled = true;
+				signal?.removeEventListener("abort", onAbort);
+				if (signal?.aborted) {
+					// Abort raced with wakeup: pass ownership along before rejecting so the queue never stalls.
+					releaseMirrorLock(key, lockState);
+					rejectPromise(abortError(signal));
+					return;
+				}
+				resolvePromise();
+			};
+			lockState.waiters.push(wake);
+			signal?.addEventListener("abort", onAbort, { once: true });
+		});
+	}
+
 	try {
+		if (signal?.aborted) {
+			throw abortError(signal);
+		}
 		return await operation();
 	} finally {
-		release();
-		if (mirrorLocks.get(key) === chained) {
-			mirrorLocks.delete(key);
-		}
+		releaseMirrorLock(key, state);
 	}
+}
+
+function toMirrorRef(ref: string): string {
+	// Store each fetched ref under a deterministic local mirror ref so
+	// concurrent worktrees/checkouts can resolve them without racing on FETCH_HEAD.
+	const safeLocal = ref.replace(/[^A-Za-z0-9/_.-]/g, "_").replace(/^\/+/, "");
+	return safeLocal.startsWith("refs/") ? safeLocal : `refs/pig-mirror/${safeLocal}`;
 }
 
 export async function syncRepoMirror(options: {
@@ -368,31 +449,66 @@ export async function syncRepoMirror(options: {
 	for (const ref of options.refs) {
 		assertSafeGitRef(ref);
 	}
-	await withMirrorLock(options.mirrorDir, async () => {
-		if (!existsSync(join(options.mirrorDir, "HEAD"))) {
-			mkdirSync(options.mirrorDir, { recursive: true });
-			await runGit(["init", "--bare", "-q"], {
-				cwd: options.mirrorDir,
-				signal: options.signal,
-			});
-		}
-		for (const ref of options.refs) {
-			// Store each fetched ref under a deterministic local mirror ref so
-			// concurrent worktrees/checkouts can resolve them without racing on FETCH_HEAD.
-			const safeLocal = ref.replace(/[^A-Za-z0-9/_.-]/g, "_").replace(/^\/+/, "");
-			const targetRef = safeLocal.startsWith("refs/")
-				? safeLocal
-				: `refs/pig-mirror/${safeLocal}`;
-			await runGit(
-				["fetch", "--no-tags", "--force", options.remoteUrl, `${ref}:${targetRef}`],
-				{
+	const uniqueRefs = [...new Set(options.refs)];
+	await withMirrorLock(
+		options.mirrorDir,
+		async () => {
+			if (!existsSync(join(options.mirrorDir, "HEAD"))) {
+				mkdirSync(options.mirrorDir, { recursive: true });
+				await runGit(["init", "--bare", "-q"], {
 					cwd: options.mirrorDir,
-					auth: options.auth,
 					signal: options.signal,
-				},
-			);
-		}
-	});
+				});
+			}
+			if (uniqueRefs.length === 0) {
+				return;
+			}
+			const refSpecs = uniqueRefs.map((ref) => ({
+				ref,
+				targetRef: toMirrorRef(ref),
+			}));
+			const hasTargetCollision =
+				new Set(refSpecs.map((entry) => entry.targetRef)).size !== refSpecs.length;
+			const fetchSequential = async (): Promise<void> => {
+				for (const { ref, targetRef } of refSpecs) {
+					await runGit(
+						["fetch", "--no-tags", "--force", options.remoteUrl, `${ref}:${targetRef}`],
+						{
+							cwd: options.mirrorDir,
+							auth: options.auth,
+							signal: options.signal,
+						},
+					);
+				}
+			};
+			if (refSpecs.length === 1 || hasTargetCollision) {
+				await fetchSequential();
+				return;
+			}
+			try {
+				await runGit(
+					[
+						"fetch",
+						"--no-tags",
+						"--force",
+						options.remoteUrl,
+						...refSpecs.map(({ ref, targetRef }) => `${ref}:${targetRef}`),
+					],
+					{
+						cwd: options.mirrorDir,
+						auth: options.auth,
+						signal: options.signal,
+					},
+				);
+			} catch (error) {
+				if (options.signal?.aborted) {
+					throw error;
+				}
+				await fetchSequential();
+			}
+		},
+		options.signal,
+	);
 }
 
 export async function checkoutFromMirror(options: {
@@ -417,10 +533,6 @@ export async function checkoutFromMirror(options: {
 		}
 		assertSafeGitRef(options.localBranch);
 	}
-	const toMirrorRef = (ref: string): string => {
-		const safeLocal = ref.replace(/[^A-Za-z0-9/_.-]/g, "_").replace(/^\/+/, "");
-		return safeLocal.startsWith("refs/") ? safeLocal : `refs/pig-mirror/${safeLocal}`;
-	};
 	const mirrorRef = toMirrorRef(options.ref);
 	mkdirSync(options.dir, { recursive: true });
 	await runGit(["init", "-q"], { cwd: options.dir, signal: options.signal });
