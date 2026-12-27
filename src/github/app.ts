@@ -3,9 +3,12 @@ import { createAppAuth } from "@octokit/auth-app";
 import type { AppConfig } from "../config.ts";
 import type { Logger } from "../logger.ts";
 
+export const DEFAULT_MAX_INSTALLATION_CLIENTS = 256;
+
 export interface GitHubClients {
 	app: Octokit;
 	installation(installationId: number): Octokit;
+	pruneInstallations?(activeInstallationIds: ReadonlySet<number>): void;
 }
 
 function octokitLogger(logger: Logger | undefined) {
@@ -42,6 +45,8 @@ export function createGitHubClients(
 		installation(installationId: number): Octokit {
 			const cached = installationCache.get(installationId);
 			if (cached) {
+				installationCache.delete(installationId);
+				installationCache.set(installationId, cached);
 				return cached;
 			}
 			const octokit = new Octokit({
@@ -54,7 +59,20 @@ export function createGitHubClients(
 				...(log ? { log } : {}),
 			});
 			installationCache.set(installationId, octokit);
+			if (installationCache.size > DEFAULT_MAX_INSTALLATION_CLIENTS) {
+				const oldest = installationCache.keys().next().value;
+				if (oldest !== undefined) {
+					installationCache.delete(oldest);
+				}
+			}
 			return octokit;
+		},
+		pruneInstallations(activeInstallationIds: ReadonlySet<number>): void {
+			for (const installationId of installationCache.keys()) {
+				if (!activeInstallationIds.has(installationId)) {
+					installationCache.delete(installationId);
+				}
+			}
 		},
 	};
 }
