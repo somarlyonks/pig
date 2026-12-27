@@ -36,7 +36,7 @@ import {
 	toJobError,
 	truncateError,
 } from "../jobs/errors.ts";
-import { assertAuthorized } from "./authorization.ts";
+import { assertAuthorized, lookupCollaboratorPermission } from "./authorization.ts";
 import { runControlJob } from "../jobs/handlers/control.ts";
 import { runReviewJob } from "../jobs/handlers/review.ts";
 import { runWorkJob } from "../jobs/handlers/work.ts";
@@ -267,21 +267,39 @@ async function prepareJob(
 ): Promise<PreparedJob> {
 	const input = task.input;
 	const octokit = deps.clients.installation(input.installationId);
+	const requiresAuth = !(input.request.kind === "review" && input.request.auto);
+	const permissionLookup = requiresAuth
+		? lookupCollaboratorPermission(octokit, splitRepository(input.repo), input.request.actor)
+		: undefined;
 	const repoInfo = await fetchRepository(octokit, input.repo);
 	if (repoInfo.archived) {
 		throw new PermanentJobError("This repository is archived.");
 	}
 	const repoConfig = await deps.configLoader.get(octokit, repoInfo);
-	if (!(input.request.kind === "review" && input.request.auto)) {
-		await assertAuthorized(octokit, repoInfo, input.request.actor, repoConfig, deps.logger);
-	}
-	if (shouldAck(input.request)) {
-		await progress.update(ackText(input.request));
+	if (requiresAuth) {
+		await assertAuthorized(
+			octokit,
+			repoInfo,
+			input.request.actor,
+			repoConfig,
+			deps.logger,
+			permissionLookup,
+		);
 	}
 	const needsModel =
 		(input.request.kind === "work" || input.request.kind === "review") &&
 		runsCoding(deps);
-	const resolved = await resolveSettings(deps, repoConfig, needsModel);
+	const [ackOutcome, settingsOutcome] = await Promise.allSettled([
+		shouldAck(input.request) ? progress.update(ackText(input.request)) : Promise.resolve(false),
+		resolveSettings(deps, repoConfig, needsModel),
+	]);
+	if (settingsOutcome.status === "rejected") {
+		throw settingsOutcome.reason;
+	}
+	if (ackOutcome.status === "rejected") {
+		throw ackOutcome.reason;
+	}
+	const resolved = settingsOutcome.value;
 	return {
 		octokit,
 		repoInfo,

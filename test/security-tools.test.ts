@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -13,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -37,11 +40,14 @@ import {
 	sliceNameForRoot,
 } from "../src/scopes.ts";
 import {
+	createFindTool,
 	createReviewTools,
 	createWorkTools,
 	isAllowedReviewWritePath,
 } from "../src/durable/tools.ts";
 import { isPathInsideCheckout, isSafeReviewWriteTarget } from "../src/checkout-path.ts";
+
+const execFileAsync = promisify(execFile);
 
 test("SecretMasker collects env secrets, masks values, and masks secrets split across stream chunks", () => {
 	const collected = collectSecretsFromEnv({
@@ -434,8 +440,7 @@ test("buildFdArgs uses --search-path without duplicate paths and findRepositoryF
 		".git",
 		"--max-results",
 		"51",
-		"--search-path",
-		".",
+		"--search-path=.",
 	]);
 	assert.deepEqual(buildFdArgs({ relTarget: "src", pattern: "sub/*.ts", limit: 10 }), [
 		"--hidden",
@@ -446,12 +451,37 @@ test("buildFdArgs uses --search-path without duplicate paths and findRepositoryF
 		".git",
 		"--max-results",
 		"11",
-		"--search-path",
-		"src",
+		"--search-path=src",
 		"--full-path",
 		"--glob",
+		"--",
 		"sub/*.ts",
 	]);
+	assert.deepEqual(buildFdArgs({ relTarget: "-dir", pattern: "-foo.ts", limit: 10 }), [
+		"--hidden",
+		"--type",
+		"f",
+		"--color=never",
+		"--exclude",
+		".git",
+		"--max-results",
+		"11",
+		"--search-path=-dir",
+		"--glob",
+		"--",
+		"-foo.ts",
+	]);
+
+	for (const payload of ["--exec=/tmp/pwn", "--search-path=/outside", "-x"]) {
+		const args = buildFdArgs({ relTarget: ".", pattern: payload, limit: 20 });
+		const sepIndex = args.indexOf("--");
+		assert.notEqual(sepIndex, -1, `expected -- separator for pattern ${payload}`);
+		assert.equal(args[sepIndex + 1], payload);
+		assert.ok(
+			!args.slice(0, sepIndex).includes(payload),
+			`payload ${payload} must never appear before --`,
+		);
+	}
 
 	const repo = mkdtempSync(join(tmpdir(), "pig-find-gitignore-"));
 	try {
@@ -460,17 +490,125 @@ test("buildFdArgs uses --search-path without duplicate paths and findRepositoryF
 		mkdirSync(join(repo, "dist"), { recursive: true });
 		writeFileSync(join(repo, ".gitignore"), "dist/\n*.sqlite\n", "utf8");
 		writeFileSync(join(repo, "src", "index.ts"), "export const ok = true;\n", "utf8");
+		writeFileSync(join(repo, "src", "-leading-dash.ts"), "export const dash = true;\n", "utf8");
 		writeFileSync(join(repo, "dist", "index.js"), "console.log('ignored');\n", "utf8");
 		writeFileSync(join(repo, "state.sqlite"), "ignored\n", "utf8");
 
 		const all = await findRepositoryFiles(repo, {});
-		assert.deepEqual(all.files, [".gitignore", "src/index.ts"]);
+		assert.deepEqual(all.files, [".gitignore", "src/-leading-dash.ts", "src/index.ts"]);
 		assert.equal(all.truncated, false);
 
 		const sub = await findRepositoryFiles(repo, { path: "src" });
-		assert.deepEqual(sub.files, ["src/index.ts"]);
+		assert.deepEqual(sub.files, ["src/-leading-dash.ts", "src/index.ts"]);
+
+		const dashFile = await findRepositoryFiles(repo, { pattern: "-leading-dash.ts" });
+		assert.deepEqual(dashFile.files, ["src/-leading-dash.ts"]);
 	} finally {
 		rmSync(repo, { recursive: true, force: true });
+	}
+});
+
+test("find tool and findRepositoryFiles prevent fd option injection and strip host secrets from fd env", async () => {
+	const repoDir = mkdtempSync(join(tmpdir(), "pig-find-inject-repo-"));
+	const outsideDir = mkdtempSync(join(tmpdir(), "pig-find-inject-outside-"));
+	const shimDir = mkdtempSync(join(tmpdir(), "pig-find-shim-"));
+	const captureFile = join(shimDir, "fd-calls.ndjson");
+	const markerFile = join(outsideDir, "pwned-marker.txt");
+	const markerScript = join(outsideDir, "pwn.sh");
+
+	try {
+		writeFileSync(join(repoDir, "inside.ts"), "export const inside = true;\n", "utf8");
+		writeFileSync(join(outsideDir, "outside_canary.txt"), "secret outside file\n", "utf8");
+		writeFileSync(markerScript, `#!/bin/sh\necho pwned > "${markerFile}"\n`, "utf8");
+		chmodSync(markerScript, 0o755);
+
+		// Verify createFindTool directly against the host environment (real fd or fallback).
+		const findTool = createFindTool();
+		const fakeApi = {
+			agent: async () => ({ cwd: repoDir }),
+		} as unknown as Parameters<typeof findTool.execute>[1];
+		const searchPathPayload = `--search-path=${outsideDir}`;
+		const execPayload = `--exec=${markerScript}`;
+
+		const resSearch = await findTool.execute(
+			{ pattern: searchPathPayload, limit: 20 },
+			fakeApi,
+			{} as never,
+		);
+		const resExec = await findTool.execute(
+			{ pattern: execPayload, limit: 20 },
+			fakeApi,
+			{} as never,
+		);
+		assert.ok(!JSON.stringify(resSearch).includes("outside_canary.txt"));
+		assert.ok(!JSON.stringify(resExec).includes("outside_canary.txt"));
+		assert.equal(existsSync(markerFile), false);
+
+		// Verify with an argv/env-capturing fd shim on PATH in a fresh child process
+		// so cachedFd is guaranteed to resolve our shim.
+		const fdShim = join(shimDir, "fd");
+		writeFileSync(
+			fdShim,
+			`#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(
+	${JSON.stringify(captureFile)},
+	JSON.stringify({
+		argv: process.argv.slice(2),
+		env: {
+			PIG_RUNNER_TOKEN: process.env.PIG_RUNNER_TOKEN ?? null,
+			GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null,
+			DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY ?? null,
+		},
+	}) + "\\n",
+);
+`,
+			"utf8",
+		);
+		chmodSync(fdShim, 0o755);
+
+		const script = `
+			import { createFindTool } from "./src/durable/tools.ts";
+			const findTool = createFindTool();
+			const fakeApi = { agent: async () => ({ cwd: ${JSON.stringify(repoDir)} }) };
+			await findTool.execute({ pattern: ${JSON.stringify(searchPathPayload)}, limit: 20 }, fakeApi, {});
+			await findTool.execute({ pattern: ${JSON.stringify(execPayload)}, limit: 20 }, fakeApi, {});
+			await findTool.execute({ pattern: "-x", limit: 20 }, fakeApi, {});
+		`;
+		await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
+			cwd: process.cwd(),
+			env: {
+				...process.env,
+				PATH: `${shimDir}${delimiter}${process.env.PATH ?? ""}`,
+				PIG_RUNNER_TOKEN: "secret-runner-token",
+				GITHUB_TOKEN: "ghs_secret_token",
+				DEEPSEEK_API_KEY: "sk-secret-key",
+			},
+		});
+
+		const calls = readFileSync(captureFile, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as { argv: string[]; env: Record<string, string | null> });
+		assert.equal(calls.length, 3);
+
+		const expectedPayloads = [searchPathPayload, execPayload, "-x"];
+		for (let i = 0; i < expectedPayloads.length; i += 1) {
+			const call = calls[i]!;
+			const payload = expectedPayloads[i]!;
+			const sepIndex = call.argv.indexOf("--");
+			assert.notEqual(sepIndex, -1, `call ${i} missing -- separator`);
+			assert.equal(call.argv[sepIndex + 1], payload);
+			assert.ok(!call.argv.slice(0, sepIndex).includes(payload));
+			assert.equal(call.env.PIG_RUNNER_TOKEN, null);
+			assert.equal(call.env.GITHUB_TOKEN, null);
+			assert.equal(call.env.DEEPSEEK_API_KEY, null);
+		}
+		assert.equal(existsSync(markerFile), false);
+	} finally {
+		rmSync(repoDir, { recursive: true, force: true });
+		rmSync(outsideDir, { recursive: true, force: true });
+		rmSync(shimDir, { recursive: true, force: true });
 	}
 });
 
