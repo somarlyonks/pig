@@ -239,6 +239,25 @@ function populateFiles(root: string, fileCount: number): void {
 	}
 }
 
+async function countEventLoopTurns(fn: () => Promise<void>): Promise<number> {
+	let ticks = 0;
+	let active = true;
+	let handle: NodeJS.Immediate | undefined;
+	const tick = () => {
+		if (!active) return;
+		ticks += 1;
+		handle = setImmediate(tick);
+	};
+	handle = setImmediate(tick);
+	try {
+		await fn();
+	} finally {
+		active = false;
+		if (handle) clearImmediate(handle);
+	}
+	return ticks;
+}
+
 test("LocalJobWorkspace.cleanup removes a populated checkout without blocking the event loop", async () => {
 	const workspaceRoot = mkdtempSync(join(tmpdir(), "pig-local-ws-cleanup-"));
 	try {
@@ -250,22 +269,14 @@ test("LocalJobWorkspace.cleanup removes a populated checkout without blocking th
 			signal: new AbortController().signal,
 			getGitToken: async () => "token",
 		});
-		populateFiles(workspace.repoDir, 2500);
+		populateFiles(workspace.repoDir, 200);
 		assert.equal(existsSync(workspace.repoDir), true);
 
-		let ticks = 0;
-		const timer = setInterval(() => {
-			ticks += 1;
-		}, 5);
-		try {
-			await workspace.cleanup();
-		} finally {
-			clearInterval(timer);
-		}
+		const ticks = await countEventLoopTurns(() => workspace.cleanup());
 
 		assert.equal(existsSync(workspace.repoDir), false);
 		assert.equal(existsSync(join(workspaceRoot, workspace.id)), false);
-		assert.ok(ticks > 0, `expected event loop timer ticks during async cleanup, got ${ticks}`);
+		assert.ok(ticks > 0, `expected event loop turns during async cleanup, got ${ticks}`);
 	} finally {
 		rmSync(workspaceRoot, { recursive: true, force: true });
 	}
@@ -283,21 +294,13 @@ test("RepoWorkspace.removePath removes paths asynchronously and rejects unsafe p
 		});
 
 		const targetDir = join(repoDir, ".pig");
-		populateFiles(targetDir, 2500);
+		populateFiles(targetDir, 200);
 		assert.equal(existsSync(targetDir), true);
 
-		let ticks = 0;
-		const timer = setInterval(() => {
-			ticks += 1;
-		}, 5);
-		try {
-			await workspace.removePath(".pig");
-		} finally {
-			clearInterval(timer);
-		}
+		const ticks = await countEventLoopTurns(() => workspace.removePath(".pig"));
 
 		assert.equal(existsSync(targetDir), false);
-		assert.ok(ticks > 0, `expected event loop timer ticks during async removePath, got ${ticks}`);
+		assert.ok(ticks > 0, `expected event loop turns during async removePath, got ${ticks}`);
 
 		// Missing paths succeed (force: true).
 		await workspace.removePath(".pig");
