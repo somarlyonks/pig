@@ -7,10 +7,10 @@ import {
 	openSync,
 	readFileSync,
 	realpathSync,
-	rmSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import { isSafeRepositoryPath } from "../diff.ts";
 import {
@@ -171,7 +171,7 @@ export function readCheckoutTextFile(repoDir: string, path: string): string | nu
  * while allowing a final-component symbolic link to be unlinked without
  * touching its target.
  */
-export function removeCheckoutPath(repoDir: string, path: string): void {
+export async function removeCheckoutPath(repoDir: string, path: string): Promise<void> {
 	if (!isSafeRepositoryPath(path)) {
 		throw new Error(`Unsafe workspace path: ${path}`);
 	}
@@ -231,7 +231,7 @@ export function removeCheckoutPath(repoDir: string, path: string): void {
 	}
 
 	assertWithinRoot(realpathSync(target), rootPrefix, path);
-	rmSync(target, { recursive: true, force: true });
+	await rm(target, { recursive: true, force: true });
 }
 
 export interface RepoWorkspaceOptions {
@@ -279,7 +279,7 @@ export class RepoWorkspace implements WorkArtifactWorkspace {
 	}
 
 	async removePath(path: string): Promise<void> {
-		removeCheckoutPath(this.repoDir, path);
+		await removeCheckoutPath(this.repoDir, path);
 	}
 
 	async listChangedPaths(): Promise<string[]> {
