@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -309,4 +309,194 @@ test("resolveIntent and generateIntentReply pass an AbortSignal to models.comple
 	assert.equal(seenSignals[1]?.aborted, false);
 	controller2.abort();
 	assert.equal(seenSignals[1]?.aborted, true);
+});
+
+async function withEnvPath<T>(nextPath: string, fn: () => Promise<T>): Promise<T> {
+	const previousPath = process.env.PATH;
+	process.env.PATH = nextPath;
+	try {
+		return await fn();
+	} finally {
+		if (previousPath === undefined) {
+			delete process.env.PATH;
+		} else {
+			process.env.PATH = previousPath;
+		}
+	}
+}
+
+function findHostBinary(name: string): string | null {
+	for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+		if (!dir) continue;
+		const candidate = join(dir, name);
+		if (existsSync(candidate)) return candidate;
+	}
+	return null;
+}
+
+test("search fallbacks preserve symlink skips, ignore rules, sort order, binary skips, and truncation", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-search-fallback-"));
+	const outside = mkdtempSync(join(tmpdir(), "pig-search-outside-"));
+	const gitRepo = mkdtempSync(join(tmpdir(), "pig-search-git-fallback-"));
+	const gitOnlyBin = mkdtempSync(join(tmpdir(), "pig-search-git-bin-"));
+	try {
+		mkdirSync(join(root, ".git"), { recursive: true });
+		mkdirSync(join(root, "node_modules", "pkg"), { recursive: true });
+		mkdirSync(join(root, "src"), { recursive: true });
+		writeFileSync(join(root, ".git", "config"), "needle in git\n", "utf8");
+		writeFileSync(join(root, "node_modules", "pkg", "index.js"), "needle in node_modules\n", "utf8");
+		writeFileSync(join(root, "src", "b.ts"), "needle b1\nneedle b2\n", "utf8");
+		writeFileSync(join(root, "src", "a.ts"), "needle a1\n", "utf8");
+		writeFileSync(
+			join(root, "src", "binary.dat"),
+			Buffer.from([0x6e, 0x65, 0x65, 0x64, 0x6c, 0x65, 0x00, 0x01]),
+		);
+		writeFileSync(join(root, "src", "huge.txt"), `needle\n${"x".repeat(520 * 1024)}`, "utf8");
+		writeFileSync(join(outside, "secret.txt"), "needle outside\n", "utf8");
+		symlinkSync(join(root, "src", "a.ts"), join(root, "src", "file-link.ts"));
+		symlinkSync(outside, join(root, "escape-link"));
+
+		await withEnvPath("", async () => {
+			const allFiles = await findRepositoryFiles(root, {});
+			assert.deepEqual(allFiles.files, [
+				"src/a.ts",
+				"src/b.ts",
+				"src/binary.dat",
+				"src/huge.txt",
+			]);
+			assert.equal(allFiles.truncated, false);
+
+			const truncatedFiles = await findRepositoryFiles(root, { limit: 2 });
+			assert.deepEqual(truncatedFiles.files, ["src/a.ts", "src/b.ts"]);
+			assert.equal(truncatedFiles.truncated, true);
+
+			const grepAll = await grepRepository(root, { pattern: "needle" });
+			assert.equal(grepAll.matches, 3);
+			assert.equal(grepAll.truncated, false);
+			assert.equal(grepAll.output, "src/a.ts:1:needle a1\nsrc/b.ts:1:needle b1\nsrc/b.ts:2:needle b2");
+
+			const grepLimited = await grepRepository(root, { pattern: "needle", limit: 2 });
+			assert.equal(grepLimited.matches, 2);
+			assert.equal(grepLimited.truncated, true);
+			assert.equal(grepLimited.output, "src/a.ts:1:needle a1\nsrc/b.ts:1:needle b1");
+
+			await assert.rejects(
+				() => grepRepository(root, { pattern: "needle", path: "does-not-exist" }),
+				/Search path not found: does-not-exist/,
+			);
+			await assert.rejects(
+				() => grepRepository(root, { pattern: "needle", path: "escape-link" }),
+				/Search path escapes repository via symlink: escape-link/,
+			);
+		});
+
+		const gitBin = findHostBinary("git");
+		if (gitBin) {
+			await runGit(["init", "-b", "main"], { cwd: gitRepo });
+			mkdirSync(join(gitRepo, "src"), { recursive: true });
+			writeFileSync(join(gitRepo, ".gitignore"), "ignored.ts\n", "utf8");
+			writeFileSync(join(gitRepo, "z.ts"), "export const z = 1;\n", "utf8");
+			writeFileSync(join(gitRepo, "a.ts"), "export const a = 1;\n", "utf8");
+			writeFileSync(join(gitRepo, "m.ts"), "export const m = 1;\n", "utf8");
+			writeFileSync(join(gitRepo, "src", "c.ts"), "export const c = 1;\n", "utf8");
+			writeFileSync(join(gitRepo, "src", "b.ts"), "export const b = 1;\n", "utf8");
+			writeFileSync(join(gitRepo, "ignored.ts"), "export const ignored = 1;\n", "utf8");
+			symlinkSync(join(gitRepo, "a.ts"), join(gitRepo, "link.ts"));
+			symlinkSync(gitBin, join(gitOnlyBin, "git"));
+
+			await withEnvPath(gitOnlyBin, async () => {
+				const limited = await findRepositoryFiles(gitRepo, { pattern: "*.ts", limit: 3 });
+				assert.deepEqual(limited.files, ["a.ts", "m.ts", "src/b.ts"]);
+				assert.equal(limited.truncated, true);
+
+				const full = await findRepositoryFiles(gitRepo, { pattern: "*.ts", limit: 10 });
+				assert.deepEqual(full.files, ["a.ts", "m.ts", "src/b.ts", "src/c.ts", "z.ts"]);
+				assert.equal(full.truncated, false);
+			});
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+		rmSync(outside, { recursive: true, force: true });
+		rmSync(gitRepo, { recursive: true, force: true });
+		rmSync(gitOnlyBin, { recursive: true, force: true });
+	}
+});
+
+async function countEventLoopYields<T>(
+	fn: () => Promise<T>,
+): Promise<{ result: T; yields: number }> {
+	let active = true;
+	let yields = 0;
+	let handle: NodeJS.Immediate | undefined;
+	const tick = () => {
+		if (!active) return;
+		yields += 1;
+		handle = setImmediate(tick);
+	};
+	handle = setImmediate(tick);
+	try {
+		const result = await fn();
+		return { result, yields };
+	} finally {
+		active = false;
+		if (handle) clearImmediate(handle);
+	}
+}
+
+test("fallback search yields to the event loop across a multi-hundred-file directory", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pig-search-eventloop-"));
+	try {
+		const dirCount = 20;
+		const fileCount = 400;
+		for (let d = 0; d < dirCount; d += 1) {
+			mkdirSync(join(dir, `pkg_${String(d).padStart(2, "0")}`), { recursive: true });
+		}
+		const body = "export const fillerLine = 'abcdefghijklmnopqrstuvwxyz0123456789';\n".repeat(60);
+		for (let i = 0; i < fileCount; i += 1) {
+			const sub = `pkg_${String(i % dirCount).padStart(2, "0")}`;
+			const filePath = join(dir, sub, `file_${String(i).padStart(4, "0")}.ts`);
+			const content =
+				i === fileCount - 1 ? `${body}export const final_target_needle = true;\n` : body;
+			writeFileSync(filePath, content, "utf8");
+		}
+
+		await withEnvPath("", async () => {
+			const findRun = await countEventLoopYields(() => findRepositoryFiles(dir, { limit: 100 }));
+			assert.equal(findRun.result.files.length, 100);
+			assert.equal(findRun.result.truncated, true);
+			assert.ok(
+				findRun.yields >= 2,
+				`expected findRepositoryFiles fallback to yield to the event loop, got ${findRun.yields} yields`,
+			);
+
+			const grepRun = await countEventLoopYields(() =>
+				grepRepository(dir, {
+					pattern: "final_target_needle",
+					limit: 10,
+				}),
+			);
+			assert.equal(grepRun.result.matches, 1);
+			assert.equal(grepRun.result.truncated, false);
+			assert.ok(
+				grepRun.yields >= 5,
+				`expected grepRepository fallback to yield to the event loop, got ${grepRun.yields} yields`,
+			);
+
+			// Early-stop within a 32-file batch preserves deterministic file and line order.
+			const earlyStop = await grepRepository(dir, {
+				pattern: "fillerLine",
+				limit: 65,
+			});
+			assert.equal(earlyStop.matches, 65);
+			assert.equal(earlyStop.truncated, true);
+			const lines = earlyStop.output.split("\n");
+			assert.equal(lines.length, 65);
+			assert.ok(lines[0]?.startsWith("pkg_00/file_0000.ts:1:"));
+			assert.ok(lines[59]?.startsWith("pkg_00/file_0000.ts:60:"));
+			assert.ok(lines[60]?.startsWith("pkg_00/file_0020.ts:1:"));
+			assert.ok(lines[64]?.startsWith("pkg_00/file_0020.ts:5:"));
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
