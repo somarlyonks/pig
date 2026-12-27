@@ -13,13 +13,17 @@ import { tmpdir } from "node:os";
 import {
 	assertSafeGitRef,
 	branchSlug,
+	checkoutFromMirror,
 	commitAll,
+	GitError,
 	listChangedPaths,
 	resetLocalGitConfig,
 	revertWorkflowChanges,
 	runGit,
 	sanitizeCommitMessage,
+	syncRepoMirror,
 	withGitAskpass,
+	withMirrorLock,
 } from "../src/git.ts";
 
 function temporaryDirectory(): string {
@@ -156,5 +160,365 @@ test("runGit does not inherit application secrets", async () => {
 		if (previous === undefined) delete process.env.PIG_WEBHOOK_SECRET;
 		else process.env.PIG_WEBHOOK_SECRET = previous;
 		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+interface RemoteFixture {
+	remoteDir: string;
+	mainSha: string;
+	prSha: string;
+	plusSha: string;
+	atSha: string;
+}
+
+async function createRemoteFixture(rootDir: string): Promise<RemoteFixture> {
+	const remoteDir = join(rootDir, "remote.git");
+	const seedDir = join(rootDir, "seed");
+	mkdirSync(remoteDir, { recursive: true });
+	mkdirSync(seedDir, { recursive: true });
+	await runGit(["init", "--bare", "-q"], { cwd: remoteDir });
+	await runGit(["init", "-q", "-b", "main"], { cwd: seedDir });
+	await runGit(["config", "user.email", "test@example.com"], { cwd: seedDir });
+	await runGit(["config", "user.name", "Test"], { cwd: seedDir });
+
+	writeFileSync(join(seedDir, "base.txt"), "base\n");
+	await runGit(["add", "base.txt"], { cwd: seedDir });
+	await runGit(["commit", "-q", "-m", "base"], { cwd: seedDir });
+	const mainSha = (await runGit(["rev-parse", "HEAD"], { cwd: seedDir })).stdout.trim();
+	await runGit(["push", "-q", remoteDir, "HEAD:refs/heads/main"], { cwd: seedDir });
+
+	writeFileSync(join(seedDir, "pr.txt"), "pr change\n");
+	await runGit(["add", "pr.txt"], { cwd: seedDir });
+	await runGit(["commit", "-q", "-m", "pr commit"], { cwd: seedDir });
+	const prSha = (await runGit(["rev-parse", "HEAD"], { cwd: seedDir })).stdout.trim();
+	await runGit(["push", "-q", remoteDir, "HEAD:refs/pull/7/head"], { cwd: seedDir });
+
+	await runGit(["checkout", "-q", mainSha], { cwd: seedDir });
+	writeFileSync(join(seedDir, "plus.txt"), "plus\n");
+	await runGit(["add", "plus.txt"], { cwd: seedDir });
+	await runGit(["commit", "-q", "-m", "feature plus"], { cwd: seedDir });
+	const plusSha = (await runGit(["rev-parse", "HEAD"], { cwd: seedDir })).stdout.trim();
+	await runGit(["push", "-q", remoteDir, "HEAD:refs/heads/feature+a"], { cwd: seedDir });
+
+	await runGit(["checkout", "-q", mainSha], { cwd: seedDir });
+	writeFileSync(join(seedDir, "at.txt"), "at\n");
+	await runGit(["add", "at.txt"], { cwd: seedDir });
+	await runGit(["commit", "-q", "-m", "feature at"], { cwd: seedDir });
+	const atSha = (await runGit(["rev-parse", "HEAD"], { cwd: seedDir })).stdout.trim();
+	await runGit(["push", "-q", remoteDir, "HEAD:refs/heads/feature@a"], { cwd: seedDir });
+
+	return { remoteDir, mainSha, prSha, plusSha, atSha };
+}
+
+function findRealGitPath(): string {
+	for (const entry of (process.env.PATH ?? "").split(":")) {
+		if (!entry) continue;
+		const candidate = join(entry, "git");
+		if (existsSync(candidate)) {
+			return candidate;
+		}
+	}
+	return "/usr/bin/git";
+}
+
+async function withGitFetchRecorder<T>(
+	operation: (readFetches: () => string[]) => Promise<T>,
+): Promise<T> {
+	const shimDir = temporaryDirectory();
+	const logPath = join(shimDir, "fetches.log");
+	const gitWrapper = join(shimDir, "git");
+	const realGit = findRealGitPath();
+	writeFileSync(
+		gitWrapper,
+		`#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "fetch" ]; then
+    printf '%s\\n' "$*" >> '${logPath}'
+    break
+  fi
+done
+exec '${realGit}' "$@"
+`,
+		{ mode: 0o755 },
+	);
+	const previousPath = process.env.PATH;
+	process.env.PATH = `${shimDir}:${previousPath ?? ""}`;
+	try {
+		return await operation(() => {
+			if (!existsSync(logPath)) return [];
+			return readFileSync(logPath, "utf8")
+				.split("\n")
+				.filter((line) => line.length > 0);
+		});
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		rmSync(shimDir, { recursive: true, force: true });
+	}
+}
+
+test("syncRepoMirror batches multiple refs into one git fetch and works with checkoutFromMirror", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createRemoteFixture(rootDir);
+		const mirrorDir = join(rootDir, "mirror.git");
+		const checkoutDir = join(rootDir, "checkout");
+		const auth = { token: "unused", askpassPath: "/bin/true" };
+
+		const fetches = await withGitFetchRecorder(async (readFetches) => {
+			await syncRepoMirror({
+				mirrorDir,
+				remoteUrl: fixture.remoteDir,
+				refs: ["main", "refs/pull/7/head"],
+				auth,
+			});
+			return readFetches();
+		});
+
+		assert.equal(fetches.length, 1);
+		assert.match(fetches[0] ?? "", /main:refs\/pig-mirror\/main/);
+		assert.match(fetches[0] ?? "", /refs\/pull\/7\/head:refs\/pull\/7\/head/);
+
+		await checkoutFromMirror({
+			mirrorDir,
+			dir: checkoutDir,
+			fullName: "acme/app",
+			ref: "refs/pull/7/head",
+			extraRefs: ["main"],
+			detached: true,
+			remoteUrl: fixture.remoteDir,
+		});
+
+		assert.equal(readFileSync(join(checkoutDir, "pr.txt"), "utf8"), "pr change\n");
+		assert.equal(
+			(await runGit(["rev-parse", "HEAD"], { cwd: checkoutDir })).stdout.trim(),
+			fixture.prSha,
+		);
+		assert.equal(
+			(await runGit(["rev-parse", "refs/remotes/origin/main"], { cwd: checkoutDir })).stdout.trim(),
+			fixture.mainSha,
+		);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("syncRepoMirror skips fetching for empty refs and deduplicates repeated refs", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createRemoteFixture(rootDir);
+		const mirrorDir = join(rootDir, "mirror.git");
+		const auth = { token: "unused", askpassPath: "/bin/true" };
+
+		await withGitFetchRecorder(async (readFetches) => {
+			await syncRepoMirror({
+				mirrorDir,
+				remoteUrl: fixture.remoteDir,
+				refs: [],
+				auth,
+			});
+			assert.equal(existsSync(join(mirrorDir, "HEAD")), true);
+			assert.deepEqual(readFetches(), []);
+
+			await syncRepoMirror({
+				mirrorDir,
+				remoteUrl: fixture.remoteDir,
+				refs: ["main", "main"],
+				auth,
+			});
+			const fetches = readFetches();
+			assert.equal(fetches.length, 1);
+			const matches = (fetches[0] ?? "").match(/main:refs\/pig-mirror\/main/g) ?? [];
+			assert.equal(matches.length, 1);
+		});
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("syncRepoMirror runs sequential fetches when distinct refs normalize to the same targetRef", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createRemoteFixture(rootDir);
+		const mirrorDir = join(rootDir, "mirror.git");
+		const auth = { token: "unused", askpassPath: "/bin/true" };
+
+		const fetches = await withGitFetchRecorder(async (readFetches) => {
+			await syncRepoMirror({
+				mirrorDir,
+				remoteUrl: fixture.remoteDir,
+				refs: ["feature+a", "feature@a"],
+				auth,
+			});
+			return readFetches();
+		});
+
+		assert.equal(fetches.length, 2);
+		assert.equal(
+			(await runGit(["rev-parse", "refs/pig-mirror/feature_a"], { cwd: mirrorDir })).stdout.trim(),
+			fixture.atSha,
+		);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("syncRepoMirror falls back to sequential fetches on single-ref failure and preserves partial updates", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createRemoteFixture(rootDir);
+		const mirrorDir = join(rootDir, "mirror.git");
+		const auth = { token: "unused", askpassPath: "/bin/true" };
+
+		await assert.rejects(
+			() =>
+				syncRepoMirror({
+					mirrorDir,
+					remoteUrl: fixture.remoteDir,
+					refs: ["main", "refs/pull/999/head"],
+					auth,
+				}),
+			(error: unknown) => error instanceof GitError,
+		);
+
+		assert.equal(
+			(await runGit(["rev-parse", "refs/pig-mirror/main"], { cwd: mirrorDir })).stdout.trim(),
+			fixture.mainSha,
+		);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("withMirrorLock rejects immediately when aborted while queued and cleans up lock state", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const mirrorDir = join(rootDir, "mirror.git");
+
+		// Already-aborted signal rejects immediately without running the operation.
+		const preAborted = new AbortController();
+		preAborted.abort();
+		let preAbortedRan = false;
+		await assert.rejects(
+			() =>
+				withMirrorLock(
+					mirrorDir,
+					async () => {
+						preAbortedRan = true;
+					},
+					preAborted.signal,
+				),
+			{ name: "AbortError" },
+		);
+		assert.equal(preAbortedRan, false);
+
+		let releaseFirst!: () => void;
+		const firstEntered = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		let finishFirst!: () => void;
+		const firstGate = new Promise<void>((resolve) => {
+			finishFirst = resolve;
+		});
+
+		const order: string[] = [];
+		const first = withMirrorLock(mirrorDir, async () => {
+			order.push("first-start");
+			releaseFirst();
+			await firstGate;
+			order.push("first-end");
+			return "first";
+		});
+		await firstEntered;
+
+		const waiterController = new AbortController();
+		let abortedWaiterRan = false;
+		const second = withMirrorLock(
+			mirrorDir,
+			async () => {
+				abortedWaiterRan = true;
+				return "second";
+			},
+			waiterController.signal,
+		);
+
+		const third = withMirrorLock(mirrorDir, async () => {
+			order.push("third");
+			return "third";
+		});
+
+		// Abort the queued waiter while the first holder is still running; it must reject before first finishes.
+		waiterController.abort();
+		await assert.rejects(() => second, { name: "AbortError" });
+		assert.equal(abortedWaiterRan, false);
+		assert.deepEqual(order, ["first-start"]);
+
+		finishFirst();
+		assert.equal(await first, "first");
+		assert.equal(await third, "third");
+		assert.deepEqual(order, ["first-start", "first-end", "third"]);
+
+		// Subsequent acquisition on the same directory succeeds cleanly after post-abort cleanup.
+		const fourth = await withMirrorLock(mirrorDir, async () => "fourth");
+		assert.equal(fourth, "fourth");
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("withMirrorLock hands off lock when abort races with holder release and unblocks syncRepoMirror", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const mirrorDir = join(rootDir, "mirror.git");
+		let enteredFirst!: () => void;
+		const firstReady = new Promise<void>((resolve) => {
+			enteredFirst = resolve;
+		});
+		let finishFirst!: () => void;
+		const firstGate = new Promise<void>((resolve) => {
+			finishFirst = resolve;
+		});
+
+		const first = withMirrorLock(mirrorDir, async () => {
+			enteredFirst();
+			await firstGate;
+		});
+		await firstReady;
+
+		const raceController = new AbortController();
+		let racedWaiterRan = false;
+		const second = withMirrorLock(
+			mirrorDir,
+			async () => {
+				racedWaiterRan = true;
+			},
+			raceController.signal,
+		);
+
+		const syncController = new AbortController();
+		const queuedSync = syncRepoMirror({
+			mirrorDir,
+			remoteUrl: join(rootDir, "missing.git"),
+			refs: ["main"],
+			auth: { token: "unused", askpassPath: "/bin/true" },
+			signal: syncController.signal,
+		});
+
+		const third = withMirrorLock(mirrorDir, async () => "third-ok");
+
+		// Abort queued syncRepoMirror while first holder is active; it exits immediately without running git.
+		syncController.abort();
+		await assert.rejects(() => queuedSync, { name: "AbortError" });
+
+		// Release first holder and abort second in the same turn before first's continuation runs.
+		finishFirst();
+		raceController.abort();
+
+		await first;
+		await assert.rejects(() => second, { name: "AbortError" });
+		assert.equal(racedWaiterRan, false);
+		assert.equal(await third, "third-ok");
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
 	}
 });

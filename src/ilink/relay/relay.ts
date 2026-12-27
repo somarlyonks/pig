@@ -26,6 +26,7 @@ const MIN_LONG_POLL_MS = 5_000;
 const MAX_LONG_POLL_MS = 120_000;
 const DEFAULT_MAX_IDLE_REFRESH_MS = 10 * 60_000;
 const DEFAULT_MIN_EMPTY_POLL_MS = 1_000;
+const DEFAULT_MEDIA_CONCURRENCY = 4;
 
 export interface RelayOptions {
 	/** Set to `null` in zero-port outbound mode to skip opening an HTTP listener. */
@@ -50,6 +51,8 @@ export interface RelayOptions {
 	/** Minimum delay between consecutive empty `getupdates` polls to prevent tight upstream spins. */
 	minEmptyPollMs?: number;
 	maxBackoffMs?: number;
+	/** Maximum concurrent inbound media downloads and uploads per poll batch; defaults to 4. */
+	mediaConcurrency?: number;
 }
 
 export interface RelayStatus {
@@ -139,6 +142,28 @@ function clampLongPollMs(value: number): number {
 	return Math.min(MAX_LONG_POLL_MS, Math.max(MIN_LONG_POLL_MS, value));
 }
 
+async function runWithConcurrency<T>(
+	items: readonly T[],
+	limit: number,
+	worker: (item: T) => Promise<void>,
+): Promise<void> {
+	if (items.length === 0) return;
+	let nextIndex = 0;
+	const concurrency = Math.min(Math.max(1, limit), items.length);
+	await Promise.all(
+		Array.from({ length: concurrency }, async () => {
+			while (nextIndex < items.length) {
+				const currentIndex = nextIndex;
+				nextIndex += 1;
+				const item = items[currentIndex];
+				if (item !== undefined) {
+					await worker(item);
+				}
+			}
+		}),
+	);
+}
+
 /**
  * The stateless iLink relay: holds the single `getupdates` long poll, turns
  * each batch into a signed push to the durable host, optionally decrypts
@@ -161,6 +186,14 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 	const outboxWaitMs = options.outboxWaitMs ?? 20_000;
 	const minEmptyPollMs = options.minEmptyPollMs ?? DEFAULT_MIN_EMPTY_POLL_MS;
 	const maxBackoffMs = options.maxBackoffMs ?? 30_000;
+	const mediaConcurrency = Math.max(
+		1,
+		Math.floor(
+			options.mediaConcurrency !== undefined && Number.isFinite(options.mediaConcurrency)
+				? options.mediaConcurrency
+				: DEFAULT_MEDIA_CONCURRENCY,
+		),
+	);
 	const stop = new AbortController();
 	const typingTickets = new Map<string, { ticket: string; at: number }>();
 	const latestContextTokens = new Map<string, string>();
@@ -297,43 +330,81 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 	}
 
 	async function bridgeInboundMedia(
-		rawMessage: Parameters<typeof extractRawMedia>[0],
-		messageId: string,
-	): Promise<IlinkMediaRef[]> {
-		const descriptors = extractRawMedia(rawMessage).slice(0, MAX_INBOUND_MEDIA_ITEMS);
-		if (descriptors.length === 0) return [];
-		const refs: IlinkMediaRef[] = [];
-		for (let index = 0; index < descriptors.length; index += 1) {
-			const descriptor = descriptors[index];
-			if (!descriptor) continue;
+		entries: ReadonlyArray<{
+			raw: Parameters<typeof extractRawMedia>[0];
+			message: IlinkInboundMessage;
+		}>,
+	): Promise<void> {
+		const tasks: Array<{
+			messageId: string;
+			descriptor: ReturnType<typeof extractRawMedia>[number];
+			attachmentIndex: number;
+			slots: Array<IlinkMediaRef | null>;
+		}> = [];
+		const perMessageSlots: Array<{
+			message: IlinkInboundMessage;
+			slots: Array<IlinkMediaRef | null>;
+		}> = [];
+
+		for (const { raw, message } of entries) {
+			const descriptors = extractRawMedia(raw).slice(0, MAX_INBOUND_MEDIA_ITEMS);
+			if (descriptors.length === 0) continue;
+			const slots: Array<IlinkMediaRef | null> = Array.from(
+				{ length: descriptors.length },
+				() => null,
+			);
+			perMessageSlots.push({ message, slots });
+			for (let attachmentIndex = 0; attachmentIndex < descriptors.length; attachmentIndex += 1) {
+				const descriptor = descriptors[attachmentIndex];
+				if (!descriptor) continue;
+				tasks.push({
+					messageId: message.messageId,
+					descriptor,
+					attachmentIndex,
+					slots,
+				});
+			}
+		}
+
+		await runWithConcurrency(tasks, mediaConcurrency, async (task) => {
+			if (stop.signal.aborted) return;
 			try {
-				const plaintext = await downloadAndDecryptMedia(descriptor, {
+				const plaintext = await downloadAndDecryptMedia(task.descriptor, {
 					...(options.cdnBaseUrl ? { cdnBaseUrl: options.cdnBaseUrl } : {}),
 					...(options.fetch ? { fetch: options.fetch } : {}),
 					signal: stop.signal,
 				});
-				const format = detectMediaFormat(plaintext, descriptor.kind, descriptor.fileName);
+				const format = detectMediaFormat(
+					plaintext,
+					task.descriptor.kind,
+					task.descriptor.fileName,
+				);
 				const uploaded = await worker.putMedia(
-					randomMediaKey(index, format.ext),
+					randomMediaKey(task.attachmentIndex, format.ext),
 					plaintext,
 					format.contentType,
 				);
-				refs.push({
+				task.slots[task.attachmentIndex] = {
 					key: uploaded.key,
-					kind: descriptor.kind,
-					fileName: descriptor.fileName,
+					kind: task.descriptor.kind,
+					fileName: task.descriptor.fileName,
 					contentType: format.contentType,
 					size: uploaded.size,
-				});
+				};
 			} catch (error) {
+				if (stop.signal.aborted) return;
 				logger.warn("Could not bridge inbound iLink media; keeping text placeholder", {
-					messageId,
-					kind: descriptor.kind,
+					messageId: task.messageId,
+					kind: task.descriptor.kind,
 					error: errorMessage(error),
 				});
 			}
+		});
+
+		for (const { message, slots } of perMessageSlots) {
+			const media = slots.filter((ref): ref is IlinkMediaRef => ref !== null);
+			if (media.length > 0) message.media = media;
 		}
-		return refs;
 	}
 
 	async function pollOnce(credentials: IlinkCredentialsInput, current: IlinkRelayState): Promise<void> {
@@ -345,7 +416,10 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		);
 		longPollMs = clampLongPollMs(updates.longPollMs);
 		status.polls += 1;
-		const messages: IlinkInboundMessage[] = [];
+		const normalizedEntries: Array<{
+			raw: Parameters<typeof extractRawMedia>[0];
+			message: IlinkInboundMessage;
+		}> = [];
 		for (const raw of updates.messages) {
 			const normalized = normalizeInbound(raw, now());
 			if (normalized.kind !== "message") {
@@ -356,15 +430,18 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 			if (message.contextToken) {
 				latestContextTokens.set(message.fromUserId, message.contextToken);
 			}
-			if (
-				current.mediaEnabled &&
-				isAllowedPeer(message.fromUserId, current.allowedUsers ?? null, credentials.ownerUserId ?? null)
-			) {
-				const media = await bridgeInboundMedia(raw, message.messageId);
-				if (media.length > 0) message.media = media;
-			}
-			messages.push(message);
+			normalizedEntries.push({ raw, message });
 		}
+		if (current.mediaEnabled && normalizedEntries.length > 0) {
+			const authorizedEntries = normalizedEntries.filter(({ message }) =>
+				isAllowedPeer(message.fromUserId, current.allowedUsers ?? null, credentials.ownerUserId ?? null),
+			);
+			if (authorizedEntries.length > 0) {
+				await bridgeInboundMedia(authorizedEntries);
+				if (stop.signal.aborted) return;
+			}
+		}
+		const messages = normalizedEntries.map((entry) => entry.message);
 		if (messages.length === 0) {
 			// Keep cursor progress in memory when a poll brings no messages so an
 			// idle DO never wakes up just to write an empty cursor advance.
