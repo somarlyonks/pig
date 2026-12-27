@@ -74,7 +74,7 @@ import {
 	signedIlinkHeaders,
 	verifyIlinkRequest,
 } from "../src/ilink/signing.ts";
-import { ILINK_HELP_TEXT } from "../src/ilink/turn-task.ts";
+import { ILINK_HELP_TEXT, buildUserInput } from "../src/ilink/turn-task.ts";
 import { createIlinkWebTools } from "../src/ilink/web-tools.ts";
 import type { Logger } from "../src/logger.ts";
 
@@ -2424,3 +2424,572 @@ test("multi-peer batch creates new tasks and signals multiple sleeping turns wit
 		await runtime.shutdown();
 	}
 });
+
+test("relay pollOnce bridges multi-message attachments concurrently up to mediaConcurrency and preserves order", async () => {
+	const aesKeyHex = "0123456789abcdef0123456789abcdef";
+	const aesKey = Buffer.from(aesKeyHex, "hex");
+	const makePng = (tag: string) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from(tag)]);
+	const payloads = new Map<string, { plaintext: Buffer; ciphertext: Buffer; delayMs: number }>([
+		["p1-0", { plaintext: makePng("msg1-att0"), ciphertext: encryptIlinkMedia(makePng("msg1-att0"), aesKey), delayMs: 80 }],
+		["p1-1", { plaintext: makePng("msg1-att1"), ciphertext: encryptIlinkMedia(makePng("msg1-att1"), aesKey), delayMs: 60 }],
+		["p1-2", { plaintext: makePng("msg1-att2"), ciphertext: encryptIlinkMedia(makePng("msg1-att2"), aesKey), delayMs: 40 }],
+		["p2-0", { plaintext: makePng("msg2-att0"), ciphertext: encryptIlinkMedia(makePng("msg2-att0"), aesKey), delayMs: 70 }],
+		["p2-1", { plaintext: makePng("msg2-att1"), ciphertext: encryptIlinkMedia(makePng("msg2-att1"), aesKey), delayMs: 40 }],
+	]);
+
+	let inFlight = 0;
+	let maxInFlight = 0;
+	let polls = 0;
+	const uploadedByKey = new Map<string, Buffer>();
+	const postedBatches: IlinkInboundMessage[][] = [];
+
+	const mockFetch: typeof fetch = async (input, init) => {
+		const url = new URL(typeof input === "string" ? input : input.toString());
+		if (url.pathname === "/ilink/bot/msg/notifystart" || url.pathname === "/ilink/bot/msg/notifystop") {
+			return Response.json({ ret: 0 });
+		}
+		if (url.pathname === "/ilink/bot/getupdates") {
+			polls += 1;
+			if (polls === 1) {
+				return Response.json({
+					ret: 0,
+					get_updates_buf: "cursor-batch-1",
+					msgs: [
+						{
+							message_id: "msg-1",
+							from_user_id: "alice@im.wechat",
+							context_token: "ctx-1",
+							create_time_ms: 1_000,
+							message_type: IlinkMessageType.user,
+							item_list: ["p1-0", "p1-1", "p1-2"].map((param) => ({
+								type: IlinkItemType.image,
+								image_item: { aeskey: aesKeyHex, media: { encrypt_query_param: param } },
+							})),
+						},
+						{
+							message_id: "msg-2",
+							from_user_id: "alice@im.wechat",
+							context_token: "ctx-2",
+							create_time_ms: 1_001,
+							message_type: IlinkMessageType.user,
+							item_list: ["p2-0", "p2-1"].map((param) => ({
+								type: IlinkItemType.image,
+								image_item: { aeskey: aesKeyHex, media: { encrypt_query_param: param } },
+							})),
+						},
+					],
+				});
+			}
+			return new Promise<Response>((_resolve, reject) => {
+				const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+				if (init?.signal?.aborted) {
+					onAbort();
+					return;
+				}
+				init?.signal?.addEventListener("abort", onAbort, { once: true });
+			});
+		}
+		if (url.pathname === "/download") {
+			const param = url.searchParams.get("encrypted_query_param") ?? "";
+			const entry = payloads.get(param);
+			assert(entry, `unexpected download param: ${param}`);
+			inFlight += 1;
+			maxInFlight = Math.max(maxInFlight, inFlight);
+			try {
+				await new Promise((resolve) => setTimeout(resolve, entry.delayMs));
+				return new Response(Uint8Array.from(entry.ciphertext), {
+					status: 200,
+					headers: { "content-type": "application/octet-stream" },
+				});
+			} finally {
+				inFlight -= 1;
+			}
+		}
+		return new Response("not found", { status: 404 });
+	};
+
+	const fakeWorker = {
+		async state() {
+			return {
+				status: "active" as const,
+				transport: "outbound" as const,
+				mediaEnabled: true,
+				cursor: "",
+				credentials: {
+					botToken: "tok-parallel",
+					baseUrl: "https://ilink.test",
+					botId: "bot@im.bot",
+					ownerUserId: "alice@im.wechat",
+				},
+				activeTurns: 0,
+				nextWakeAt: null,
+			};
+		},
+		async putMedia(key: string, bytes: Uint8Array) {
+			inFlight += 1;
+			maxInFlight = Math.max(maxInFlight, inFlight);
+			try {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				const fullKey = `default/${key}`;
+				uploadedByKey.set(fullKey, Buffer.from(bytes));
+				return { ok: true as const, key: fullKey, size: bytes.byteLength };
+			} finally {
+				inFlight -= 1;
+			}
+		},
+		async postUpdates(batch: { cursor: string; nextCursor: string; messages: IlinkInboundMessage[] }) {
+			postedBatches.push(batch.messages);
+			return {
+				admitted: batch.messages.length,
+				duplicates: 0,
+				ignored: 0,
+				cursorAccepted: true,
+				cursor: batch.nextCursor,
+				activeTurns: 0,
+				nextWakeAt: null,
+			};
+		},
+		async postStatus() {
+			return { ok: true as const };
+		},
+		async pollOutbox() {
+			return { item: null, activeTurns: 0, nextWakeAt: null };
+		},
+		async ackOutbox() {
+			return { ok: true as const, activeTurns: 0, nextWakeAt: null };
+		},
+	} as unknown as IlinkWorkerClient;
+
+	const relay = await startRelay({
+		port: null,
+		secret: "parallel-secret",
+		worker: fakeWorker,
+		fetch: mockFetch,
+		cdnBaseUrl: "https://cdn.test",
+		logger: silentLogger(),
+		mediaConcurrency: 2,
+		minEmptyPollMs: 0,
+	});
+
+	try {
+		await waitUntil(() => postedBatches.length === 1);
+
+		assert.equal(maxInFlight, 2);
+
+		const batch = postedBatches[0]!;
+		assert.deepEqual(
+			batch.map((m) => m.messageId),
+			["msg-1", "msg-2"],
+		);
+		assert.deepEqual(
+			batch[0]?.media?.map((ref) => uploadedByKey.get(ref.key)?.toString("utf8").slice(4)),
+			["msg1-att0", "msg1-att1", "msg1-att2"],
+		);
+		assert.deepEqual(
+			batch[1]?.media?.map((ref) => uploadedByKey.get(ref.key)?.toString("utf8").slice(4)),
+			["msg2-att0", "msg2-att1"],
+		);
+	} finally {
+		await relay.close();
+	}
+});
+
+test("relay bridgeInboundMedia isolates attachment failures, preserves sibling order, and logs warning", async () => {
+	const aesKeyHex = "0123456789abcdef0123456789abcdef";
+	const aesKey = Buffer.from(aesKeyHex, "hex");
+	const png0 = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from("ok-0")]);
+	const png2 = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from("ok-2")]);
+	const warnings: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+	const logger: Logger = {
+		debug: () => {},
+		info: () => {},
+		warn: (message, fields) => {
+			warnings.push(fields ? { message, fields } : { message });
+		},
+		error: () => {},
+		child: () => logger,
+	};
+
+	let polls = 0;
+	const uploadedByKey = new Map<string, Buffer>();
+	const postedBatches: IlinkInboundMessage[][] = [];
+
+	const mockFetch: typeof fetch = async (input, init) => {
+		const url = new URL(typeof input === "string" ? input : input.toString());
+		if (url.pathname === "/ilink/bot/msg/notifystart" || url.pathname === "/ilink/bot/msg/notifystop") {
+			return Response.json({ ret: 0 });
+		}
+		if (url.pathname === "/ilink/bot/getupdates") {
+			polls += 1;
+			if (polls === 1) {
+				return Response.json({
+					ret: 0,
+					get_updates_buf: "cursor-partial-1",
+					msgs: [
+						{
+							message_id: "msg-partial",
+							from_user_id: "alice@im.wechat",
+							context_token: "ctx-p",
+							create_time_ms: 2_000,
+							message_type: IlinkMessageType.user,
+							item_list: ["ok-0", "bad-1", "ok-2"].map((param) => ({
+								type: IlinkItemType.image,
+								image_item: { aeskey: aesKeyHex, media: { encrypt_query_param: param } },
+							})),
+						},
+					],
+				});
+			}
+			return new Promise<Response>((_resolve, reject) => {
+				const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+				if (init?.signal?.aborted) {
+					onAbort();
+					return;
+				}
+				init?.signal?.addEventListener("abort", onAbort, { once: true });
+			});
+		}
+		if (url.pathname === "/download") {
+			const param = url.searchParams.get("encrypted_query_param") ?? "";
+			if (param === "bad-1") {
+				return new Response("upstream failure", { status: 500 });
+			}
+			const plaintext = param === "ok-0" ? png0 : png2;
+			await new Promise((resolve) => setTimeout(resolve, param === "ok-0" ? 40 : 10));
+			return new Response(Uint8Array.from(encryptIlinkMedia(plaintext, aesKey)), {
+				status: 200,
+				headers: { "content-type": "application/octet-stream" },
+			});
+		}
+		return new Response("not found", { status: 404 });
+	};
+
+	const fakeWorker = {
+		async state() {
+			return {
+				status: "active" as const,
+				transport: "outbound" as const,
+				mediaEnabled: true,
+				cursor: "",
+				credentials: {
+					botToken: "tok-partial",
+					baseUrl: "https://ilink.test",
+					botId: "bot@im.bot",
+					ownerUserId: "alice@im.wechat",
+				},
+				activeTurns: 0,
+				nextWakeAt: null,
+			};
+		},
+		async putMedia(key: string, bytes: Uint8Array) {
+			const fullKey = `default/${key}`;
+			uploadedByKey.set(fullKey, Buffer.from(bytes));
+			return { ok: true as const, key: fullKey, size: bytes.byteLength };
+		},
+		async postUpdates(batch: { cursor: string; nextCursor: string; messages: IlinkInboundMessage[] }) {
+			postedBatches.push(batch.messages);
+			return {
+				admitted: batch.messages.length,
+				duplicates: 0,
+				ignored: 0,
+				cursorAccepted: true,
+				cursor: batch.nextCursor,
+				activeTurns: 0,
+				nextWakeAt: null,
+			};
+		},
+		async postStatus() {
+			return { ok: true as const };
+		},
+		async pollOutbox() {
+			return { item: null, activeTurns: 0, nextWakeAt: null };
+		},
+		async ackOutbox() {
+			return { ok: true as const, activeTurns: 0, nextWakeAt: null };
+		},
+	} as unknown as IlinkWorkerClient;
+
+	const relay = await startRelay({
+		port: null,
+		secret: "partial-secret",
+		worker: fakeWorker,
+		fetch: mockFetch,
+		cdnBaseUrl: "https://cdn.test",
+		logger,
+		mediaConcurrency: 3,
+		minEmptyPollMs: 0,
+	});
+
+	try {
+		await waitUntil(() => postedBatches.length === 1);
+		const msg = postedBatches[0]?.[0];
+		assert(msg);
+		assert.deepEqual(
+			msg.media?.map((ref) => uploadedByKey.get(ref.key)?.toString("utf8").slice(4)),
+			["ok-0", "ok-2"],
+		);
+		assert.ok(
+			warnings.some(
+				(w) =>
+					w.message === "Could not bridge inbound iLink media; keeping text placeholder" &&
+					w.fields?.messageId === "msg-partial" &&
+					w.fields?.kind === "image",
+			),
+		);
+	} finally {
+		await relay.close();
+	}
+});
+
+test("buildUserInput fetches up to 4 R2 images concurrently, preserves order, and backfills only on failure or skip", async () => {
+	const toArrayBuffer = (text: string): ArrayBuffer => {
+		const buf = Buffer.from(text);
+		return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+	};
+
+	// Part A: 1 non-image + 5 valid images -> fetches first 4 concurrently, skips non-image and 5th image.
+	const delaysA = new Map<string, number>([
+		["img-1", 80],
+		["img-2", 60],
+		["img-3", 40],
+		["img-4", 70],
+		["img-5", 10],
+	]);
+	let inFlightA = 0;
+	let maxInFlightA = 0;
+	const requestedA: string[] = [];
+	const mediaA: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			requestedA.push(key);
+			inFlightA += 1;
+			maxInFlightA = Math.max(maxInFlightA, inFlightA);
+			try {
+				await new Promise((resolve) => setTimeout(resolve, delaysA.get(key) ?? 10));
+				return { body: toArrayBuffer(key), contentType: "image/png" };
+			} finally {
+				inFlightA -= 1;
+			}
+		},
+	};
+
+	const resultA = await buildUserInput(
+		{ media: mediaA, logger: silentLogger() },
+		{
+			text: "看看这几张图",
+			media: [
+				{ key: "doc-1", kind: "file", fileName: "spec.pdf", contentType: "application/pdf", size: 100 },
+				{ key: "img-1", kind: "image", fileName: null, contentType: "image/png", size: 5 },
+				{ key: "img-2", kind: "image", fileName: null, contentType: "image/png", size: 5 },
+				{ key: "img-3", kind: "image", fileName: null, contentType: "image/png", size: 5 },
+				{ key: "img-4", kind: "image", fileName: null, contentType: "image/png", size: 5 },
+				{ key: "img-5", kind: "image", fileName: null, contentType: "image/png", size: 5 },
+			],
+		},
+		true,
+	);
+
+	assert.equal(maxInFlightA, 4);
+	assert.deepEqual(requestedA, ["img-1", "img-2", "img-3", "img-4"]);
+	assert(Array.isArray(resultA));
+	assert.deepEqual(
+		resultA
+			.filter((part): part is { type: "image"; data: string; mimeType: string } => part.type === "image")
+			.map((part) => Buffer.from(part.data, "base64").toString("utf8")),
+		["img-1", "img-2", "img-3", "img-4"],
+	);
+
+	// Part B: earlier images missing, oversized, or failing -> logs warning and backfills from 5th & 6th in order.
+	const warningsB: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+	const loggerB: Logger = {
+		debug: () => {},
+		info: () => {},
+		warn: (message, fields) => {
+			warningsB.push(fields ? { message, fields } : { message });
+		},
+		error: () => {},
+		child: () => loggerB,
+	};
+	const requestedB: string[] = [];
+	const mediaB: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			requestedB.push(key);
+			await new Promise((resolve) => setTimeout(resolve, key === "img-1" ? 30 : 10));
+			if (key === "img-2") return null;
+			if (key === "img-3") return { body: new ArrayBuffer(4 * 1024 * 1024 + 1), contentType: "image/png" };
+			if (key === "img-4") throw new Error("r2 read failed");
+			if (key === "img-5") {
+				return {
+					get body(): ArrayBuffer {
+						throw new Error("corrupt r2 buffer");
+					},
+					contentType: "image/png",
+				};
+			}
+			return { body: toArrayBuffer(key), contentType: "image/png" };
+		},
+	};
+
+	const resultB = await buildUserInput(
+		{ media: mediaB, logger: loggerB },
+		{
+			text: "补齐图片",
+			media: ["img-1", "img-2", "img-3", "img-4", "img-5", "img-6", "img-7"].map((key) => ({
+				key,
+				kind: "image",
+				fileName: null,
+				contentType: "image/png",
+				size: 5,
+			})),
+		},
+		true,
+	);
+	assert.deepEqual(requestedB, ["img-1", "img-2", "img-3", "img-4", "img-5", "img-6", "img-7"]);
+	assert.ok(
+		warningsB.some(
+			(w) =>
+				w.message === "Could not read WeChat image from R2 for model input" &&
+				w.fields?.key === "img-4",
+		),
+	);
+	assert.ok(
+		warningsB.some(
+			(w) =>
+				w.message === "Could not read WeChat image from R2 for model input" &&
+				w.fields?.key === "img-5",
+		),
+	);
+	assert(Array.isArray(resultB));
+	assert.deepEqual(
+		resultB
+			.filter((part): part is { type: "image"; data: string; mimeType: string } => part.type === "image")
+			.map((part) => Buffer.from(part.data, "base64").toString("utf8")),
+		["img-1", "img-6", "img-7"],
+	);
+});
+
+test("produceAnswer overlaps setTyping(true) with modelAnswer and settles typing(true) before deliverPhase setTyping(false)", async () => {
+	let typingTrueResolvedAt: number | null = null;
+	let typingFalseStartedAt: number | null = null;
+	let modelStartedBeforeTypingResolved = false;
+	let failNextTypingTrue = false;
+	let releaseTypingTrue: (() => void) | null = null;
+	const newTypingGate = () =>
+		new Promise<void>((resolve) => {
+			releaseTypingTrue = resolve;
+		});
+	let typingTrueGate = newTypingGate();
+
+	const sentTexts: IlinkTextDelivery[] = [];
+	const sender: IlinkSender = {
+		async sendText(delivery) {
+			sentTexts.push(delivery);
+		},
+		async setTyping(update) {
+			if (update.typing) {
+				await typingTrueGate;
+				if (failNextTypingTrue) {
+					typingTrueResolvedAt = Date.now();
+					throw new IlinkDeliveryError("typing failed", true);
+				}
+				typingTrueResolvedAt = Date.now();
+				return;
+			}
+			typingFalseStartedAt = Date.now();
+		},
+	};
+
+	const imgBytes = Buffer.from("delayed-image-bytes");
+	const mediaStore: IlinkMediaStore = {
+		async put() {},
+		async get() {
+			return {
+				body: imgBytes.buffer.slice(imgBytes.byteOffset, imgBytes.byteOffset + imgBytes.byteLength),
+				contentType: "image/png",
+			};
+		},
+	};
+
+	const faux = fauxProvider({ models: [{ id: "faux-vision", input: ["text", "image"] }] });
+	faux.setResponses([
+		() => {
+			modelStartedBeforeTypingResolved = typingTrueResolvedAt === null;
+			releaseTypingTrue?.();
+			return fauxAssistantMessage("第一轮并发回复");
+		},
+		() => {
+			releaseTypingTrue?.();
+			return fauxAssistantMessage("typing失败也不影响回复");
+		},
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender,
+		media: mediaStore,
+		config: {
+			modelSpec: "faux/faux-vision",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 2,
+		},
+		logger: silentLogger(),
+	});
+
+	try {
+		await runtime.admitUpdates({
+			cursor: "",
+			nextCursor: "c1",
+			messages: [
+				makeMessage({
+					messageId: "overlap-1",
+					text: "测试并发typing",
+					media: [
+						{
+							key: "default/img.png",
+							kind: "image",
+							fileName: null,
+							contentType: "image/png",
+							size: imgBytes.length,
+						},
+					],
+				}),
+			],
+		});
+		await waitUntil(() => typingFalseStartedAt !== null);
+
+		assert.equal(sentTexts.length, 1);
+		assert.equal(sentTexts[0]?.text, "第一轮并发回复");
+		assert.equal(modelStartedBeforeTypingResolved, true);
+		assert(typingTrueResolvedAt !== null && typingFalseStartedAt !== null);
+		assert.ok(
+			typingFalseStartedAt >= typingTrueResolvedAt,
+			"setTyping(false) must not fire before setTyping(true) settles",
+		);
+
+		// Failing setTyping(true) must never fail the turn or block delivery.
+		failNextTypingTrue = true;
+		typingTrueResolvedAt = null;
+		typingFalseStartedAt = null;
+		typingTrueGate = newTypingGate();
+		await runtime.admitUpdates({
+			cursor: "c1",
+			nextCursor: "c2",
+			messages: [makeMessage({ messageId: "overlap-2", text: "typing失败测试" })],
+		});
+		await waitUntil(() => sentTexts.length === 2 && typingFalseStartedAt !== null);
+		assert.equal(sentTexts[1]?.text, "typing失败也不影响回复");
+		assert(typingTrueResolvedAt !== null && typingFalseStartedAt !== null);
+		assert.ok(typingFalseStartedAt >= typingTrueResolvedAt);
+	} finally {
+		await runtime.shutdown();
+	}
+});
+
