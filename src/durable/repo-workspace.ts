@@ -1,12 +1,14 @@
 import {
 	closeSync,
 	constants,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { resolve, sep } from "node:path";
@@ -131,28 +133,105 @@ export function writeCheckoutFile(
 
 /**
  * Safely reads a UTF-8 text file inside `repoDir`, returning `null` if the file
- * does not exist while rejecting any symlink traversal or checkout escape.
+ * does not exist, a parent segment is not a directory, or the target is not a
+ * regular file (e.g. directory or FIFO), while rejecting any symlink traversal
+ * or checkout escape.
  */
 export function readCheckoutTextFile(repoDir: string, path: string): string | null {
 	let absolute: string;
 	try {
 		absolute = resolveCheckoutPath(repoDir, path);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return null;
 		throw error;
 	}
 	let fd: number;
 	try {
-		fd = openSync(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+		fd = openSync(
+			absolute,
+			constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+		);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return null;
 		throw error;
 	}
 	try {
+		if (!fstatSync(fd).isFile()) return null;
 		return readFileSync(fd, "utf8");
 	} finally {
 		closeSync(fd);
 	}
+}
+
+/**
+ * Safely removes a path inside `repoDir`. Rejects any symlinked parent
+ * directories or checkout escapes so deletion cannot reach outside `repoDir`,
+ * while allowing a final-component symbolic link to be unlinked without
+ * touching its target.
+ */
+export function removeCheckoutPath(repoDir: string, path: string): void {
+	if (!isSafeRepositoryPath(path)) {
+		throw new Error(`Unsafe workspace path: ${path}`);
+	}
+	let realRoot: string;
+	try {
+		realRoot = realpathSync(repoDir);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return;
+		throw error;
+	}
+	const rootPrefix = rootPrefixFor(realRoot);
+	const segments = path.split("/");
+	const parentSegments = segments.slice(0, -1);
+
+	let current = realRoot;
+	for (const segment of parentSegments) {
+		current = resolve(current, segment);
+		assertWithinRoot(current, rootPrefix, path);
+
+		let stat;
+		try {
+			stat = lstatSync(current);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") return;
+			throw error;
+		}
+
+		if (stat.isSymbolicLink()) {
+			throw new Error(`Workspace path traverses a symbolic link: ${path}`);
+		}
+		assertWithinRoot(realpathSync(current), rootPrefix, path);
+	}
+
+	const target = resolve(current, segments[segments.length - 1]!);
+	assertWithinRoot(target, rootPrefix, path);
+
+	let targetStat;
+	try {
+		targetStat = lstatSync(target);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return;
+		throw error;
+	}
+
+	if (targetStat.isSymbolicLink()) {
+		try {
+			unlinkSync(target);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				throw error;
+			}
+		}
+		return;
+	}
+
+	assertWithinRoot(realpathSync(target), rootPrefix, path);
+	rmSync(target, { recursive: true, force: true });
 }
 
 export interface RepoWorkspaceOptions {
@@ -200,14 +279,7 @@ export class RepoWorkspace implements WorkArtifactWorkspace {
 	}
 
 	async removePath(path: string): Promise<void> {
-		let absolute: string;
-		try {
-			absolute = resolveCheckoutPath(this.repoDir, path);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-			throw error;
-		}
-		rmSync(absolute, { recursive: true, force: true });
+		removeCheckoutPath(this.repoDir, path);
 	}
 
 	async listChangedPaths(): Promise<string[]> {

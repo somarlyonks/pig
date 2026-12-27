@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Octokit } from "@octokit/rest";
@@ -1452,8 +1453,10 @@ test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dang
 		assert.throws(() => resolveCheckoutPath(repoDir, ".pig/context/pr.json"), /symbolic link/);
 		await assert.rejects(() => workspace.writeFile(".pig/context/pr.json", "OVERWRITE"), /symbolic link/);
 		await assert.rejects(() => workspace.readTextFile(".pig/context/pr.json"), /symbolic link/);
-		await assert.rejects(() => workspace.removePath(".pig/context/pr.json"), /symbolic link/);
 		assert.throws(() => readOptionalText(repoDir, ".pig/context/pr.json"), /symbolic link/);
+		// Removing a final-component symlink unlinks only the link and leaves the outside target untouched.
+		await workspace.removePath(".pig/context/pr.json");
+		assert.equal(existsSync(join(repoDir, ".pig", "context", "pr.json")), false);
 		assert.equal(readFileSync(outsideExistingFile, "utf8"), "DO_NOT_MODIFY");
 
 		// 2. Dangling file symlink pointing outside repoDir.
@@ -1461,8 +1464,9 @@ test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dang
 		assert.throws(() => resolveCheckoutPath(repoDir, ".pig/review.json"), /symbolic link/);
 		await assert.rejects(() => workspace.writeFile(".pig/review.json", "CREATED"), /symbolic link/);
 		await assert.rejects(() => workspace.readTextFile(".pig/review.json"), /symbolic link/);
-		await assert.rejects(() => workspace.removePath(".pig/review.json"), /symbolic link/);
 		assert.throws(() => readOptionalText(repoDir, ".pig/review.json"), /symbolic link/);
+		await workspace.removePath(".pig/review.json");
+		assert.throws(() => lstatSync(join(repoDir, ".pig", "review.json")), { code: "ENOENT" });
 		assert.equal(existsSync(outsideMissingFile), false);
 
 		// 3. Live directory symlink (.pig -> /outside).
@@ -1471,21 +1475,52 @@ test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dang
 		assert.throws(() => resolveCheckoutPath(repoDir, ".pig/context/pr.json"), /symbolic link/);
 		await assert.rejects(() => workspace.writeFile(".pig/context/pr.json", "ESCAPED"), /symbolic link/);
 		await assert.rejects(() => workspace.readTextFile(".pig/secret.txt"), /symbolic link/);
+		// Removing through a symlinked parent directory is still rejected and leaves outside files untouched.
 		await assert.rejects(() => workspace.removePath(".pig/secret.txt"), /symbolic link/);
-		await assert.rejects(() => workspace.removePath(".pig"), /symbolic link/);
 		assert.throws(() => readOptionalText(repoDir, ".pig/secret.txt"), /symbolic link/);
 		assert.equal(readFileSync(outsideExistingFile, "utf8"), "DO_NOT_MODIFY");
 		assert.equal(existsSync(join(outsideDir, "context")), false);
+		// Removing the final-component directory symlink itself unlinks only the symlink, leaving outsideDir intact.
+		await workspace.removePath(".pig");
+		assert.equal(existsSync(join(repoDir, ".pig")), false);
+		assert.equal(readFileSync(outsideExistingFile, "utf8"), "DO_NOT_MODIFY");
 
 		// 4. Dangling directory symlink (.pig -> /outside-missing-dir).
-		rmSync(join(repoDir, ".pig"), { force: true });
 		symlinkSync(outsideMissingDir, join(repoDir, ".pig"));
 		assert.throws(() => resolveCheckoutPath(repoDir, ".pig/context/pr.json"), /symbolic link/);
 		await assert.rejects(() => workspace.writeFile(".pig/context/pr.json", "ESCAPED"), /symbolic link/);
 		await assert.rejects(() => workspace.readTextFile(".pig/review.json"), /symbolic link/);
-		await assert.rejects(() => workspace.removePath(".pig"), /symbolic link/);
+		await assert.rejects(() => workspace.removePath(".pig/review.json"), /symbolic link/);
 		assert.throws(() => readOptionalText(repoDir, ".pig/review.json"), /symbolic link/);
 		assert.equal(existsSync(outsideMissingDir), false);
+		// Removing a dangling final-component directory symlink unlinks only the symlink.
+		await workspace.removePath(".pig");
+		assert.throws(() => lstatSync(join(repoDir, ".pig")), { code: "ENOENT" });
+		assert.equal(existsSync(outsideMissingDir), false);
+
+		// 5. Target is a directory (e.g. PR commits .pig/review.json/x): read returns null without throwing EISDIR.
+		mkdirSync(join(repoDir, ".pig", "review.json"), { recursive: true });
+		writeFileSync(join(repoDir, ".pig", "review.json", "x"), "nested", "utf8");
+		assert.equal(await workspace.readTextFile(".pig/review.json"), null);
+		assert.equal(readOptionalText(repoDir, ".pig/review.json"), null);
+
+		// 6. Parent segment is a regular file (e.g. .pig is a file): read returns null and removePath is a no-op without throwing ENOTDIR.
+		rmSync(join(repoDir, ".pig"), { recursive: true, force: true });
+		writeFileSync(join(repoDir, ".pig"), "not-a-directory", "utf8");
+		assert.equal(await workspace.readTextFile(".pig/review.json"), null);
+		assert.equal(readOptionalText(repoDir, ".pig/review.json"), null);
+		await workspace.removePath(".pig/review.json");
+		assert.equal(readFileSync(join(repoDir, ".pig"), "utf8"), "not-a-directory");
+
+		// 7. Target is a FIFO/named pipe: read returns null without blocking the event loop.
+		if (process.platform !== "win32") {
+			rmSync(join(repoDir, ".pig"), { recursive: true, force: true });
+			mkdirSync(join(repoDir, ".pig"), { recursive: true });
+			const fifoPath = join(repoDir, ".pig", "result.json");
+			execFileSync("mkfifo", [fifoPath]);
+			assert.equal(await workspace.readTextFile(".pig/result.json"), null);
+			assert.equal(readOptionalText(repoDir, ".pig/result.json"), null);
+		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
