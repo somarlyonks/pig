@@ -11,7 +11,7 @@ import {
 import type { Logger } from "../logger.ts";
 import type { JobRequest } from "../jobs/types.ts";
 import type { ModelGatewayConfig } from "./model-gateway.ts";
-import { ModelResolutionError, resolveModel } from "./models.ts";
+import { ModelResolutionError, resolveModel } from "./model-resolution.ts";
 
 /** A mention whose intent has not been resolved yet. */
 export type MentionIntent = Extract<JobRequest, { kind: "intent" }>;
