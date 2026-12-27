@@ -24,7 +24,9 @@ import {
 	IlinkCoalesceSignal,
 	IlinkPeerDoc,
 	IlinkTurnDoc,
+	patchIlinkTurnIndex,
 	turnDocKey,
+	type IlinkTurnIndexEntry,
 	type IlinkTurnMessage,
 	type IlinkTurnValue,
 } from "./docs.ts";
@@ -173,16 +175,50 @@ function agentLabel(
 	return `${ref.provider}/${ref.modelId}|${thinking ?? ""}|${hashText(instructions)}|${extNames}`;
 }
 
+function fallbackTurnIndexEntry(
+	taskId: TaskId,
+	input: IlinkTurnInput,
+	doc: IlinkTurnValue,
+): IlinkTurnIndexEntry {
+	const messages = resolveBatchMessages(input, doc);
+	const combined = combineBatchMessages(messages);
+	return {
+		id: turnDocKey(taskId),
+		peerId: input.peerId,
+		messageId: input.messageId,
+		messageCount: messages.length,
+		text: combined.text.slice(0, 200),
+		status: doc.status,
+		attempt: doc.attempt,
+		chunks: doc.chunks,
+		delivered: doc.delivered,
+		error: doc.error,
+		cacheMetrics: doc.cacheMetrics,
+		receivedAt: input.receivedAt,
+		updatedAt: doc.updatedAt,
+	};
+}
+
 async function commitTurn(
 	runtime: Runtime,
 	context: Context,
-	taskId: TaskId,
+	task: RunningTask<IlinkTurnInput, IlinkTurnCheckpoint, IlinkTurnResult>,
 	update: (doc: IlinkTurnValue) => void,
 ): Promise<void> {
 	await runtime.commit(async (tx) => {
-		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(taskId), null);
+		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
 		update(doc);
 		doc.updatedAt = runtime.now();
+		await patchIlinkTurnIndex(
+			tx,
+			task.id,
+			{
+				chunks: doc.chunks,
+				delivered: doc.delivered,
+				updatedAt: doc.updatedAt,
+			},
+			() => fallbackTurnIndexEntry(task.id, task.input, doc),
+		);
 		return undefined;
 	}, context);
 }
@@ -430,6 +466,12 @@ async function answerPhase(
 			doc.coalesceSeq = seq;
 			sleepUntil = doc.coalesceUntil;
 			doc.updatedAt = nowMs;
+			await patchIlinkTurnIndex(
+				tx,
+				task.id,
+				{ updatedAt: nowMs },
+				() => fallbackTurnIndexEntry(task.id, task.input, doc),
+			);
 			return {
 				status: "sleeping",
 				until: doc.coalesceUntil,
@@ -446,6 +488,12 @@ async function answerPhase(
 		doc.coalesceUntil = null;
 		doc.updatedAt = nowMs;
 		claimedMessages = resolveBatchMessages(task.input, doc);
+		await patchIlinkTurnIndex(
+			tx,
+			task.id,
+			{ status: "answering", attempt: state.attempt, updatedAt: nowMs },
+			() => fallbackTurnIndexEntry(task.id, task.input, doc),
+		);
 		return undefined;
 	}, context);
 	if (sleepUntil !== null) {
@@ -470,6 +518,12 @@ async function answerPhase(
 				const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
 				doc.error = message.slice(0, 2000);
 				doc.updatedAt = runtime.now();
+				await patchIlinkTurnIndex(
+					tx,
+					task.id,
+					{ error: doc.error, updatedAt: doc.updatedAt },
+					() => fallbackTurnIndexEntry(task.id, task.input, doc),
+				);
 				return {
 					status: "sleeping",
 					until: runtime.now() + deps.retryDelayMs(state.attempt),
@@ -492,6 +546,18 @@ async function answerPhase(
 		doc.attempt = 1;
 		doc.error = null;
 		doc.updatedAt = runtime.now();
+		await patchIlinkTurnIndex(
+			tx,
+			task.id,
+			{
+				status: "delivering",
+				attempt: 1,
+				error: null,
+				...(finalAnswer.cacheMetrics ? { cacheMetrics: finalAnswer.cacheMetrics } : {}),
+				updatedAt: doc.updatedAt,
+			},
+			() => fallbackTurnIndexEntry(task.id, task.input, doc),
+		);
 		return { status: "running", checkpoint: { phase: "deliver", attempt: 1 } };
 	}, context);
 }
@@ -519,6 +585,12 @@ async function failDelivery(
 			doc.attempt = attempt + 1;
 			doc.error = message;
 			doc.updatedAt = runtime.now();
+			await patchIlinkTurnIndex(
+				tx,
+				task.id,
+				{ attempt: attempt + 1, error: message, updatedAt: doc.updatedAt },
+				() => fallbackTurnIndexEntry(task.id, task.input, doc),
+			);
 			return {
 				status: "sleeping",
 				until: runtime.now() + deps.retryDelayMs(attempt),
@@ -533,6 +605,12 @@ async function failDelivery(
 		doc.status = "failed";
 		doc.error = message;
 		doc.updatedAt = runtime.now();
+		await patchIlinkTurnIndex(
+			tx,
+			task.id,
+			{ status: "failed", error: message, updatedAt: doc.updatedAt },
+			() => fallbackTurnIndexEntry(task.id, task.input, doc),
+		);
 		return { status: "terminal", outcome: { status: "failed", error: { message } } };
 	}, context);
 	deps.onStateChange?.();
@@ -568,7 +646,7 @@ async function deliverPhase(
 				chunkIndex: index,
 				clientId,
 			});
-			await commitTurn(runtime, context, task.id, (turn) => {
+			await commitTurn(runtime, context, task, (turn) => {
 				turn.delivered = index + 1;
 				turn.chunks = chunks.length;
 			});
@@ -585,6 +663,17 @@ async function deliverPhase(
 		turn.chunks = chunks.length;
 		turn.error = null;
 		turn.updatedAt = runtime.now();
+		await patchIlinkTurnIndex(
+			tx,
+			task.id,
+			{
+				status: "delivered",
+				chunks: chunks.length,
+				error: null,
+				updatedAt: turn.updatedAt,
+			},
+			() => fallbackTurnIndexEntry(task.id, task.input, turn),
+		);
 		return { status: "terminal", outcome: { status: "completed", result: { chunks: chunks.length } } };
 	}, context);
 	deps.onStateChange?.();
@@ -606,6 +695,12 @@ async function abortTurn(
 		doc.coalesceUntil = null;
 		doc.error = "Cancelled";
 		doc.updatedAt = runtime.now();
+		await patchIlinkTurnIndex(
+			tx,
+			task.id,
+			{ status: "cancelled", error: "Cancelled", updatedAt: doc.updatedAt },
+			() => fallbackTurnIndexEntry(task.id, task.input, doc),
+		);
 		return { status: "terminal", outcome: { status: "aborted", reason: "cancelled" } };
 	}, context);
 	deps.onStateChange?.();

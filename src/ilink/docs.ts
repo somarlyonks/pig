@@ -1,5 +1,5 @@
 import type { JsonValue } from "@earendil-works/chord/json";
-import { defineDocFamily, defineSignal } from "@earendil-works/pi-durable";
+import { defineDoc, defineDocFamily, defineSignal, type Tx } from "@earendil-works/pi-durable";
 import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
 import type { IlinkMediaRef } from "./messages.ts";
 
@@ -88,6 +88,31 @@ export interface IlinkTurnValue {
 	updatedAt: number;
 }
 
+export const MAX_ILINK_TURN_INDEX_ENTRIES = 100;
+
+export interface IlinkTurnIndexEntry {
+	[key: string]: JsonValue;
+	id: string;
+	peerId: string;
+	messageId: string;
+	messageCount: number;
+	text: string;
+	status: IlinkTurnStatus;
+	attempt: number;
+	chunks: number;
+	delivered: number;
+	error: string | null;
+	cacheMetrics: PromptCacheMetrics | null;
+	receivedAt: number;
+	updatedAt: number;
+}
+
+export interface IlinkTurnIndexValue {
+	[key: string]: JsonValue;
+	initialized: boolean;
+	entries: IlinkTurnIndexEntry[];
+}
+
 export const ACCOUNT_DOC_KEY = "account";
 
 export function messageDocKey(messageId: string): string {
@@ -166,3 +191,145 @@ export const IlinkTurnDoc = defineDocFamily<IlinkTurnValue, null>({
 	}),
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 50,
 });
+
+export const IlinkTurnIndexDoc = defineDoc<IlinkTurnIndexValue>({
+	kind: "pig.ilink.turn-index",
+	version: 1,
+	scope: "session",
+	initial: () => ({ initialized: false, entries: [] }),
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 50,
+});
+
+function cloneTurnIndexEntry(entry: IlinkTurnIndexEntry): IlinkTurnIndexEntry {
+	return {
+		id: entry.id,
+		peerId: entry.peerId,
+		messageId: entry.messageId,
+		messageCount: entry.messageCount,
+		text: entry.text,
+		status: entry.status,
+		attempt: entry.attempt,
+		chunks: entry.chunks,
+		delivered: entry.delivered,
+		error: entry.error,
+		cacheMetrics: entry.cacheMetrics ? { ...entry.cacheMetrics } : null,
+		receivedAt: entry.receivedAt,
+		updatedAt: entry.updatedAt,
+	};
+}
+
+function compareDescendingTurnId(a: { id: string }, b: { id: string }): number {
+	return Number(b.id) - Number(a.id);
+}
+
+function insertTurnIndexDescending(
+	entries: IlinkTurnIndexEntry[],
+	next: IlinkTurnIndexEntry,
+	maxEntries: number,
+): void {
+	const existingIndex = entries.findIndex((item) => item.id === next.id);
+	if (existingIndex >= 0) {
+		entries[existingIndex] = next;
+		return;
+	}
+	const nextId = Number(next.id);
+	if (entries.length >= maxEntries) {
+		const oldest = entries[entries.length - 1];
+		if (oldest && nextId < Number(oldest.id)) {
+			return;
+		}
+	}
+	let insertAt = entries.findIndex((item) => Number(item.id) < nextId);
+	if (insertAt < 0) insertAt = entries.length;
+	entries.splice(insertAt, 0, next);
+	if (entries.length > maxEntries) {
+		entries.splice(maxEntries);
+	}
+}
+
+export async function upsertIlinkTurnIndex(
+	tx: Tx,
+	entry: IlinkTurnIndexEntry,
+	options?: { markInitialized?: boolean },
+): Promise<void> {
+	const index = await tx.doc(IlinkTurnIndexDoc);
+	if (options?.markInitialized) {
+		index.initialized = true;
+	}
+	insertTurnIndexDescending(index.entries, cloneTurnIndexEntry(entry), MAX_ILINK_TURN_INDEX_ENTRIES);
+}
+
+export interface IlinkTurnIndexPatch {
+	peerId?: string;
+	messageId?: string;
+	messageCount?: number;
+	text?: string;
+	status?: IlinkTurnStatus;
+	attempt?: number;
+	chunks?: number;
+	delivered?: number;
+	error?: string | null;
+	cacheMetrics?: PromptCacheMetrics | null;
+	receivedAt?: number;
+	updatedAt?: number;
+}
+
+export async function patchIlinkTurnIndex(
+	tx: Tx,
+	taskId: number,
+	patch: IlinkTurnIndexPatch,
+	fallback?: () => IlinkTurnIndexEntry,
+): Promise<void> {
+	const index = await tx.doc(IlinkTurnIndexDoc);
+	const id = turnDocKey(taskId);
+	const existing = index.entries.find((item) => item.id === id);
+	if (existing) {
+		if (patch.peerId !== undefined) existing.peerId = patch.peerId;
+		if (patch.messageId !== undefined) existing.messageId = patch.messageId;
+		if (patch.messageCount !== undefined) existing.messageCount = patch.messageCount;
+		if (patch.text !== undefined) existing.text = patch.text;
+		if (patch.status !== undefined) existing.status = patch.status;
+		if (patch.attempt !== undefined) existing.attempt = patch.attempt;
+		if (patch.chunks !== undefined) existing.chunks = patch.chunks;
+		if (patch.delivered !== undefined) existing.delivered = patch.delivered;
+		if (patch.error !== undefined) existing.error = patch.error;
+		if (patch.cacheMetrics !== undefined) {
+			existing.cacheMetrics = patch.cacheMetrics ? { ...patch.cacheMetrics } : null;
+		}
+		if (patch.receivedAt !== undefined) existing.receivedAt = patch.receivedAt;
+		if (patch.updatedAt !== undefined) existing.updatedAt = patch.updatedAt;
+		return;
+	}
+	if (fallback) {
+		insertTurnIndexDescending(
+			index.entries,
+			cloneTurnIndexEntry({ ...fallback(), ...patch, id }),
+			MAX_ILINK_TURN_INDEX_ENTRIES,
+		);
+	}
+}
+
+export async function backfillIlinkTurnIndex(
+	tx: Tx,
+	entries: readonly IlinkTurnIndexEntry[],
+): Promise<IlinkTurnIndexEntry[]> {
+	const index = await tx.doc(IlinkTurnIndexDoc);
+	if (index.initialized) {
+		return index.entries.map(cloneTurnIndexEntry);
+	}
+	const merged = new Map<string, IlinkTurnIndexEntry>();
+	for (const entry of entries) {
+		merged.set(entry.id, cloneTurnIndexEntry(entry));
+	}
+	for (const existing of index.entries) {
+		if (!merged.has(existing.id)) {
+			merged.set(existing.id, cloneTurnIndexEntry(existing));
+		}
+	}
+	const sorted = [...merged.values()]
+		.sort(compareDescendingTurnId)
+		.slice(0, MAX_ILINK_TURN_INDEX_ENTRIES);
+	index.entries = sorted;
+	index.initialized = true;
+	return sorted;
+}

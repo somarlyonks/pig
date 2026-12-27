@@ -44,7 +44,13 @@ import type { Logger } from "../logger.ts";
 import type { RepoConfig } from "../repo-config.ts";
 import { ModelResolutionError, resolveModel } from "./model-resolution.ts";
 import { resolveIntentForJob } from "./intent-step.ts";
-import { JobDoc, RepoDoc, appendEvent, type JobDocValue } from "./docs.ts";
+import {
+	JobDoc,
+	RepoDoc,
+	appendEvent,
+	type JobDocValue,
+	type RepoJobIndexEntry,
+} from "./docs.ts";
 import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
 import { jobTaskNameFor, type CodingHost } from "./coding-host.ts";
 import { createRemoteBriefRunner } from "./remote-brief.ts";
@@ -55,7 +61,12 @@ import {
 	shouldAck,
 	shouldReportFailure,
 } from "./failure.ts";
-import { jobKey, readJobDoc } from "./job-docs.ts";
+import {
+	jobKey,
+	patchRepoJobIndex,
+	readJobDoc,
+	resolvedJobKind,
+} from "./job-docs.ts";
 import { repoKey } from "../repositories.ts";
 import { ProgressComment } from "./progress.ts";
 import {
@@ -501,6 +512,23 @@ async function runHandler(
 	return request.kind === "work" ? runWorkJob(coding) : runReviewJob(coding);
 }
 
+function fallbackIndexEntry(
+	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
+	doc: Pick<JobDocValue, "attempt" | "summary" | "error" | "resolvedIntent">,
+): RepoJobIndexEntry {
+	return {
+		id: jobKey(task.id),
+		kind: resolvedJobKind(task.input, doc.resolvedIntent),
+		origin: task.input.request.origin,
+		status: "queued",
+		attempts: doc.attempt > 0 ? doc.attempt : task.state.checkpoint.attempt,
+		maxAttempts: task.input.maxAttempts,
+		createdAt: task.input.createdAt,
+		summary: doc.summary ?? "",
+		error: doc.error ?? null,
+	};
+}
+
 async function handleFailure(
 	deps: JobTaskDeps,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
@@ -541,6 +569,13 @@ async function handleFailure(
 			doc.attempt = nextAttempt;
 			doc.error = message;
 			doc.updatedAt = runtime.now();
+			await patchRepoJobIndex(
+				tx,
+				input.repo,
+				task.id,
+				{ status: "sleeping", attempts: nextAttempt, error: message },
+				() => fallbackIndexEntry(task, doc),
+			);
 			return {
 				status: "sleeping",
 				until,
@@ -564,6 +599,13 @@ async function handleFailure(
 		doc.status = "failed";
 		doc.error = message;
 		doc.updatedAt = runtime.now();
+		await patchRepoJobIndex(
+			tx,
+			input.repo,
+			task.id,
+			{ status: "failed", error: message },
+			() => fallbackIndexEntry(task, doc),
+		);
 		return {
 			status: "terminal",
 			outcome: { status: "failed", error: { message } },
@@ -595,15 +637,22 @@ async function runPhase(
 	if (state.previousTaskId !== null) {
 		const previous = await runtime.getTask(state.previousTaskId as TaskId, context);
 		if (previous && previous.state.status !== "terminal") {
-			await runtime.commit(
-				() => ({
+			await runtime.commit(async (tx) => {
+				const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+				await patchRepoJobIndex(
+					tx,
+					task.input.repo,
+					task.id,
+					{ status: "waiting" },
+					() => fallbackIndexEntry(task, doc),
+				);
+				return {
 					status: "waiting",
 					on: [state.previousTaskId as TaskId],
 					policy: "allSettled",
 					checkpoint: { ...state, previousTaskId: null },
-				}),
-				context,
-			);
+				};
+			}, context);
 			return;
 		}
 	}
@@ -613,6 +662,13 @@ async function runPhase(
 		doc.status = "running";
 		doc.attempt = state.attempt;
 		doc.updatedAt = runtime.now();
+		await patchRepoJobIndex(
+			tx,
+			task.input.repo,
+			task.id,
+			{ status: "running", attempts: state.attempt },
+			() => fallbackIndexEntry(task, doc),
+		);
 		return undefined;
 	}, context);
 
@@ -675,6 +731,16 @@ async function runPhase(
 						if (previous && previous.state.status !== "terminal") {
 							waited = true;
 							doc.status = "queued";
+							await patchRepoJobIndex(
+								tx,
+								task.input.repo,
+								task.id,
+								{
+									kind: resolvedJobKind(task.input, doc.resolvedIntent),
+									status: "waiting",
+								},
+								() => fallbackIndexEntry(task, doc),
+							);
 							return {
 								status: "waiting",
 								on: [predecessor as TaskId],
@@ -682,6 +748,13 @@ async function runPhase(
 								checkpoint: nextCheckpoint,
 							};
 						}
+						await patchRepoJobIndex(
+							tx,
+							task.input.repo,
+							task.id,
+							{ kind: resolvedJobKind(task.input, doc.resolvedIntent) },
+							() => fallbackIndexEntry(task, doc),
+						);
 						return {
 							status: "running",
 							checkpoint: nextCheckpoint,
@@ -695,6 +768,13 @@ async function runPhase(
 						const doc = await tx.doc(JobDoc, jobKey(task.id), null);
 						doc.resolvedIntent = resolvedNow;
 						doc.updatedAt = runtime.now();
+						await patchRepoJobIndex(
+							tx,
+							task.input.repo,
+							task.id,
+							{ kind: resolvedJobKind(task.input, doc.resolvedIntent) },
+							() => fallbackIndexEntry(task, doc),
+						);
 						return undefined;
 					}, context);
 				}
@@ -711,6 +791,13 @@ async function runPhase(
 					const doc = await tx.doc(JobDoc, jobKey(task.id), null);
 					doc.resolvedIntent = resolvedNow;
 					doc.updatedAt = runtime.now();
+					await patchRepoJobIndex(
+						tx,
+						task.input.repo,
+						task.id,
+						{ kind: resolvedJobKind(task.input, doc.resolvedIntent) },
+						() => fallbackIndexEntry(task, doc),
+					);
 					return undefined;
 				}, context);
 			}
@@ -758,6 +845,13 @@ async function runPhase(
 			doc.summary = outcome.summary;
 			doc.error = null;
 			doc.updatedAt = runtime.now();
+			await patchRepoJobIndex(
+				tx,
+				task.input.repo,
+				task.id,
+				{ status: "succeeded", summary: outcome.summary, error: null },
+				() => fallbackIndexEntry(task, doc),
+			);
 			return {
 				status: "terminal",
 				outcome: { status: "completed", result },
@@ -851,6 +945,13 @@ async function abortPhase(
 		doc.status = "cancelled";
 		doc.error = "Cancelled by request";
 		doc.updatedAt = runtime.now();
+		await patchRepoJobIndex(
+			tx,
+			input.repo,
+			task.id,
+			{ status: "cancelled", error: "Cancelled by request" },
+			() => fallbackIndexEntry(task, doc),
+		);
 		return {
 			status: "terminal",
 			outcome: { status: "aborted", reason: "cancelled" },
