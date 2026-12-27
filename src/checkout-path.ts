@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const MAX_SYMLINK_HOPS = 40;
@@ -210,4 +210,98 @@ export function isSafeReviewWriteTarget(rootDir: string, rawPath: string): boole
 	}
 
 	return true;
+}
+
+/**
+ * Reads a UTF-8 regular file inside `rootDir` without following symlinks at the
+ * target or allowing any path component to escape `realpathSync(rootDir)`.
+ * Returns `null` when the file is missing, is a symlink or non-regular file, or
+ * resolves outside the checkout.
+ */
+export function readCheckoutTextFile(rootDir: string, relativePath: string): string | null {
+	const resolved = resolveCheckoutPath(rootDir, relativePath);
+	if (resolved === null) return null;
+
+	const resolvedRoot = resolve(rootDir);
+	let realRoot: string;
+	try {
+		realRoot = realpathSync(resolvedRoot);
+	} catch {
+		return null;
+	}
+
+	const relPath = isAbsolute(relativePath)
+		? stripRootPrefix(relativePath, realRoot, resolvedRoot)
+		: relativePath;
+	if (relPath === null) return null;
+
+	const directTarget = resolve(realRoot, relPath);
+	if (!isWithinRoot(realRoot, directTarget) || directTarget === realRoot) {
+		return null;
+	}
+
+	let stat;
+	try {
+		stat = lstatSync(directTarget);
+	} catch {
+		return null;
+	}
+	if (stat.isSymbolicLink() || !stat.isFile()) {
+		return null;
+	}
+
+	let realTarget: string;
+	try {
+		realTarget = realpathSync(directTarget);
+	} catch {
+		return null;
+	}
+	if (!isWithinRoot(realRoot, realTarget) || realTarget === realRoot) {
+		return null;
+	}
+
+	try {
+		return readFileSync(realTarget, "utf8");
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Removes any pre-existing `.pig/review.json` and clears symlinked or
+ * non-directory `.pig` / `.pig/context` entries after checking out an untrusted
+ * pull request so pre-committed files or symlinks cannot forge review output or
+ * redirect context writes outside the checkout.
+ */
+export function clearReviewArtifacts(repoDir: string): void {
+	const pigDir = join(repoDir, ".pig");
+	let pigStat;
+	try {
+		pigStat = lstatSync(pigDir);
+	} catch (error) {
+		if (isMissingPathError(error)) return;
+		throw error;
+	}
+	if (pigStat.isSymbolicLink() || !pigStat.isDirectory()) {
+		rmSync(pigDir, { recursive: true, force: true });
+		return;
+	}
+
+	rmSync(join(pigDir, "review.json"), { recursive: true, force: true });
+
+	const contextDir = join(pigDir, "context");
+	let contextStat;
+	try {
+		contextStat = lstatSync(contextDir);
+	} catch (error) {
+		if (isMissingPathError(error)) return;
+		throw error;
+	}
+	if (contextStat.isSymbolicLink() || !contextStat.isDirectory()) {
+		rmSync(contextDir, { recursive: true, force: true });
+		return;
+	}
+
+	rmSync(join(contextDir, "pr.json"), { recursive: true, force: true });
+	rmSync(join(contextDir, "pr.diff"), { recursive: true, force: true });
 }

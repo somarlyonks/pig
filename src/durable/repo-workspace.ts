@@ -1,5 +1,6 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
+import { readCheckoutTextFile } from "../checkout-path.ts";
 import { isSafeRepositoryPath } from "../diff.ts";
 import {
 	commitAll,
@@ -69,13 +70,8 @@ export class RepoWorkspace implements WorkArtifactWorkspace {
 	}
 
 	async readTextFile(path: string): Promise<string | null> {
-		const absolute = resolveCheckoutPath(this.repoDir, path);
-		try {
-			return readFileSync(absolute, "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-			throw error;
-		}
+		resolveCheckoutPath(this.repoDir, path);
+		return readCheckoutTextFile(this.repoDir, path);
 	}
 
 	async removePath(path: string): Promise<void> {

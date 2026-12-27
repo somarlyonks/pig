@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -62,6 +62,7 @@ import {
 	reviewWriteGuard,
 	wrapCheckoutBoundedTool,
 } from "../durable/tools.ts";
+import { clearReviewArtifacts, readCheckoutTextFile } from "../checkout-path.ts";
 export { isPathInsideCheckout } from "../checkout-path.ts";
 import {
 	checkoutFromMirror,
@@ -542,13 +543,8 @@ function ensureProxiedProvider(
 	);
 }
 
-function readOptionalText(filePath: string): string | null {
-	if (!existsSync(filePath)) return null;
-	try {
-		return readFileSync(filePath, "utf8");
-	} catch {
-		return null;
-	}
+function readOptionalText(repoDir: string, relativePath: string): string | null {
+	return readCheckoutTextFile(repoDir, relativePath);
 }
 
 function writeRepoContextFile(repoDir: string, relativePath: string, content: string): void {
@@ -1012,7 +1008,9 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			) {
 				const existingReview =
 					(await this.readSubmittedReview(conversation.id)) ??
-					parseReviewContent(readOptionalText(join(params.cwd, ".pig/review.json")));
+					(params.sandbox
+						? null
+						: parseReviewContent(readOptionalText(params.cwd, ".pig/review.json")));
 				if (existingReview) {
 					const page = await readConversationText(conversation, BACKGROUND_CONTEXT);
 					return {
@@ -1172,6 +1170,8 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				signal: control.controller.signal,
 			});
 
+			clearReviewArtifacts(repoDir);
+
 			const diffText = await diffRange({
 				cwd: mirrorDir,
 				base: brief.baseSha,
@@ -1275,7 +1275,9 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 
 			const review =
 				run.submittedReview ??
-				parseReviewContent(readOptionalText(join(repoDir, ".pig/review.json"))) ??
+				(sandbox
+					? null
+					: parseReviewContent(readOptionalText(repoDir, ".pig/review.json"))) ??
 				parseReviewRecord(extractJsonObject(run.finalText));
 
 			return {
