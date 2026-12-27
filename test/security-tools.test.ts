@@ -1,8 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -27,6 +36,7 @@ import {
 	sliceNameForRoot,
 } from "../src/scopes.ts";
 import { createReviewTools, createWorkTools } from "../src/durable/tools.ts";
+import { isPathInsideCheckout } from "../src/checkout-path.ts";
 
 test("SecretMasker collects env secrets, masks values, and masks secrets split across stream chunks", () => {
 	const collected = collectSecretsFromEnv({
@@ -309,4 +319,271 @@ test("resolveIntent and generateIntentReply pass an AbortSignal to models.comple
 	assert.equal(seenSignals[1]?.aborted, false);
 	controller2.abort();
 	assert.equal(seenSignals[1]?.aborted, true);
+});
+
+async function runToolCallSequence(
+	cwd: string,
+	extension: ReturnType<typeof createReviewTools>,
+	calls: Array<{ name: string; arguments: Record<string, string> }>,
+) {
+	const faux = fauxProvider({ models: [{ id: "faux-sec" }] });
+	faux.setResponses([
+		...calls.map((call) =>
+			fauxAssistantMessage([fauxToolCall(call.name, call.arguments)], {
+				stopReason: "toolUse",
+			}),
+		),
+		fauxAssistantMessage("done"),
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+
+	const registry = createRegistry();
+	registry.install(extension);
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{
+			models,
+			registry,
+			settings: { extensions: [] },
+			env: ({ cwd: envCwd }) => new NodeExecutionEnv({ cwd: envCwd ?? cwd }),
+		},
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const conv = await harness.createConversation(
+			{
+				ownership: { kind: "ownerless" },
+				agent: {
+					model: { provider: faux.provider.id, modelId: "faux-sec" },
+					cwd,
+					extensions: [extension],
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+		const sub = await conv.submit({ type: "input", content: "run tools" }, BACKGROUND_CONTEXT);
+		await sub.wait(BACKGROUND_CONTEXT);
+		const entries = await conv.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT);
+		return entries.items
+			.flatMap((entry) => entry.model ?? [])
+			.filter(
+				(message): message is Extract<typeof message, { role: "toolResult" }> =>
+					message.role === "toolResult",
+			);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+}
+
+test("isPathInsideCheckout rejects empty, null-byte, home, file://, traversal, and symlink escapes", () => {
+	const base = mkdtempSync(join(tmpdir(), "pig-checkout-path-"));
+	try {
+		const repo = join(base, "repo");
+		const outside = join(base, "outside");
+		mkdirSync(join(repo, "src"), { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		writeFileSync(join(repo, "src", "app.ts"), "export const ok = true;\n", "utf8");
+		writeFileSync(join(outside, "secret.txt"), "SECRET\n", "utf8");
+
+		symlinkSync(join(outside, "secret.txt"), join(repo, "existing-link"));
+		symlinkSync(join(outside, "dangling.txt"), join(repo, "dangling-link"));
+		symlinkSync(outside, join(repo, "dir-link"));
+		symlinkSync(join(outside, "missing-dir"), join(repo, "dangling-dir-link"));
+		symlinkSync(join(repo, "loop-b"), join(repo, "loop-a"));
+		symlinkSync(join(repo, "loop-a"), join(repo, "loop-b"));
+
+		assert.equal(isPathInsideCheckout(repo, "src/app.ts"), true);
+		assert.equal(isPathInsideCheckout(repo, ".pig/review.json"), true);
+		assert.equal(isPathInsideCheckout(repo, "src/new/nested.ts"), true);
+		assert.equal(isPathInsideCheckout(repo, "..dotdot-file"), true);
+
+		assert.equal(isPathInsideCheckout(repo, ""), false);
+		assert.equal(isPathInsideCheckout(repo, "src/app.ts\0.txt"), false);
+		assert.equal(isPathInsideCheckout(repo, "~"), false);
+		assert.equal(isPathInsideCheckout(repo, "~/.ssh/id_rsa"), false);
+		assert.equal(isPathInsideCheckout(repo, "~\\secret.txt"), false);
+		assert.equal(isPathInsideCheckout(repo, pathToFileURL(join(outside, "secret.txt")).href), false);
+		assert.equal(
+			isPathInsideCheckout(repo, `FILE://${join(outside, "secret.txt")}`),
+			false,
+		);
+		assert.equal(isPathInsideCheckout(repo, "../outside/secret.txt"), false);
+		assert.equal(isPathInsideCheckout(repo, join(outside, "secret.txt")), false);
+		assert.equal(isPathInsideCheckout(repo, "existing-link"), false);
+		assert.equal(isPathInsideCheckout(repo, "dangling-link"), false);
+		assert.equal(isPathInsideCheckout(repo, "dir-link/new.txt"), false);
+		assert.equal(isPathInsideCheckout(repo, "dangling-dir-link/new.txt"), false);
+		assert.equal(isPathInsideCheckout(repo, "loop-a"), false);
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("createReviewTools blocks read escapes (absolute, ../, ~/, file://, symlink) and allows checkout reads", async () => {
+	const base = mkdtempSync(join(tmpdir(), "pig-review-read-"));
+	try {
+		const repoDir = join(base, "repo");
+		const outsideDir = join(base, "outside");
+		mkdirSync(join(repoDir, "src"), { recursive: true });
+		mkdirSync(outsideDir, { recursive: true });
+
+		writeFileSync(join(repoDir, "src", "app.ts"), "export const inside = 42;\n", "utf8");
+		const outsideReadCanary = join(outsideDir, "canary.txt");
+		writeFileSync(outsideReadCanary, "HOST_CANARY_SECRET_12345\n", "utf8");
+		symlinkSync(outsideReadCanary, join(repoDir, "canary-link.txt"));
+
+		const relEscape = relative(repoDir, outsideReadCanary);
+		const fileUri = pathToFileURL(outsideReadCanary).href;
+		const homeRelative = join(homedir(), ".pig-nonexistent-test-probe");
+		const tildePath = "~/.pig-nonexistent-test-probe";
+		assert.ok(homeRelative.startsWith(homedir()));
+
+		const results = await runToolCallSequence(repoDir, createReviewTools(), [
+			{ name: "read", arguments: { path: outsideReadCanary } },
+			{ name: "read", arguments: { path: relEscape } },
+			{ name: "read", arguments: { path: tildePath } },
+			{ name: "read", arguments: { path: fileUri } },
+			{ name: "read", arguments: { path: "canary-link.txt" } },
+			{ name: "read", arguments: { path: "src/app.ts" } },
+		]);
+
+		assert.equal(results.length, 6);
+		for (let i = 0; i < 5; i += 1) {
+			const res = results[i]!;
+			assert.equal(res.isError, true, `expected read escape #${i} to fail`);
+			assert.ok(!JSON.stringify(res.content).includes("HOST_CANARY_SECRET_12345"));
+		}
+		assert.equal(results[5]!.isError, false);
+		assert.ok(JSON.stringify(results[5]!.content).includes("export const inside = 42;"));
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("createReviewTools blocks write to symlinked .pig or .pig/review.json (existing and dangling) and allows regular target", async () => {
+	const base = mkdtempSync(join(tmpdir(), "pig-review-write-"));
+	try {
+		const outsideDir = join(base, "outside");
+		mkdirSync(outsideDir, { recursive: true });
+
+		// Case 1: .pig/review.json is a symlink to an existing outside file.
+		const repoExisting = join(base, "repo-existing");
+		mkdirSync(join(repoExisting, ".pig"), { recursive: true });
+		const outsideExistingTarget = join(outsideDir, "existing.txt");
+		writeFileSync(outsideExistingTarget, "ORIGINAL_CONTENT", "utf8");
+		symlinkSync(outsideExistingTarget, join(repoExisting, ".pig", "review.json"));
+
+		const resExisting = await runToolCallSequence(repoExisting, createReviewTools(), [
+			{ name: "write", arguments: { path: ".pig/review.json", content: "MARKER" } },
+		]);
+		assert.equal(resExisting[0]?.isError, true);
+		assert.equal(readFileSync(outsideExistingTarget, "utf8"), "ORIGINAL_CONTENT");
+
+		// Case 2: .pig/review.json is a dangling symlink pointing outside cwd.
+		const repoDangling = join(base, "repo-dangling");
+		mkdirSync(join(repoDangling, ".pig"), { recursive: true });
+		const outsideDanglingTarget = join(outsideDir, "dangling.txt");
+		symlinkSync(outsideDanglingTarget, join(repoDangling, ".pig", "review.json"));
+
+		const resDangling = await runToolCallSequence(repoDangling, createReviewTools(), [
+			{ name: "write", arguments: { path: ".pig/review.json", content: "MARKER" } },
+		]);
+		assert.equal(resDangling[0]?.isError, true);
+		assert.equal(existsSync(outsideDanglingTarget), false);
+
+		// Case 3: .pig itself is a symlink to an outside directory.
+		const repoPigDirLink = join(base, "repo-pig-dir-link");
+		mkdirSync(repoPigDirLink, { recursive: true });
+		const outsidePigDir = join(outsideDir, "pig-target");
+		mkdirSync(outsidePigDir, { recursive: true });
+		symlinkSync(outsidePigDir, join(repoPigDirLink, ".pig"));
+
+		const resPigDir = await runToolCallSequence(repoPigDirLink, createReviewTools(), [
+			{ name: "write", arguments: { path: ".pig/review.json", content: "MARKER" } },
+		]);
+		assert.equal(resPigDir[0]?.isError, true);
+		assert.equal(existsSync(join(outsidePigDir, "review.json")), false);
+
+		// Case 4: .pig itself is a dangling symlink pointing outside cwd.
+		const repoPigDirDangling = join(base, "repo-pig-dir-dangling");
+		mkdirSync(repoPigDirDangling, { recursive: true });
+		const outsideMissingPigDir = join(outsideDir, "missing-pig-target");
+		symlinkSync(outsideMissingPigDir, join(repoPigDirDangling, ".pig"));
+
+		const resPigDirDangling = await runToolCallSequence(repoPigDirDangling, createReviewTools(), [
+			{ name: "write", arguments: { path: ".pig/review.json", content: "MARKER" } },
+		]);
+		assert.equal(resPigDirDangling[0]?.isError, true);
+		assert.equal(existsSync(join(outsideMissingPigDir, "review.json")), false);
+
+		// Case 5: Legitimate .pig/review.json write succeeds when no symlinks are involved.
+		const repoLegit = join(base, "repo-legit");
+		mkdirSync(repoLegit, { recursive: true });
+		const resLegit = await runToolCallSequence(repoLegit, createReviewTools(), [
+			{ name: "write", arguments: { path: ".pig/review.json", content: '{"summary":"ok"}' } },
+		]);
+		assert.equal(resLegit[0]?.isError, false);
+		assert.equal(readFileSync(join(repoLegit, ".pig", "review.json"), "utf8"), '{"summary":"ok"}');
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("createWorkTools blocks read, write, and edit outside cwd while allowing in-checkout operations", async () => {
+	const base = mkdtempSync(join(tmpdir(), "pig-work-containment-"));
+	try {
+		const repoDir = join(base, "repo");
+		const outsideDir = join(base, "outside");
+		mkdirSync(join(repoDir, "src"), { recursive: true });
+		mkdirSync(outsideDir, { recursive: true });
+
+		writeFileSync(join(repoDir, "src", "app.ts"), "export const value = 1;\n", "utf8");
+		const outsideTarget = join(outsideDir, "target.txt");
+		writeFileSync(outsideTarget, "OUTSIDE_ORIGINAL", "utf8");
+		const outsideNew = join(outsideDir, "new.txt");
+		symlinkSync(outsideTarget, join(repoDir, "outside-link.txt"));
+		symlinkSync(outsideNew, join(repoDir, "outside-dangling.txt"));
+
+		const relOutside = relative(repoDir, outsideTarget);
+		const results = await runToolCallSequence(repoDir, createWorkTools(), [
+			// Blocked escapes: read, write, edit
+			{ name: "read", arguments: { path: outsideTarget } },
+			{ name: "read", arguments: { path: relOutside } },
+			{ name: "read", arguments: { path: "outside-link.txt" } },
+			{ name: "write", arguments: { path: outsideTarget, content: "MARKER" } },
+			{ name: "write", arguments: { path: "outside-dangling.txt", content: "MARKER" } },
+			{
+				name: "edit",
+				arguments: { path: outsideTarget, oldText: "OUTSIDE_ORIGINAL", newText: "HACKED" },
+			},
+			{
+				name: "edit",
+				arguments: { path: "outside-link.txt", oldText: "OUTSIDE_ORIGINAL", newText: "HACKED" },
+			},
+			// Allowed in-checkout operations: read, write, edit
+			{ name: "read", arguments: { path: "src/app.ts" } },
+			{ name: "write", arguments: { path: "src/created.ts", content: "export const created = true;\n" } },
+			{
+				name: "edit",
+				arguments: { path: "src/app.ts", oldText: "value = 1", newText: "value = 2" },
+			},
+		]);
+
+		assert.equal(results.length, 10);
+		for (let i = 0; i < 7; i += 1) {
+			assert.equal(results[i]!.isError, true, `expected work escape #${i} to fail`);
+			assert.ok(!JSON.stringify(results[i]!.content).includes("OUTSIDE_ORIGINAL"));
+		}
+		assert.equal(readFileSync(outsideTarget, "utf8"), "OUTSIDE_ORIGINAL");
+		assert.equal(existsSync(outsideNew), false);
+
+		assert.equal(results[7]!.isError, false);
+		assert.equal(results[8]!.isError, false);
+		assert.equal(results[9]!.isError, false);
+		assert.equal(readFileSync(join(repoDir, "src", "created.ts"), "utf8"), "export const created = true;\n");
+		assert.equal(readFileSync(join(repoDir, "src", "app.ts"), "utf8"), "export const value = 2;\n");
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
 });

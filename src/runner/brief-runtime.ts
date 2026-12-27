@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Api, ApiKeyAuth, Model, Provider } from "@earendil-works/pi-ai";
@@ -17,7 +17,6 @@ import {
 	type ConversationId,
 	type Extension,
 	type Storage,
-	type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -61,7 +60,9 @@ import {
 	createGrepTool,
 	createWorkTools,
 	reviewWriteGuard,
+	wrapCheckoutBoundedTool,
 } from "../durable/tools.ts";
+export { isPathInsideCheckout } from "../checkout-path.ts";
 import {
 	checkoutFromMirror,
 	diffRange,
@@ -357,68 +358,6 @@ function createGitDiffTool(): ReturnType<typeof defineTool> {
 			}
 		},
 	});
-}
-
-/**
- * Verifies that `rawPath` resolves strictly inside `rootDir` after resolving
- * symlinks on the nearest existing ancestor, preventing absolute-path or
- * symlink escapes outside the brief's isolated checkout.
- */
-export function isPathInsideCheckout(rootDir: string, rawPath: string): boolean {
-	if (!rawPath || rawPath.includes("\0")) return false;
-	let realRoot: string;
-	try {
-		realRoot = realpathSync(rootDir);
-	} catch {
-		realRoot = resolve(rootDir);
-	}
-	const resolvedTarget = resolve(realRoot, rawPath);
-	// Walk up until we find an existing ancestor so symlinked parents are resolved
-	// even when writing a brand-new file.
-	let probe = resolvedTarget;
-	const trailingSegments: string[] = [];
-	while (!existsSync(probe)) {
-		const parent = dirname(probe);
-		if (parent === probe) return false;
-		trailingSegments.unshift(probe.slice(parent.length).replace(/^[/\\]+/, ""));
-		probe = parent;
-	}
-	let realProbe: string;
-	try {
-		realProbe = realpathSync(probe);
-	} catch {
-		return false;
-	}
-	const finalPath =
-		trailingSegments.length > 0 ? join(realProbe, ...trailingSegments) : realProbe;
-	const rel = relative(realRoot, finalPath);
-	return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/") && !rel.startsWith("\\"));
-}
-
-function wrapCheckoutBoundedTool<T extends ToolRegistration>(tool: T): T {
-	return defineTool({
-		...tool,
-		execute: async (args, api, context) => {
-			const agent = await api.agent(context);
-			const cwd = agent.cwd;
-			const candidate =
-				typeof (args as Record<string, unknown>)["path"] === "string"
-					? String((args as Record<string, unknown>)["path"])
-					: "";
-			if (!cwd || !isPathInsideCheckout(cwd, candidate)) {
-				return {
-					output: [
-						{
-							type: "text" as const,
-							text: `Access denied: path "${candidate}" resolves outside the brief checkout.`,
-						},
-					],
-					isError: true,
-				};
-			}
-			return tool.execute(args as never, api as never, context);
-		},
-	}) as T;
 }
 
 function createRunnerReviewTools(

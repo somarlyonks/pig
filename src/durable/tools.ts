@@ -1,4 +1,5 @@
 import {
+	AgentDoc,
 	defineExtension,
 	defineTool,
 	hook,
@@ -12,6 +13,7 @@ import {
 	createReadTool,
 	createWriteTool,
 } from "@earendil-works/pi-durable/tools";
+import { isPathInsideCheckout, isSafeReviewWriteTarget } from "../checkout-path.ts";
 import { errorMessage } from "../error-text.ts";
 
 export { buildShellEnvironment } from "../shell-env.ts";
@@ -51,6 +53,27 @@ function textResult(text: string, isError = false) {
 		output: [{ type: "text" as const, text }],
 		...(isError ? { isError: true } : {}),
 	};
+}
+
+export function wrapCheckoutBoundedTool<T extends ToolRegistration>(tool: T): T {
+	return defineTool({
+		...tool,
+		execute: async (args, api, context) => {
+			const agent = await api.agent(context);
+			const cwd = agent.cwd;
+			const candidate =
+				typeof (args as Record<string, unknown>)["path"] === "string"
+					? String((args as Record<string, unknown>)["path"])
+					: "";
+			if (!cwd || !isPathInsideCheckout(cwd, candidate)) {
+				return textResult(
+					`Access denied: path "${candidate}" resolves outside the checkout.`,
+					true,
+				);
+			}
+			return tool.execute(args as never, api as never, context);
+		},
+	}) as T;
 }
 
 function wrapStreamingMask<T extends ToolRegistration>(tool: T, masker?: SecretMasker | null): T {
@@ -184,11 +207,11 @@ export function createWorkTools(
 	return defineExtension({
 		name: "pig.work-tools",
 		tools: [
-			createReadTool(),
+			wrapCheckoutBoundedTool(createReadTool()),
 			createGrepTool(),
 			createFindTool(),
-			createWriteTool(),
-			createEditTool(),
+			wrapCheckoutBoundedTool(createWriteTool()),
+			wrapCheckoutBoundedTool(createEditTool()),
 			bash,
 			...(webTools ? createWebTools(webTools) : []),
 		],
@@ -215,7 +238,7 @@ export function isAllowedReviewWritePath(path: string): boolean {
 }
 
 export const reviewWriteGuard = hook(ToolTask, {
-	beforeTool: (call) => {
+	beforeTool: async (call, api, context) => {
 		if (call.name !== "write") {
 			return undefined;
 		}
@@ -223,6 +246,13 @@ export const reviewWriteGuard = hook(ToolTask, {
 		if (typeof path !== "string" || !isAllowedReviewWritePath(path)) {
 			return {
 				block: "Review jobs may only write .pig/review.json.",
+			};
+		}
+		const agent = await api.snapshot(AgentDoc, api.conversationId, context);
+		const cwd = agent?.cwd;
+		if (!cwd || !isSafeReviewWriteTarget(cwd, path)) {
+			return {
+				block: "Review jobs may only write .pig/review.json inside the checkout without symlinks.",
 			};
 		}
 		return undefined;
@@ -236,10 +266,10 @@ export function createReviewTools(
 	return defineExtension({
 		name: "pig.review-tools",
 		tools: [
-			createReadTool(),
+			wrapCheckoutBoundedTool(createReadTool()),
 			createGrepTool(),
 			createFindTool(),
-			createWriteTool(),
+			wrapCheckoutBoundedTool(createWriteTool()),
 			...(webTools ? createWebTools(webTools) : []),
 		],
 		hooks: secrets ? [reviewWriteGuard, createSecretMaskingHook(secrets)] : [reviewWriteGuard],
