@@ -40,6 +40,7 @@ import {
 } from "../durable/conversation-run.ts";
 import { harnessSettings } from "../durable/harness-policy.ts";
 import {
+	isCheckoutPathError,
 	readCheckoutTextFile,
 	removeCheckoutPath,
 	RepoWorkspace,
@@ -1173,7 +1174,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				signal: control.controller.signal,
 			});
 
-			removeCheckoutPath(repoDir, ".pig/review.json");
+			await removeCheckoutPath(repoDir, ".pig/review.json");
 
 			const diffText = await diffRange({
 				cwd: mirrorDir,
@@ -1302,7 +1303,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				...reviewBriefResult(brief.briefId),
 				status: "failed",
 				error: errorMessage(error),
-				retryable: true,
+				retryable: !isCheckoutPathError(error),
 			};
 		} finally {
 			if (control.sandbox) {

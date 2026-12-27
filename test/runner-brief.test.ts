@@ -18,6 +18,7 @@ import { LocalBriefRunner } from "../src/durable/local-brief.ts";
 import { LocalJobWorkspace } from "../src/durable/local-workspace.ts";
 import { RepoWorkspace, resolveCheckoutPath } from "../src/durable/repo-workspace.ts";
 import { briefIdFor } from "../src/jobs/brief.ts";
+import { PermanentJobError } from "../src/jobs/errors.ts";
 import { handleRunnerModelProxy } from "../src/cloudflare/model-proxy.ts";
 import {
 	OutboundRunnerClient,
@@ -1850,7 +1851,7 @@ test("RunnerBriefRuntime ignores pre-committed .pig/review.json and symlinked .p
 		assert.equal(symlinkFileRes.review?.summary, "Real agent review ignoring host symlink.");
 		assert.equal(existsSync(hostCanary), true);
 
-		// 3. Committed .pig symlink pointing outside the checkout must be rejected before writing .pig/context/pr.json.
+		// 3. Committed .pig symlink pointing outside the checkout must be rejected (non-retryable) before writing .pig/context/pr.json.
 		const symlinkDirRepo = await createPrRepo("symlink-dir", (workDir) => {
 			symlinkSync(outsidePigDir, join(workDir, ".pig"));
 		});
@@ -1859,10 +1860,11 @@ test("RunnerBriefRuntime ignores pre-committed .pig/review.json and symlinked .p
 		);
 		assert.equal(symlinkDirRes.kind, "review");
 		assert.equal(symlinkDirRes.status, "failed");
+		assert.equal(symlinkDirRes.retryable, false);
 		assert.match(symlinkDirRes.error ?? "", /symbolic link/);
 		assert.equal(existsSync(join(outsidePigDir, "context", "pr.json")), false);
 
-		// 4. Committed regular file named .pig must be rejected before creating .pig/context/.
+		// 4. Committed regular file named .pig must be rejected (non-retryable) before creating .pig/context/.
 		const regularPigFileRepo = await createPrRepo("regular-pig-file", (workDir) => {
 			writeFileSync(join(workDir, ".pig"), "not a directory\n");
 		});
@@ -1871,6 +1873,7 @@ test("RunnerBriefRuntime ignores pre-committed .pig/review.json and symlinked .p
 		);
 		assert.equal(regularPigRes.kind, "review");
 		assert.equal(regularPigRes.status, "failed");
+		assert.equal(regularPigRes.retryable, false);
 		assert.match(regularPigRes.error ?? "", /not a directory/);
 	} finally {
 		await runtime.close();
@@ -2207,6 +2210,32 @@ test("LocalBriefRunner clears pre-committed/stale .pig/review.json and RepoWorks
 		rmSync(join(workspace.repoDir, ".pig"), { recursive: true, force: true });
 		symlinkSync(outsideDir, join(workspace.repoDir, ".pig"));
 		await assert.rejects(() => repoWs.readTextFile(".pig/review.json"), /symbolic link/);
+
+		// LocalBriefRunner.runReviewBrief marks symlink checkout-path errors non-retryable.
+		const symlinkRunRes = await runner.runReviewBrief(briefReq, controller.signal);
+		assert.equal(symlinkRunRes.status, "failed");
+		assert.equal(symlinkRunRes.retryable, false);
+		assert.match(symlinkRunRes.error ?? "", /symbolic link/);
+
+		// LocalBriefRunner.prepareReview converts deterministic checkout-path errors into PermanentJobError.
+		await assert.rejects(
+			() =>
+				runner.prepareReview({
+					prNumber: 42,
+					baseRef: "main",
+					baseSha,
+					headRef: "feat/forged-local",
+					headSha,
+					title: "Forged local PR",
+					body: "",
+					author: "mallory",
+					focus: null,
+					inlineContext: null,
+					changedFiles: [{ filename: "a.ts", status: "modified", additions: 1, deletions: 1 }],
+				}),
+			(err: unknown) =>
+				err instanceof PermanentJobError && err.retryable === false && /symbolic link/.test(err.message),
+		);
 
 		assert.equal(await repoWs.readTextFile("a.ts"), "export const a = 2;\n");
 	} finally {
