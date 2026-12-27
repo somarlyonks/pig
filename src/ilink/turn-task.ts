@@ -267,19 +267,40 @@ function bytesToBase64(buffer: ArrayBuffer): string {
 	return btoa(binary);
 }
 
-async function buildUserInput(
-	deps: IlinkTurnDeps,
+export async function buildUserInput(
+	deps: Pick<IlinkTurnDeps, "media" | "logger">,
 	batch: CombinedBatchInput,
 	supportsImage: boolean,
 ): Promise<UserInput> {
 	if (!supportsImage || !deps.media || batch.media.length === 0) {
 		return batch.text;
 	}
+	const mediaStore = deps.media;
+	const imageRefs = batch.media.filter((ref) => ref.kind === "image");
+	if (imageRefs.length === 0) {
+		return batch.text;
+	}
 	const images: ImageContent[] = [];
-	for (const ref of batch.media) {
-		if (ref.kind !== "image" || images.length >= MAX_INLINE_IMAGES) continue;
-		try {
-			const object = await deps.media.get(ref.key);
+	let cursor = 0;
+	while (images.length < MAX_INLINE_IMAGES && cursor < imageRefs.length) {
+		const needed = MAX_INLINE_IMAGES - images.length;
+		const candidates = imageRefs.slice(cursor, cursor + needed);
+		cursor += candidates.length;
+		const results = await Promise.allSettled(
+			candidates.map((ref) => Promise.resolve().then(() => mediaStore.get(ref.key))),
+		);
+		for (let index = 0; index < candidates.length; index += 1) {
+			const ref = candidates[index];
+			const result = results[index];
+			if (!ref || !result) continue;
+			if (result.status === "rejected") {
+				deps.logger.warn("Could not read WeChat image from R2 for model input", {
+					key: ref.key,
+					error: errorMessage(result.reason),
+				});
+				continue;
+			}
+			const object = result.value;
 			if (!object || object.body.byteLength === 0 || object.body.byteLength > MAX_INLINE_IMAGE_BYTES) {
 				continue;
 			}
@@ -287,11 +308,6 @@ async function buildUserInput(
 				type: "image",
 				data: bytesToBase64(object.body),
 				mimeType: object.contentType || ref.contentType || "image/jpeg",
-			});
-		} catch (error) {
-			deps.logger.warn("Could not read WeChat image from R2 for model input", {
-				key: ref.key,
-				error: errorMessage(error),
 			});
 		}
 	}
@@ -388,8 +404,12 @@ async function produceAnswer(
 		return { text: "好的，已开始新的对话。" };
 	}
 	const peer = await deps.harness().snapshot(IlinkPeerDoc, task.input.peerId, context);
-	await setTyping(deps, task.input.peerId, peer?.contextToken ?? null, true);
-	return modelAnswer(deps, task, batch, runtime, context);
+	const typingPromise = setTyping(deps, task.input.peerId, peer?.contextToken ?? null, true);
+	try {
+		return await modelAnswer(deps, task, batch, runtime, context);
+	} finally {
+		await typingPromise;
+	}
 }
 
 async function answerPhase(
