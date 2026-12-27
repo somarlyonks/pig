@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Api, ApiKeyAuth, Model, Provider } from "@earendil-works/pi-ai";
@@ -38,7 +39,11 @@ import {
 	runConversationTurn,
 } from "../durable/conversation-run.ts";
 import { harnessSettings } from "../durable/harness-policy.ts";
-import { RepoWorkspace } from "../durable/repo-workspace.ts";
+import {
+	readCheckoutTextFile,
+	RepoWorkspace,
+	writeCheckoutFile,
+} from "../durable/repo-workspace.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
 import { wrapModelsWithCacheRetention } from "../durable/prompt-cache.ts";
 import {
@@ -542,19 +547,12 @@ function ensureProxiedProvider(
 	);
 }
 
-function readOptionalText(filePath: string): string | null {
-	if (!existsSync(filePath)) return null;
-	try {
-		return readFileSync(filePath, "utf8");
-	} catch {
-		return null;
-	}
+export function readOptionalText(repoDir: string, relativePath: string): string | null {
+	return readCheckoutTextFile(repoDir, relativePath);
 }
 
 function writeRepoContextFile(repoDir: string, relativePath: string, content: string): void {
-	const target = join(repoDir, relativePath);
-	mkdirSync(dirname(target), { recursive: true });
-	writeFileSync(target, content, "utf8");
+	writeCheckoutFile(repoDir, relativePath, content);
 }
 
 interface ActiveBriefControl {
@@ -1012,7 +1010,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			) {
 				const existingReview =
 					(await this.readSubmittedReview(conversation.id)) ??
-					parseReviewContent(readOptionalText(join(params.cwd, ".pig/review.json")));
+					parseReviewContent(readOptionalText(params.cwd, ".pig/review.json"));
 				if (existingReview) {
 					const page = await readConversationText(conversation, BACKGROUND_CONTEXT);
 					return {
@@ -1148,7 +1146,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		const prHeadRef = `refs/pull/${brief.prNumber}/head`;
 
 		try {
-			rmSync(repoDir, { recursive: true, force: true });
+			await rm(repoDir, { recursive: true, force: true });
 			mkdirSync(briefDir, { recursive: true });
 
 			await withGitAskpass(async (askpassPath) => {
@@ -1274,7 +1272,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 
 			const review =
 				run.submittedReview ??
-				parseReviewContent(readOptionalText(join(repoDir, ".pig/review.json"))) ??
+				parseReviewContent(readOptionalText(repoDir, ".pig/review.json")) ??
 				parseReviewRecord(extractJsonObject(run.finalText));
 
 			return {
@@ -1304,7 +1302,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				control.sandbox = null;
 			}
 			try {
-				rmSync(briefDir, { recursive: true, force: true });
+				await rm(briefDir, { recursive: true, force: true });
 			} catch {
 				// Best-effort cleanup: never discard a finished review result on EBUSY/EPERM.
 			}
@@ -1330,7 +1328,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		let baseSha = "";
 
 		try {
-			rmSync(repoDir, { recursive: true, force: true });
+			await rm(repoDir, { recursive: true, force: true });
 			mkdirSync(briefDir, { recursive: true });
 
 			await withGitAskpass(async (askpassPath) => {
@@ -1431,7 +1429,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				control.sandbox = null;
 			}
 			try {
-				rmSync(briefDir, { recursive: true, force: true });
+				await rm(briefDir, { recursive: true, force: true });
 			} catch {
 				// Best-effort cleanup: never discard an already-pushed work result on EBUSY/EPERM.
 			}

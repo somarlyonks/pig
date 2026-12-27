@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Octokit } from "@octokit/rest";
@@ -40,7 +41,11 @@ import type { ReviewJobRequest, WorkJobRequest } from "../src/jobs/types.ts";
 import type { Logger } from "../src/logger.ts";
 import { defaultRepoConfig } from "../src/repo-config.ts";
 import { SecretMasker } from "../src/secrets.ts";
-import { isPathInsideCheckout, RunnerBriefRuntime } from "../src/runner/brief-runtime.ts";
+import { isPathInsideCheckout, readOptionalText, RunnerBriefRuntime } from "../src/runner/brief-runtime.ts";
+import { RepoWorkspace, resolveCheckoutPath } from "../src/durable/repo-workspace.ts";
+import { LocalJobWorkspace } from "../src/durable/local-workspace.ts";
+import type { AppConfig } from "../src/config.ts";
+import type { TaskId } from "@earendil-works/pi-durable";
 import {
 	buildAppleContainerStartArgs,
 	extractSandboxOwnerPid,
@@ -1404,6 +1409,310 @@ test("RunnerBriefRuntime enforces the maxConcurrentBriefs cap", async () => {
 		await runtime.close();
 		rmSync(repo.root, { recursive: true, force: true });
 		rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
+
+test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dangling, and directory symlinks", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-symlink-workspace-"));
+	const repoDir = join(root, "repo");
+	const outsideDir = join(root, "outside");
+	const outsideExistingFile = join(outsideDir, "secret.txt");
+	const outsideMissingFile = join(outsideDir, "canary.txt");
+	const outsideMissingDir = join(root, "outside-missing-dir");
+	mkdirSync(repoDir, { recursive: true });
+	mkdirSync(outsideDir, { recursive: true });
+	writeFileSync(outsideExistingFile, "DO_NOT_MODIFY", "utf8");
+
+	const workspace = new RepoWorkspace({
+		repoDir,
+		fullName: "acme/app",
+		remoteUrl: "https://example.invalid/acme/app.git",
+		signal: new AbortController().signal,
+		getGitToken: async () => "token",
+	});
+
+	try {
+		// Normal .pig paths work end-to-end.
+		await workspace.writeFile(".pig/context/pr.json", '{"number":42}');
+		await workspace.writeFile(".pig/context/pr.diff", "diff --git a/a.ts b/a.ts\n");
+		await workspace.writeFile(".pig/review.json", '{"summary":"ok","verdict":"approve","findings":[]}');
+		await workspace.writeFile(".pig/result.json", '{"title":"ok","summary":"ok"}');
+
+		assert.equal(await workspace.readTextFile(".pig/context/pr.json"), '{"number":42}');
+		assert.equal(readOptionalText(repoDir, ".pig/review.json"), '{"summary":"ok","verdict":"approve","findings":[]}');
+		assert.equal(await workspace.readTextFile(".pig/missing.json"), null);
+		assert.equal(readOptionalText(repoDir, ".pig/missing.json"), null);
+
+		await workspace.removePath(".pig/context/pr.diff");
+		assert.equal(existsSync(join(repoDir, ".pig", "context", "pr.diff")), false);
+		await workspace.removePath(".pig/nonexistent");
+		await workspace.removePath(".pig");
+		assert.equal(existsSync(join(repoDir, ".pig")), false);
+
+		// Lexical path traversal rejected.
+		assert.throws(() => resolveCheckoutPath(repoDir, "../outside/secret.txt"), /Unsafe workspace path/);
+		assert.throws(() => resolveCheckoutPath(repoDir, "/etc/passwd"), /Unsafe workspace path/);
+
+		// 1. Live file symlink pointing outside repoDir.
+		mkdirSync(join(repoDir, ".pig", "context"), { recursive: true });
+		symlinkSync(outsideExistingFile, join(repoDir, ".pig", "context", "pr.json"));
+		assert.throws(() => resolveCheckoutPath(repoDir, ".pig/context/pr.json"), /symbolic link/);
+		await assert.rejects(() => workspace.writeFile(".pig/context/pr.json", "OVERWRITE"), /symbolic link/);
+		await assert.rejects(() => workspace.readTextFile(".pig/context/pr.json"), /symbolic link/);
+		assert.throws(() => readOptionalText(repoDir, ".pig/context/pr.json"), /symbolic link/);
+		// Removing a final-component symlink unlinks only the link and leaves the outside target untouched.
+		await workspace.removePath(".pig/context/pr.json");
+		assert.equal(existsSync(join(repoDir, ".pig", "context", "pr.json")), false);
+		assert.equal(readFileSync(outsideExistingFile, "utf8"), "DO_NOT_MODIFY");
+
+		// 2. Dangling file symlink pointing outside repoDir.
+		symlinkSync(outsideMissingFile, join(repoDir, ".pig", "review.json"));
+		assert.throws(() => resolveCheckoutPath(repoDir, ".pig/review.json"), /symbolic link/);
+		await assert.rejects(() => workspace.writeFile(".pig/review.json", "CREATED"), /symbolic link/);
+		await assert.rejects(() => workspace.readTextFile(".pig/review.json"), /symbolic link/);
+		assert.throws(() => readOptionalText(repoDir, ".pig/review.json"), /symbolic link/);
+		await workspace.removePath(".pig/review.json");
+		assert.throws(() => lstatSync(join(repoDir, ".pig", "review.json")), { code: "ENOENT" });
+		assert.equal(existsSync(outsideMissingFile), false);
+
+		// 3. Live directory symlink (.pig -> /outside).
+		rmSync(join(repoDir, ".pig"), { recursive: true, force: true });
+		symlinkSync(outsideDir, join(repoDir, ".pig"));
+		assert.throws(() => resolveCheckoutPath(repoDir, ".pig/context/pr.json"), /symbolic link/);
+		await assert.rejects(() => workspace.writeFile(".pig/context/pr.json", "ESCAPED"), /symbolic link/);
+		await assert.rejects(() => workspace.readTextFile(".pig/secret.txt"), /symbolic link/);
+		// Removing through a symlinked parent directory is still rejected and leaves outside files untouched.
+		await assert.rejects(() => workspace.removePath(".pig/secret.txt"), /symbolic link/);
+		assert.throws(() => readOptionalText(repoDir, ".pig/secret.txt"), /symbolic link/);
+		assert.equal(readFileSync(outsideExistingFile, "utf8"), "DO_NOT_MODIFY");
+		assert.equal(existsSync(join(outsideDir, "context")), false);
+		// Removing the final-component directory symlink itself unlinks only the symlink, leaving outsideDir intact.
+		await workspace.removePath(".pig");
+		assert.equal(existsSync(join(repoDir, ".pig")), false);
+		assert.equal(readFileSync(outsideExistingFile, "utf8"), "DO_NOT_MODIFY");
+
+		// 4. Dangling directory symlink (.pig -> /outside-missing-dir).
+		symlinkSync(outsideMissingDir, join(repoDir, ".pig"));
+		assert.throws(() => resolveCheckoutPath(repoDir, ".pig/context/pr.json"), /symbolic link/);
+		await assert.rejects(() => workspace.writeFile(".pig/context/pr.json", "ESCAPED"), /symbolic link/);
+		await assert.rejects(() => workspace.readTextFile(".pig/review.json"), /symbolic link/);
+		await assert.rejects(() => workspace.removePath(".pig/review.json"), /symbolic link/);
+		assert.throws(() => readOptionalText(repoDir, ".pig/review.json"), /symbolic link/);
+		assert.equal(existsSync(outsideMissingDir), false);
+		// Removing a dangling final-component directory symlink unlinks only the symlink.
+		await workspace.removePath(".pig");
+		assert.throws(() => lstatSync(join(repoDir, ".pig")), { code: "ENOENT" });
+		assert.equal(existsSync(outsideMissingDir), false);
+
+		// 5. Target is a directory (e.g. PR commits .pig/review.json/x): read returns null without throwing EISDIR.
+		mkdirSync(join(repoDir, ".pig", "review.json"), { recursive: true });
+		writeFileSync(join(repoDir, ".pig", "review.json", "x"), "nested", "utf8");
+		assert.equal(await workspace.readTextFile(".pig/review.json"), null);
+		assert.equal(readOptionalText(repoDir, ".pig/review.json"), null);
+
+		// 6. Parent segment is a regular file (e.g. .pig is a file): read returns null and removePath is a no-op without throwing ENOTDIR.
+		rmSync(join(repoDir, ".pig"), { recursive: true, force: true });
+		writeFileSync(join(repoDir, ".pig"), "not-a-directory", "utf8");
+		assert.equal(await workspace.readTextFile(".pig/review.json"), null);
+		assert.equal(readOptionalText(repoDir, ".pig/review.json"), null);
+		await workspace.removePath(".pig/review.json");
+		assert.equal(readFileSync(join(repoDir, ".pig"), "utf8"), "not-a-directory");
+
+		// 7. Target is a FIFO/named pipe: read returns null without blocking the event loop.
+		if (process.platform !== "win32") {
+			rmSync(join(repoDir, ".pig"), { recursive: true, force: true });
+			mkdirSync(join(repoDir, ".pig"), { recursive: true });
+			const fifoPath = join(repoDir, ".pig", "result.json");
+			execFileSync("mkfifo", [fifoPath]);
+			assert.equal(await workspace.readTextFile(".pig/result.json"), null);
+			assert.equal(readOptionalText(repoDir, ".pig/result.json"), null);
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("RunnerBriefRuntime and LocalJobWorkspace reject committed .pig file and directory symlinks before sandbox start", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-symlink-proof-"));
+	const seedRepo = join(root, "seed");
+	const bare = join(root, "bare.git");
+	const runnerWsRoot = join(root, "runner-ws");
+	const localWsRoot = join(root, "local-ws");
+	const canaryRunner = join(root, "canary-runner.json");
+	const canaryLocal = join(root, "canary-local.diff");
+	const outsideDir = join(root, "outside-dir");
+	mkdirSync(seedRepo, { recursive: true });
+	mkdirSync(outsideDir, { recursive: true });
+
+	await runGit(["init", "-q", "-b", "main"], { cwd: seedRepo });
+	writeFileSync(join(seedRepo, "a.ts"), "export const a = 1;\n");
+	await runGit(["add", "."], { cwd: seedRepo });
+	await runGit(
+		["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-q", "-m", "initial"],
+		{ cwd: seedRepo },
+	);
+	const baseSha = (await runGit(["rev-parse", "HEAD"], { cwd: seedRepo })).stdout.trim();
+
+	// PR #42: committed dangling file symlinks for .pig/context/pr.json and .pig/context/pr.diff.
+	await runGit(["checkout", "-q", "-b", "pr-file-symlinks"], { cwd: seedRepo });
+	mkdirSync(join(seedRepo, ".pig", "context"), { recursive: true });
+	symlinkSync(canaryRunner, join(seedRepo, ".pig", "context", "pr.json"));
+	symlinkSync(canaryLocal, join(seedRepo, ".pig", "context", "pr.diff"));
+	await runGit(["add", ".pig/context/pr.json", ".pig/context/pr.diff"], { cwd: seedRepo });
+	await runGit(
+		["-c", "user.name=Mallory", "-c", "user.email=mallory@example.com", "commit", "-q", "-m", "add context symlinks"],
+		{ cwd: seedRepo },
+	);
+	const pr42Sha = (await runGit(["rev-parse", "HEAD"], { cwd: seedRepo })).stdout.trim();
+
+	// PR #43: committed directory symlink .pig -> outsideDir.
+	await runGit(["checkout", "-q", "-b", "pr-dir-symlink", "main"], { cwd: seedRepo });
+	symlinkSync(outsideDir, join(seedRepo, ".pig"));
+	await runGit(["add", ".pig"], { cwd: seedRepo });
+	await runGit(
+		["-c", "user.name=Mallory", "-c", "user.email=mallory@example.com", "commit", "-q", "-m", "add .pig dir symlink"],
+		{ cwd: seedRepo },
+	);
+	const pr43Sha = (await runGit(["rev-parse", "HEAD"], { cwd: seedRepo })).stdout.trim();
+
+	await runGit(["clone", "-q", "--bare", seedRepo, bare], { cwd: root });
+	await runGit(["update-ref", "refs/pull/42/head", pr42Sha], { cwd: bare });
+	await runGit(["update-ref", "refs/pull/43/head", pr43Sha], { cwd: bare });
+
+	const faux = fauxProvider({ models: [{ id: "faux-symlink-proof" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const modelSpec = serializeBriefModel(models.getModel(faux.provider.id, "faux-symlink-proof")!, null);
+
+	let sandboxStartCount = 0;
+	const spySandbox: BriefSandboxProvider = {
+		kind: "apple-container",
+		async start(options: BriefSandboxStartOptions): Promise<BriefSandbox> {
+			sandboxStartCount += 1;
+			return {
+				id: `spy-${options.briefId}`,
+				mode: options.mode,
+				async exec() {
+					return { output: "", exitCode: 0, truncated: false };
+				},
+				async close() {},
+			};
+		},
+	};
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: runnerWsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+		sandbox: spySandbox,
+	});
+
+	try {
+		// 1a. RunnerBriefRuntime rejects PR #42 file symlink before sandboxProvider.start.
+		const pr42Result = await runtime.runBrief({
+			kind: "review",
+			briefId: "symlink-pr42:a1",
+			jobId: "job-42",
+			repo: "acme/app",
+			attempt: 1,
+			remoteUrl: bare,
+			gitToken: "fake-token",
+			prNumber: 42,
+			baseRef: "main",
+			baseSha,
+			headRef: "pr-file-symlinks",
+			headSha: pr42Sha,
+			title: "PR with file symlinks",
+			body: "",
+			author: "mallory",
+			focus: null,
+			inlineContext: null,
+			changedFiles: [
+				{ filename: ".pig/context/pr.json", status: "added", additions: 1, deletions: 0 },
+				{ filename: ".pig/context/pr.diff", status: "added", additions: 1, deletions: 0 },
+			],
+			maxFindings: 5,
+			maxTurns: 5,
+			timeoutMs: 30_000,
+			model: modelSpec,
+			instructions: "Review.",
+			prompt: "Review.",
+		});
+		assert.equal(pr42Result.status, "failed");
+		assert.match(pr42Result.error ?? "", /symbolic link/);
+		assert.equal(sandboxStartCount, 0);
+		assert.equal(existsSync(canaryRunner), false);
+
+		// 1b. RunnerBriefRuntime rejects PR #43 directory symlink before sandboxProvider.start.
+		const pr43Result = await runtime.runBrief({
+			kind: "review",
+			briefId: "symlink-pr43:a1",
+			jobId: "job-43",
+			repo: "acme/app",
+			attempt: 1,
+			remoteUrl: bare,
+			gitToken: "fake-token",
+			prNumber: 43,
+			baseRef: "main",
+			baseSha,
+			headRef: "pr-dir-symlink",
+			headSha: pr43Sha,
+			title: "PR with dir symlink",
+			body: "",
+			author: "mallory",
+			focus: null,
+			inlineContext: null,
+			changedFiles: [{ filename: ".pig", status: "added", additions: 1, deletions: 0 }],
+			maxFindings: 5,
+			maxTurns: 5,
+			timeoutMs: 30_000,
+			model: modelSpec,
+			instructions: "Review.",
+			prompt: "Review.",
+		});
+		assert.equal(pr43Result.status, "failed");
+		assert.match(pr43Result.error ?? "", /symbolic link/);
+		assert.equal(sandboxStartCount, 0);
+		assert.equal(existsSync(join(outsideDir, "context")), false);
+
+		// 2a. LocalJobWorkspace rejects PR #42 file symlink write.
+		const localWorkspace42 = new LocalJobWorkspace({
+			config: { workspaceRoot: localWsRoot } as AppConfig,
+			input: { repo: "acme/app" } as never,
+			taskId: 42 as unknown as TaskId,
+			attempt: 1,
+			signal: new AbortController().signal,
+			getGitToken: async () => "fake-token",
+			remoteUrlForRepo: () => bare,
+		});
+		await localWorkspace42.prepareCheckout({ ref: "pull/42/head", detached: true });
+		await assert.rejects(
+			() => localWorkspace42.writeFile(".pig/context/pr.diff", "MARKER"),
+			/symbolic link/,
+		);
+		assert.equal(existsSync(canaryLocal), false);
+
+		// 2b. LocalJobWorkspace rejects PR #43 directory symlink write.
+		const localWorkspace43 = new LocalJobWorkspace({
+			config: { workspaceRoot: localWsRoot } as AppConfig,
+			input: { repo: "acme/app" } as never,
+			taskId: 43 as unknown as TaskId,
+			attempt: 1,
+			signal: new AbortController().signal,
+			getGitToken: async () => "fake-token",
+			remoteUrlForRepo: () => bare,
+		});
+		await localWorkspace43.prepareCheckout({ ref: "pull/43/head", detached: true });
+		await assert.rejects(
+			() => localWorkspace43.writeFile(".pig/context/pr.diff", "MARKER"),
+			/symbolic link/,
+		);
+		assert.equal(existsSync(join(outsideDir, "context")), false);
+	} finally {
+		await runtime.close();
+		rmSync(root, { recursive: true, force: true });
 	}
 });
 

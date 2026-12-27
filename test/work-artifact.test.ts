@@ -1,5 +1,10 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { LocalJobWorkspace } from "../src/durable/local-workspace.ts";
+import { RepoWorkspace } from "../src/durable/repo-workspace.ts";
 import type { WorkBriefRequest } from "../src/durable/runner-brief.ts";
 import {
 	collectWorkResult,
@@ -222,4 +227,87 @@ test("treats locked refs and rejected pushes as races on a head branch", () => {
 		assert.equal(isNonFastForwardPushError(message), true, message);
 	}
 	assert.equal(isNonFastForwardPushError("remote: permission denied"), false);
+});
+
+function populateFiles(root: string, fileCount: number): void {
+	const dirCount = 40;
+	for (let d = 0; d < dirCount; d++) {
+		mkdirSync(join(root, `dir-${d}`), { recursive: true });
+	}
+	for (let i = 0; i < fileCount; i++) {
+		writeFileSync(join(root, `dir-${i % dirCount}`, `file-${i}.txt`), "payload");
+	}
+}
+
+async function countEventLoopTurns(fn: () => Promise<void>): Promise<number> {
+	let ticks = 0;
+	let active = true;
+	let handle: NodeJS.Immediate | undefined;
+	const tick = () => {
+		if (!active) return;
+		ticks += 1;
+		handle = setImmediate(tick);
+	};
+	handle = setImmediate(tick);
+	try {
+		await fn();
+	} finally {
+		active = false;
+		if (handle) clearImmediate(handle);
+	}
+	return ticks;
+}
+
+test("LocalJobWorkspace.cleanup removes a populated checkout without blocking the event loop", async () => {
+	const workspaceRoot = mkdtempSync(join(tmpdir(), "pig-local-ws-cleanup-"));
+	try {
+		const workspace = new LocalJobWorkspace({
+			taskId: "job-cleanup-async" as never,
+			attempt: 1,
+			input: { repo: "acme/app" } as never,
+			config: { workspaceRoot } as never,
+			signal: new AbortController().signal,
+			getGitToken: async () => "token",
+		});
+		populateFiles(workspace.repoDir, 200);
+		assert.equal(existsSync(workspace.repoDir), true);
+
+		const ticks = await countEventLoopTurns(() => workspace.cleanup());
+
+		assert.equal(existsSync(workspace.repoDir), false);
+		assert.equal(existsSync(join(workspaceRoot, workspace.id)), false);
+		assert.ok(ticks > 0, `expected event loop turns during async cleanup, got ${ticks}`);
+	} finally {
+		rmSync(workspaceRoot, { recursive: true, force: true });
+	}
+});
+
+test("RepoWorkspace.removePath removes paths asynchronously and rejects unsafe paths", async () => {
+	const repoDir = mkdtempSync(join(tmpdir(), "pig-repo-ws-remove-"));
+	try {
+		const workspace = new RepoWorkspace({
+			repoDir,
+			fullName: "acme/app",
+			remoteUrl: "https://example.invalid/acme/app.git",
+			signal: new AbortController().signal,
+			getGitToken: async () => "token",
+		});
+
+		const targetDir = join(repoDir, ".pig");
+		populateFiles(targetDir, 200);
+		assert.equal(existsSync(targetDir), true);
+
+		const ticks = await countEventLoopTurns(() => workspace.removePath(".pig"));
+
+		assert.equal(existsSync(targetDir), false);
+		assert.ok(ticks > 0, `expected event loop turns during async removePath, got ${ticks}`);
+
+		// Missing paths succeed (force: true).
+		await workspace.removePath(".pig");
+
+		// Unsafe / escaping paths reject immediately without touching the filesystem.
+		await assert.rejects(() => workspace.removePath("../outside"), /Unsafe workspace path/);
+	} finally {
+		rmSync(repoDir, { recursive: true, force: true });
+	}
 });
