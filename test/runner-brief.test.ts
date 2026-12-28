@@ -29,6 +29,7 @@ import {
 	type RunnerCallQueueDocValue,
 } from "../src/durable/outbound-runner.ts";
 import {
+	MAX_DECODED_DIFF_LINES,
 	deserializeDiffIndex,
 	serializeBriefModel,
 	serializeDiffIndex,
@@ -2344,6 +2345,287 @@ test("serializeDiffIndex and deserializeDiffIndex round-trip compact [start, end
 	assert.deepEqual(decodedLegacy.files.get("legacy.ts")?.rightLines, new Set([1, 2, 10, 11, 12]));
 	assert.deepEqual(decodedLegacy.files.get("empty.ts")?.leftLines, new Set());
 	assert.deepEqual(decodedLegacy.files.get("empty.ts")?.rightLines, new Set());
+
+	// Explicit "flat" format emits legacy flat number[] arrays.
+	const flatSerialized = serializeDiffIndex(index, "flat");
+	assert.deepEqual(flatSerialized.files[0]?.leftLines, [7]);
+	assert.deepEqual(flatSerialized.files[0]?.rightLines, [12]);
+	assert.ok(
+		flatSerialized.files[1]?.leftLines.every((entry) => typeof entry === "number"),
+		"flat format must emit plain numbers",
+	);
+});
+
+test("deserializeDiffIndex ignores non-positive line numbers and caps oversized ranges without OOMing", () => {
+	const malformed: SerializedDiffIndex = {
+		files: [
+			{
+				path: "bad.ts",
+				leftLines: [
+					-5,
+					0,
+					1.5,
+					Number.NaN,
+					Number.POSITIVE_INFINITY,
+					3,
+					7,
+				],
+				rightLines: [
+					[0, 5],
+					[-10, 2],
+					[5, 2],
+					[1.5, 4],
+					[1, 1_000_000_000],
+					[10, 12],
+				],
+			},
+		],
+		additions: 3,
+		deletions: 2,
+		truncated: false,
+	};
+
+	const decoded = deserializeDiffIndex(malformed);
+	assert.deepEqual(decoded.files.get("bad.ts")?.leftLines, new Set([3, 7]));
+	assert.deepEqual(decoded.files.get("bad.ts")?.rightLines, new Set([10, 11, 12]));
+
+	// Cumulative budget across files/sides never exceeds MAX_DECODED_DIFF_LINES.
+	const budgeted: SerializedDiffIndex = {
+		files: [
+			{
+				path: "large.ts",
+				leftLines: [[1, MAX_DECODED_DIFF_LINES - 5]],
+				rightLines: [[1, 10], [100, 104]],
+			},
+			{
+				path: "after-budget.ts",
+				leftLines: [[1, 1]],
+				rightLines: [1, 2],
+			},
+		],
+		additions: 0,
+		deletions: 0,
+		truncated: false,
+	};
+	const decodedBudgeted = deserializeDiffIndex(budgeted);
+	assert.equal(decodedBudgeted.files.get("large.ts")?.leftLines.size, MAX_DECODED_DIFF_LINES - 5);
+	// [1, 10] exceeds the remaining 5-line budget and is skipped; [100, 104] fits exactly (5 lines).
+	assert.deepEqual(
+		decodedBudgeted.files.get("large.ts")?.rightLines,
+		new Set([100, 101, 102, 103, 104]),
+	);
+	// Budget is now exhausted, so subsequent files decode empty sets.
+	assert.equal(decodedBudgeted.files.get("after-budget.ts")?.leftLines.size, 0);
+	assert.equal(decodedBudgeted.files.get("after-budget.ts")?.rightLines.size, 0);
+});
+
+test("RunnerBriefRuntime negotiates diffIndexFormat (flat when omitted, ranges when requested) and executeReview requests ranges", async () => {
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-brief-format-"));
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const fauxModel = models.getModel(faux.provider.id, "faux-1")!;
+	const modelSpec = serializeBriefModel(fauxModel, null);
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+	});
+
+	const makeReviewBrief = (
+		briefId: string,
+		diffIndexFormat?: ReviewBriefRequest["diffIndexFormat"],
+	): ReviewBriefRequest => ({
+		kind: "review",
+		briefId,
+		jobId: "job-format",
+		repo: "acme/app",
+		attempt: 1,
+		remoteUrl: repo.bare,
+		gitToken: "fake-token",
+		prNumber: 42,
+		baseRef: "main",
+		baseSha: repo.baseSha,
+		headRef: "feat/split",
+		headSha: repo.commit2Sha,
+		title: "Format negotiation PR",
+		body: "",
+		author: "alice",
+		focus: null,
+		inlineContext: null,
+		changedFiles: [
+			{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 },
+			{ filename: "b.ts", status: "modified", additions: 2, deletions: 1 },
+		],
+		maxFindings: 10,
+		maxTurns: 10,
+		timeoutMs: 30_000,
+		model: modelSpec,
+		instructions: "Review.",
+		prompt: "Review.",
+		...(diffIndexFormat !== undefined ? { diffIndexFormat } : {}),
+	});
+
+	const validReviewJson = JSON.stringify({
+		summary: "Looks good.",
+		verdict: "approve",
+		findings: [],
+	});
+
+	try {
+		// 1. Omitted diffIndexFormat (older Worker) -> emits legacy flat number[] arrays.
+		faux.setResponses([fauxAssistantMessage(validReviewJson)]);
+		const flatRes = await runtime.runBrief(makeReviewBrief("format:omitted"));
+		assert.equal(flatRes.kind, "review");
+		assert.equal(flatRes.status, "done");
+		assert.ok(flatRes.diffIndex);
+		assert.ok(flatRes.diffIndex.files.length > 0);
+		for (const file of flatRes.diffIndex.files) {
+			assert.ok(
+				file.leftLines.every((entry) => typeof entry === "number"),
+				`expected flat leftLines for ${file.path} when diffIndexFormat is omitted`,
+			);
+			assert.ok(
+				file.rightLines.every((entry) => typeof entry === "number"),
+				`expected flat rightLines for ${file.path} when diffIndexFormat is omitted`,
+			);
+		}
+
+		// 2. diffIndexFormat: "ranges" (new Worker) -> emits compact [start, end] range pairs.
+		faux.setResponses([fauxAssistantMessage(validReviewJson)]);
+		const rangesRes = await runtime.runBrief(makeReviewBrief("format:ranges", "ranges"));
+		assert.equal(rangesRes.kind, "review");
+		assert.equal(rangesRes.status, "done");
+		assert.ok(rangesRes.diffIndex);
+		assert.ok(rangesRes.diffIndex.files.length > 0);
+		for (const file of rangesRes.diffIndex.files) {
+			assert.ok(
+				file.leftLines.every((entry) => Array.isArray(entry) && entry.length === 2),
+				`expected range leftLines for ${file.path} when diffIndexFormat is "ranges"`,
+			);
+			assert.ok(
+				file.rightLines.every((entry) => Array.isArray(entry) && entry.length === 2),
+				`expected range rightLines for ${file.path} when diffIndexFormat is "ranges"`,
+			);
+		}
+
+		// 3. executeReview sets diffIndexFormat: "ranges" on the outgoing ReviewBriefRequest.
+		let capturedBrief: ReviewBriefRequest | null = null;
+		const octokit = {
+			pulls: {
+				get: async () => ({
+					data: {
+						number: 42,
+						title: "Format negotiation PR",
+						body: "",
+						state: "open",
+						merged: false,
+						draft: false,
+						user: { login: "alice" },
+						base: { ref: "main", sha: repo.baseSha },
+						head: { ref: "feat/split", sha: repo.commit2Sha },
+					},
+				}),
+				listFiles: async () => ({
+					data: [{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 }],
+				}),
+				listReviews: async () => ({ data: [] }),
+				createReview: async () => ({
+					data: { html_url: "https://github.com/acme/app/pull/42#pullrequestreview-99" },
+				}),
+			},
+		} as unknown as Octokit;
+
+		const reviewContext: CodingJobContext = {
+			job: {
+				id: "job-format-check",
+				installationId: 1,
+				repo: "acme/app",
+				kind: "review",
+				attempts: 1,
+				maxAttempts: 2,
+				createdAt: Date.now(),
+			},
+			request: {
+				kind: "review",
+				origin: "github",
+				auto: false,
+				headSha: repo.commit2Sha,
+				focus: null,
+				actor: "alice",
+				source: { type: "pull_request", number: 42, title: "Format negotiation PR" },
+				trigger: {
+					commentId: 1,
+					commentBody: "@pig review",
+					commentAuthor: "alice",
+					reviewComment: null,
+				},
+				receivedAt: Date.now(),
+			},
+			repoInfo: {
+				owner: "acme",
+				name: "app",
+				fullName: "acme/app",
+				defaultBranch: "main",
+				archived: false,
+			},
+			config: defaultRepoConfig(),
+			octokit,
+			appSlug: "pig",
+			appId: 1,
+			logger: silentLogger(),
+			signal: new AbortController().signal,
+			checkpoint: null,
+			setCheckpoint: async () => {},
+			updateProgress: async () => {},
+			setProgressAnchor: () => {},
+			cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
+			listJobs: async () => [],
+			addEvent: async () => {},
+			now: () => Date.now(),
+			settings: {
+				model: { provider: fauxModel.provider, modelId: fauxModel.id },
+				thinking: null,
+				timeoutMs: 30_000,
+			},
+			brief: {
+				runReviewBrief: async (brief) => {
+					capturedBrief = brief;
+					return {
+						kind: "review",
+						briefId: brief.briefId,
+						status: "done",
+						error: null,
+						retryable: false,
+						review: { summary: "Clean", verdict: "approve", findings: [] },
+						finalText: "Clean",
+						diffIndex: rangesRes.diffIndex ?? null,
+					};
+				},
+				runWorkBrief: async () => {
+					throw new Error("unused");
+				},
+				cancelBrief: async () => {},
+				getGitToken: async () => "fake-token",
+				remoteUrl: repo.bare,
+				model: modelSpec,
+				reviewInstructions: "Review.",
+				workInstructions: "Work.",
+				reviewDiff: "git-diff-tool" as const,
+			},
+		};
+
+		await runReviewJob(reviewContext);
+		assert.equal((capturedBrief as ReviewBriefRequest | null)?.diffIndexFormat, "ranges");
+	} finally {
+		await runtime.close();
+		rmSync(repo.root, { recursive: true, force: true });
+		rmSync(wsRoot, { recursive: true, force: true });
+	}
 });
 
 test("serializeDiffIndex shrinks 200-file multi-hunk diff JSON by at least 80% compared to flat arrays", () => {

@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import type { TaskInspection } from "@earendil-works/pi-durable";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { openDoModels } from "../src/cloudflare/models.ts";
-import { handleRunner } from "../src/cloudflare/runner-complete.ts";
+import { handleRunner, handleRunnerComplete } from "../src/cloudflare/runner-complete.ts";
 import type { CloudflareEnv } from "../src/cloudflare/env.ts";
 import { nextAlarmForTasks } from "../src/durable/alarm.ts";
 import { ModelResolutionError, resolveModel } from "../src/durable/model-resolution.ts";
@@ -203,6 +203,7 @@ test("handleRunner forwards raw body when repo is in query string or header and 
 		url: string;
 		method: string | undefined;
 		contentType: string | undefined;
+		xPigRepo: string | undefined;
 		rawText: string;
 	}> = [];
 	const env = {
@@ -224,6 +225,7 @@ test("handleRunner forwards raw body when repo is in query string or header and 
 						url: input,
 						method: init?.method,
 						contentType: init?.headers?.["content-type"],
+						xPigRepo: init?.headers?.["x-pig-repo"],
 						rawText,
 					});
 					return Response.json({ ok: true });
@@ -287,6 +289,7 @@ test("handleRunner forwards raw body when repo is in query string or header and 
 	assert.equal(queryRes.status, 200);
 	assert.equal(forwarded.length, 1);
 	assert.equal(forwarded[0]?.repoId, "acme/app");
+	assert.equal(forwarded[0]?.xPigRepo, "acme/app");
 	assert.equal(forwarded[0]?.url, "https://pig-do/runner/complete");
 	assert.equal(forwarded[0]?.rawText, rawQueryBody);
 
@@ -308,6 +311,7 @@ test("handleRunner forwards raw body when repo is in query string or header and 
 	assert.equal(headerRes.status, 200);
 	assert.equal(forwarded.length, 2);
 	assert.equal(forwarded[1]?.repoId, "acme/headerrepo");
+	assert.equal(forwarded[1]?.xPigRepo, "acme/headerrepo");
 	assert.equal(forwarded[1]?.rawText, rawHeaderBody);
 
 	// Legacy runner omits query param and header: falls back to JSON body for `repo`
@@ -342,4 +346,154 @@ test("handleRunner forwards raw body when repo is in query string or header and 
 	);
 	assert.equal(badLegacyRes.status, 400);
 	assert.equal(forwarded.length, 3);
+});
+
+test("handleRunner + RepoDurableObject /runner/complete returns 400 for malformed JSON, non-object bodies, and body.repo mismatches", async () => {
+	const repoDoSource = readFileSync(new URL("../src/cloudflare/repo-do.ts", import.meta.url), "utf8");
+	assert.match(repoDoSource, /handleRunnerComplete\(request,\s*this\.#runnerBridge\)/);
+
+	const completed: Array<{ repoId: string; callId: string; result: unknown; error: string | null }> = [];
+	const env = {
+		PIG_RUNNER_TOKEN: "runner-secret",
+		REPOS: {
+			idFromName: (name: string) => name,
+			get: (repoId: string) => ({
+				fetch: async (
+					input: string,
+					init?: {
+						method?: string;
+						headers?: Record<string, string>;
+						body?: RequestInit["body"];
+					},
+				) => {
+					const doRequest = new Request(input, {
+						method: init?.method ?? "POST",
+						...(init?.headers ? { headers: init.headers } : {}),
+						...(init?.body !== undefined ? { body: init.body, duplex: "half" as const } : {}),
+					} as RequestInit);
+					return handleRunnerComplete(doRequest, {
+						complete: async (callId, result, error) => {
+							completed.push({ repoId, callId, result, error });
+							return true;
+						},
+					});
+				},
+			}),
+		},
+	};
+
+	// 1. Malformed JSON on ?repo= fast path returns 400 (not 500).
+	const malformedQuery = await handleRunner(
+		new Request("https://pig.example/api/runner/complete?repo=acme/app", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-type": "application/json",
+			},
+			body: "{not-json",
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(malformedQuery.status, 400);
+
+	// 2. Malformed JSON on x-pig-repo fast path returns 400 (not 500).
+	const malformedHeader = await handleRunner(
+		new Request("https://pig.example/api/runner/complete", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"x-pig-repo": "acme/app",
+				"content-type": "application/json",
+			},
+			body: "{not-json",
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(malformedHeader.status, 400);
+
+	// 3. Non-object JSON payloads (null, array, primitive) return 400.
+	for (const nonObjectBody of ["null", "[]", '"hello"', "42"]) {
+		const res = await handleRunner(
+			new Request("https://pig.example/api/runner/complete?repo=acme/app", {
+				method: "POST",
+				headers: {
+					authorization: "Bearer runner-secret",
+					"content-type": "application/json",
+				},
+				body: nonObjectBody,
+			}),
+			env,
+			"/runner/complete",
+		);
+		assert.equal(res.status, 400, `expected 400 for body ${nonObjectBody}`);
+	}
+
+	// 4. body.repo disagreeing with routed ?repo= returns 400 and does not settle.
+	const mismatchQuery = await handleRunner(
+		new Request("https://pig.example/api/runner/complete?repo=acme/app", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({ callId: "c-mismatch", repo: "acme/other", result: { ok: true } }),
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(mismatchQuery.status, 400);
+
+	// 5. Invalid body.repo type/format when routed via x-pig-repo returns 400.
+	const invalidBodyRepo = await handleRunner(
+		new Request("https://pig.example/api/runner/complete", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"x-pig-repo": "acme/app",
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({ callId: "c-invalid-repo", repo: "not-a-repo", result: null }),
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(invalidBodyRepo.status, 400);
+	assert.equal(completed.length, 0);
+
+	// 6. Case-insensitive matching body.repo succeeds with 200.
+	const matchingRepo = await handleRunner(
+		new Request("https://pig.example/api/runner/complete?repo=Acme%2FApp", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({ callId: "c-ok", repo: "acme/app", result: { done: true } }),
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(matchingRepo.status, 200);
+	assert.deepEqual(await matchingRepo.json(), { ok: true });
+	assert.equal(completed.length, 1);
+	assert.equal(completed[0]?.repoId, "acme/app");
+	assert.equal(completed[0]?.callId, "c-ok");
+
+	// 7. Omitted body.repo when routed via ?repo= still succeeds with 200.
+	const omittedBodyRepo = await handleRunner(
+		new Request("https://pig.example/api/runner/complete?repo=acme/app", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({ callId: "c-no-body-repo", result: { done: true } }),
+		}),
+		env,
+		"/runner/complete",
+	);
+	assert.equal(omittedBodyRepo.status, 200);
+	assert.equal(completed.length, 2);
 });

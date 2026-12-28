@@ -19,6 +19,7 @@ import { cloudflareConfig } from "./config.ts";
 import { AlarmScheduler, RECOVERY_ALARM_MS, openDoModels, openDoStorage } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { createConsoleLogger } from "./logger.ts";
+import { handleRunnerComplete } from "./runner-complete.ts";
 import { errorMessage } from "../error-text.ts";
 
 const RUNNER_WS_TAG = "runner";
@@ -315,24 +316,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				return Response.json(result.body, { status: result.status });
 			}
 			if (request.method === "POST" && url.pathname === "/runner/complete") {
-				const bridge = this.#runnerBridge;
-				if (!bridge) {
-					return Response.json({ error: "this PiG does not accept an outbound runner" }, { status: 404 });
-				}
-				const body = (await request.json()) as {
-					callId?: unknown;
-					result?: unknown;
-					error?: unknown;
-				};
-				const callId = typeof body.callId === "string" ? body.callId : "";
-				if (callId === "") {
-					return Response.json({ error: "callId is required" }, { status: 400 });
-				}
-				const error = typeof body.error === "string" ? body.error : null;
-				const settled = await bridge.complete(callId, body.result ?? null, error);
-				// No waiter means the attempt that asked is gone; the answer is not an
-				// error the runner can act on.
-				return Response.json(settled ? { ok: true } : { ok: true, ignored: true });
+				return handleRunnerComplete(request, this.#runnerBridge);
 			}
 			if (request.method === "POST" && url.pathname === "/dispatch") {
 				const input = (await request.json()) as DispatchPlanInput;

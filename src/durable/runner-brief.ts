@@ -51,6 +51,14 @@ export function serializeBriefModel(
 
 export type DiffLineRange = [start: number, end: number];
 export type SerializedDiffLines = DiffLineRange[] | number[];
+export type DiffIndexFormat = "flat" | "ranges";
+
+/**
+ * Upper bound on total expanded line entries across a single `SerializedDiffIndex`.
+ * Generous for `MAX_DIFF_PARSE_BYTES` (5 MiB) while preventing corrupt or adversarial
+ * ranges such as `[1, 1_000_000_000]` from stalling or OOMing the Durable Object.
+ */
+export const MAX_DECODED_DIFF_LINES = 500_000;
 
 export interface SerializedDiffFile {
 	path: string;
@@ -86,11 +94,19 @@ function encodeLineRanges(lines: Iterable<number>): DiffLineRange[] {
 	return ranges;
 }
 
-function decodeLineRanges(entries: readonly (number | readonly [number, number])[]): Set<number> {
+function decodeLineRanges(
+	entries: readonly (number | readonly [number, number])[],
+	budget: { remaining: number },
+): Set<number> {
 	const lines = new Set<number>();
+	if (budget.remaining <= 0) return lines;
 	for (const entry of entries) {
+		if (budget.remaining <= 0) break;
 		if (typeof entry === "number") {
-			lines.add(entry);
+			if (Number.isInteger(entry) && entry >= 1) {
+				lines.add(entry);
+				budget.remaining -= 1;
+			}
 			continue;
 		}
 		if (Array.isArray(entry) && entry.length >= 2) {
@@ -101,8 +117,14 @@ function decodeLineRanges(entries: readonly (number | readonly [number, number])
 				typeof end === "number" &&
 				Number.isInteger(start) &&
 				Number.isInteger(end) &&
+				start >= 1 &&
 				start <= end
 			) {
+				const count = end - start + 1;
+				if (count > budget.remaining) {
+					continue;
+				}
+				budget.remaining -= count;
 				for (let line = start; line <= end; line += 1) {
 					lines.add(line);
 				}
@@ -112,13 +134,16 @@ function decodeLineRanges(entries: readonly (number | readonly [number, number])
 	return lines;
 }
 
-export function serializeDiffIndex(index: DiffIndex): SerializedDiffIndex {
+export function serializeDiffIndex(
+	index: DiffIndex,
+	format: DiffIndexFormat = "ranges",
+): SerializedDiffIndex {
 	const files: SerializedDiffFile[] = [];
 	for (const file of index.files.values()) {
 		files.push({
 			path: file.path,
-			leftLines: encodeLineRanges(file.leftLines),
-			rightLines: encodeLineRanges(file.rightLines),
+			leftLines: format === "flat" ? [...file.leftLines] : encodeLineRanges(file.leftLines),
+			rightLines: format === "flat" ? [...file.rightLines] : encodeLineRanges(file.rightLines),
 		});
 	}
 	return {
@@ -131,11 +156,12 @@ export function serializeDiffIndex(index: DiffIndex): SerializedDiffIndex {
 
 export function deserializeDiffIndex(serialized: SerializedDiffIndex): DiffIndex {
 	const files = new Map<string, DiffFile>();
+	const budget = { remaining: MAX_DECODED_DIFF_LINES };
 	for (const entry of serialized.files) {
 		files.set(entry.path, {
 			path: entry.path,
-			leftLines: decodeLineRanges(entry.leftLines),
-			rightLines: decodeLineRanges(entry.rightLines),
+			leftLines: decodeLineRanges(entry.leftLines, budget),
+			rightLines: decodeLineRanges(entry.rightLines, budget),
 		});
 	}
 	return {
@@ -178,6 +204,7 @@ export interface ReviewBriefRequest {
 	model: BriefModelSpec;
 	instructions: string;
 	prompt: string;
+	diffIndexFormat?: DiffIndexFormat;
 }
 
 export interface ReviewBriefResult {

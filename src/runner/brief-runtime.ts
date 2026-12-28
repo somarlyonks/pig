@@ -1283,11 +1283,12 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					: parseReviewContent(readOptionalText(repoDir, ".pig/review.json"))) ??
 				parseReviewRecord(extractJsonObject(run.finalText));
 
+			const diffIndexFormat = brief.diffIndexFormat === "ranges" ? "ranges" : "flat";
 			return {
 				...reviewBriefResult(brief.briefId),
 				review,
 				finalText: run.finalText,
-				...(review ? { diffIndex: serializeDiffIndex(diffIndex) } : {}),
+				...(review ? { diffIndex: serializeDiffIndex(diffIndex, diffIndexFormat) } : {}),
 				...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 			};
 		} catch (error) {

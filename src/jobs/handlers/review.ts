@@ -566,6 +566,7 @@ async function executeReview(
 		timeoutMs: context.settings.timeoutMs,
 		model: brief.model,
 		instructions: brief.reviewInstructions,
+		diffIndexFormat: "ranges",
 		prompt: buildReviewPrompt({
 			context,
 			request,
