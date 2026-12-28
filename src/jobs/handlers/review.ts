@@ -20,7 +20,7 @@ import {
 import { skippedOutcome, type CodingJobContext, type JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
 import type { ReviewJobRequest } from "../types.ts";
-import { assertBriefCompleted, briefIdFor } from "../brief.ts";
+import { assertBriefCompleted, briefIdFor, type ReviewPreparation } from "../brief.ts";
 import { asRecord } from "../../json.ts";
 
 const MAX_FILES = 300;
@@ -495,17 +495,13 @@ async function executeReview(
 ): Promise<JobOutcome> {
 	const brief = context.brief;
 	const { owner, name: repo } = context.repoInfo;
-	const [changedFiles, gitToken] = await Promise.all([
-		fetchChangedFiles(context.octokit, owner, repo, pullRequest.number),
-		brief.getGitToken ? brief.getGitToken() : Promise.resolve(""),
-	]);
+	let preparation: ReviewPreparation;
+	let changedFiles: ChangedFile[];
+	let gitToken: string;
 
-	const totalAdditions = changedFiles.reduce((sum, file) => sum + file.additions, 0);
-	const totalDeletions = changedFiles.reduce((sum, file) => sum + file.deletions, 0);
-	const diffSummary = `${changedFiles.length} file${changedFiles.length === 1 ? "" : "s"}, +${totalAdditions}/-${totalDeletions}`;
-
-	const preparation = brief.prepareReview
-		? await brief.prepareReview({
+	if (brief.prepareReview) {
+		[preparation, gitToken] = await Promise.all([
+			brief.prepareReview({
 				prNumber: pullRequest.number,
 				baseRef: pullRequest.base.ref,
 				baseSha: pullRequest.base.sha,
@@ -516,15 +512,30 @@ async function executeReview(
 				author: pullRequest.user?.login ?? "unknown",
 				focus: request.focus,
 				inlineContext: request.trigger.reviewComment,
-				changedFiles,
-			})
-		: ({ status: "ready", diffTruncated: false } as const);
-	if (preparation.status === "diff_too_large") {
-		if (request.auto) {
-			return skippedOutcome("The pull request diff is too large for an automatic review.");
+				maxFiles: MAX_FILES,
+			}),
+			brief.getGitToken ? brief.getGitToken() : Promise.resolve(""),
+		]);
+		if (preparation.status === "diff_too_large") {
+			if (request.auto) {
+				return skippedOutcome("The pull request diff is too large for an automatic review.");
+			}
+			throw new PermanentJobError("The pull request diff is too large to review.");
 		}
-		throw new PermanentJobError("The pull request diff is too large to review.");
+		changedFiles = preparation.changedFiles
+			? preparation.changedFiles.slice(0, MAX_FILES)
+			: await fetchChangedFiles(context.octokit, owner, repo, pullRequest.number);
+	} else {
+		preparation = { status: "ready", diffTruncated: false };
+		[changedFiles, gitToken] = await Promise.all([
+			fetchChangedFiles(context.octokit, owner, repo, pullRequest.number),
+			brief.getGitToken ? brief.getGitToken() : Promise.resolve(""),
+		]);
 	}
+
+	const totalAdditions = changedFiles.reduce((sum, file) => sum + file.additions, 0);
+	const totalDeletions = changedFiles.reduce((sum, file) => sum + file.deletions, 0);
+	const diffSummary = `${changedFiles.length} file${changedFiles.length === 1 ? "" : "s"}, +${totalAdditions}/-${totalDeletions}`;
 
 	const budget = reviewTurnBudget(changedFiles.length);
 	// Keyed by the admitted repository string (`job.repo`), the same one the
@@ -555,6 +566,7 @@ async function executeReview(
 		timeoutMs: context.settings.timeoutMs,
 		model: brief.model,
 		instructions: brief.reviewInstructions,
+		diffIndexFormat: "ranges",
 		prompt: buildReviewPrompt({
 			context,
 			request,
@@ -590,9 +602,11 @@ async function executeReview(
 		throw new TransientJobError("Pi did not produce a valid review result.");
 	}
 
-	const diffIndex = result.diffIndex
-		? deserializeDiffIndex(result.diffIndex)
-		: await fetchDiffIndex(context, pullRequest.number);
+	const diffIndex =
+		preparation.diffIndex ??
+		(result.diffIndex
+			? deserializeDiffIndex(result.diffIndex)
+			: await fetchDiffIndex(context, pullRequest.number));
 
 	return finalizeReview(context, request, pullRequest, result.review, diffIndex);
 }

@@ -58,7 +58,13 @@ test("outbound WebSocket runner executes pushed brief calls, reports completion,
 		closed: boolean;
 		emit(type: string, event?: unknown): void;
 	}> = [];
-	const completions: Array<{ repo: string; callId: string; result: unknown; error: string | null }> = [];
+	const completions: Array<{
+		url: string;
+		repo: string;
+		callId: string;
+		result: unknown;
+		error: string | null;
+	}> = [];
 	const stop = new AbortController();
 
 	const session = runRunnerSession({
@@ -99,14 +105,14 @@ test("outbound WebSocket runner executes pushed brief calls, reports completion,
 			queueMicrotask(() => mock.emit("open"));
 			return mock as unknown as RunnerSocket;
 		},
-		fetch: async (_input, init) => {
+		fetch: async (input, init) => {
 			const body = JSON.parse(String(init?.body ?? "{}")) as {
 				repo: string;
 				callId: string;
 				result: unknown;
 				error: string | null;
 			};
-			completions.push(body);
+			completions.push({ url: String(input), ...body });
 			return new Response(JSON.stringify({ ok: true }), { status: 200 });
 		},
 	});
@@ -137,6 +143,10 @@ test("outbound WebSocket runner executes pushed brief calls, reports completion,
 			}),
 		});
 		await wait(() => completions.length === 1);
+		assert.equal(
+			completions[0]?.url,
+			"https://pig.example.com/api/runner/complete?repo=acme%2Fapp",
+		);
 		assert.equal(completions[0]?.callId, "c-1");
 		assert.equal(completions[0]?.error, null);
 

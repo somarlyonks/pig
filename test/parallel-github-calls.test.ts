@@ -757,10 +757,8 @@ test("fetchPullRequestContext runs comments, reviews, and review comments concur
 	);
 });
 
-test("runReviewJob overlaps auto-review reaction, fetchChangedFiles, and getGitToken while keeping prepareReview after fetchChangedFiles", async () => {
+test("runReviewJob overlaps auto-review reaction, fetchChangedFiles, and getGitToken in remote mode", async () => {
 	const barrier = createBarrier(3);
-	let listFilesCompleted = false;
-	let prepareReviewSawFiles = 0;
 	let deletedReactionId: number | null = null;
 
 	const octokit = {
@@ -781,7 +779,88 @@ test("runReviewJob overlaps auto-review reaction, fetchChangedFiles, and getGitT
 			listReviews: async () => ({ data: [] }),
 			listFiles: async () => {
 				await barrier.arrive("pulls.listFiles");
-				listFilesCompleted = true;
+				return {
+					data: [{ filename: "src/app.ts", status: "modified", additions: 3, deletions: 1 }],
+				};
+			},
+			createReview: async () => ({
+				data: { html_url: "https://github.com/acme/app/pull/5#review" },
+			}),
+		},
+		reactions: {
+			createForIssue: async () => {
+				await barrier.arrive("reactions.createForIssue");
+				return { data: { id: 77 } };
+			},
+			deleteForIssue: async (params: { reaction_id: number }) => {
+				deletedReactionId = params.reaction_id;
+				return { data: {} };
+			},
+		},
+	} as unknown as Octokit;
+
+	const brief: BriefRunner = {
+		remoteUrl: "https://github.com/acme/app.git",
+		model: TEST_MODEL_SPEC,
+		reviewInstructions: "review",
+		workInstructions: "work",
+		reviewDiff: "git-diff-tool",
+		getGitToken: async () => {
+			await barrier.arrive("brief.getGitToken");
+			return "git-tok";
+		},
+		cancelBrief: async () => {},
+		runWorkBrief: async () => {
+			throw new Error("not used");
+		},
+		runReviewBrief: async (reviewBrief) => {
+			assert.equal(reviewBrief.gitToken, "git-tok");
+			assert.equal(reviewBrief.changedFiles.length, 1);
+			return {
+				...reviewBriefResult(reviewBrief.briefId),
+				finalText: "Looks good",
+				review: { summary: "LGTM", verdict: "approve", findings: [] },
+				diffIndex: { files: [], additions: 0, deletions: 0, truncated: false },
+			};
+		},
+	};
+
+	const context = makeCodingContext({
+		octokit,
+		request: autoReviewRequest(),
+		brief,
+	});
+	await runReviewJob(context);
+	assert.deepEqual(
+		new Set(barrier.arrived),
+		new Set(["reactions.createForIssue", "pulls.listFiles", "brief.getGitToken"]),
+	);
+	assert.equal(deletedReactionId, 77);
+});
+
+test("runReviewJob overlaps auto-review reaction, prepareReview, and getGitToken in local mode", async () => {
+	const barrier = createBarrier(3);
+	let listFilesCalled = false;
+	let deletedReactionId: number | null = null;
+
+	const octokit = {
+		pulls: {
+			get: async () => ({
+				data: {
+					number: 5,
+					title: "Add feature",
+					body: "PR body",
+					state: "open",
+					merged: false,
+					draft: false,
+					user: { login: "alice" },
+					head: { sha: "head-sha-1234567890", ref: "feature" },
+					base: { ref: "main", sha: "base-sha" },
+				},
+			}),
+			listReviews: async () => ({ data: [] }),
+			listFiles: async () => {
+				listFilesCalled = true;
 				return {
 					data: [{ filename: "src/app.ts", status: "modified", additions: 3, deletions: 1 }],
 				};
@@ -812,14 +891,13 @@ test("runReviewJob overlaps auto-review reaction, fetchChangedFiles, and getGitT
 			await barrier.arrive("brief.getGitToken");
 			return "git-tok";
 		},
-		prepareReview: async (input: ReviewPreparationInput) => {
-			assert.equal(
-				listFilesCompleted,
-				true,
-				"prepareReview must run after fetchChangedFiles completes",
-			);
-			prepareReviewSawFiles = input.changedFiles.length;
-			return { status: "ready", diffTruncated: false };
+		prepareReview: async (_input: ReviewPreparationInput) => {
+			await barrier.arrive("brief.prepareReview");
+			return {
+				status: "ready",
+				diffTruncated: false,
+				changedFiles: [{ filename: "src/app.ts", status: "modified", additions: 3, deletions: 1 }],
+			};
 		},
 		cancelBrief: async () => {},
 		runWorkBrief: async () => {
@@ -827,6 +905,7 @@ test("runReviewJob overlaps auto-review reaction, fetchChangedFiles, and getGitT
 		},
 		runReviewBrief: async (reviewBrief) => {
 			assert.equal(reviewBrief.gitToken, "git-tok");
+			assert.equal(reviewBrief.changedFiles.length, 1);
 			return {
 				...reviewBriefResult(reviewBrief.briefId),
 				finalText: "Looks good",
@@ -844,9 +923,9 @@ test("runReviewJob overlaps auto-review reaction, fetchChangedFiles, and getGitT
 	await runReviewJob(context);
 	assert.deepEqual(
 		new Set(barrier.arrived),
-		new Set(["reactions.createForIssue", "pulls.listFiles", "brief.getGitToken"]),
+		new Set(["reactions.createForIssue", "brief.prepareReview", "brief.getGitToken"]),
 	);
-	assert.equal(prepareReviewSawFiles, 1);
+	assert.equal(listFilesCalled, false);
 	assert.equal(deletedReactionId, 77);
 });
 

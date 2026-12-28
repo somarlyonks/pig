@@ -247,7 +247,8 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 			});
 		}
 		const reported = await reportCompletion(async () => {
-			const response = await fetchImpl(`${baseUrl}/api/runner/complete`, {
+			const completeUrl = `${baseUrl}/api/runner/complete?repo=${encodeURIComponent(call.repo)}`;
+			const response = await fetchImpl(completeUrl, {
 				method: "POST",
 				headers: postHeaders,
 				body: JSON.stringify({ repo: call.repo, callId: call.id, result, error }),

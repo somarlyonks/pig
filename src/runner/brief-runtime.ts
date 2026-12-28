@@ -1272,7 +1272,6 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					error: run.error,
 					retryable: run.retryable,
 					finalText: run.finalText,
-					diffIndex: serializeDiffIndex(diffIndex),
 					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 				};
 			}
@@ -1284,11 +1283,12 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					: parseReviewContent(readOptionalText(repoDir, ".pig/review.json"))) ??
 				parseReviewRecord(extractJsonObject(run.finalText));
 
+			const diffIndexFormat = brief.diffIndexFormat === "ranges" ? "ranges" : "flat";
 			return {
 				...reviewBriefResult(brief.briefId),
 				review,
 				finalText: run.finalText,
-				diffIndex: serializeDiffIndex(diffIndex),
+				...(review ? { diffIndex: serializeDiffIndex(diffIndex, diffIndexFormat) } : {}),
 				...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 			};
 		} catch (error) {
