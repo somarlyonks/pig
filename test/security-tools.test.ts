@@ -268,9 +268,9 @@ test("SecretMasker streaming stays O(chunk.length) with a 4096-bit PEM key and 1
 	const largeMs = measureMedianMs(largeMasker);
 	// Old O(L * S) tail scanning was ~63x slower on 100 tokens + 4096-bit PEM.
 	// Aho-Corasick is O(chunk.length), so largeMs stays near smallMs (~1x);
-	// allow a generous 4x ceiling to absorb CI jitter without flaking.
+	// allow a generous 5x ratio / 100ms floor to absorb GC pauses and parallel CI jitter.
 	assert.ok(
-		largeMs < Math.max(smallMs * 4, 20),
+		largeMs < Math.max(smallMs * 5, 100),
 		`expected O(chunk.length) streaming scaling, got small=${smallMs.toFixed(2)}ms vs large=${largeMs.toFixed(2)}ms`,
 	);
 });

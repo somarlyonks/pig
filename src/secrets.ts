@@ -18,6 +18,13 @@ function isMaskableSecret(value: string): boolean {
 	return trimmed.length >= MIN_SECRET_LENGTH && new Set(trimmed).size >= 4;
 }
 
+interface ScanCursor {
+	state: number;
+	bestStart: number;
+	bestEnd: number;
+	held: string;
+}
+
 /**
  * Single-pass Aho-Corasick prefix automaton with leftmost-longest match
  * semantics. Uses an ASCII jump table at the root and inline single-child
@@ -25,16 +32,16 @@ function isMaskableSecret(value: string): boolean {
  * per-position slicing or RegExp alternation overhead.
  */
 class AhoCorasickAutomaton {
-	readonly depth: Int32Array;
-	readonly fail: Int32Array;
-	readonly matchLen: Int32Array;
-	readonly rootAscii: Int32Array;
-	readonly rootNonAscii: Map<number, number> | null;
-	readonly singleChar: Int32Array;
-	readonly singleNext: Int32Array;
-	readonly edges: Array<Map<number, number> | null>;
-	readonly hotAscii: Int32Array;
-	readonly numHotStates: number;
+	private readonly depth: Int32Array;
+	private readonly fail: Int32Array;
+	private readonly matchLen: Int32Array;
+	private readonly rootAscii: Int32Array;
+	private readonly rootNonAscii: Map<number, number> | null;
+	private readonly singleChar: Int32Array;
+	private readonly singleNext: Int32Array;
+	private readonly edges: Array<Map<number, number> | null>;
+	private readonly hotAscii: Int32Array;
+	private readonly numHotStates: number;
 
 	private constructor(
 		depth: Int32Array,
@@ -226,7 +233,7 @@ class AhoCorasickAutomaton {
 		);
 	}
 
-	transition(state: number, ch: number): number {
+	private transition(state: number, ch: number): number {
 		while (state !== 0) {
 			if (this.singleChar[state] === ch) {
 				return this.singleNext[state]!;
@@ -241,7 +248,12 @@ class AhoCorasickAutomaton {
 		return ch < 128 ? this.rootAscii[ch]! : (this.rootNonAscii?.get(ch) ?? 0);
 	}
 
-	mask(text: string): string {
+	/**
+	 * Shared single-pass scanner for both `mask()` (`cursor === null`, flushing
+	 * to the end of `text`) and `MaskedStream.write()` (mutating a reusable
+	 * `ScanCursor` in place and holding back the active prefix tail).
+	 */
+	scan(text: string, startIndex: number, cursor: ScanCursor | null): string {
 		const len = text.length;
 		const hotAscii = this.hotAscii;
 		const numHotStates = this.numHotStates;
@@ -255,10 +267,10 @@ class AhoCorasickAutomaton {
 
 		let parts: string[] | null = null;
 		let emitPos = 0;
-		let state = 0;
-		let bestStart = -1;
-		let bestEnd = -1;
-		let i = 0;
+		let state = cursor === null ? 0 : cursor.state;
+		let bestStart = cursor === null ? -1 : cursor.bestStart;
+		let bestEnd = cursor === null ? -1 : cursor.bestEnd;
+		let i = startIndex;
 
 		while (true) {
 			while (i < len) {
@@ -335,6 +347,31 @@ class AhoCorasickAutomaton {
 				i += 1;
 			}
 
+			if (cursor !== null) {
+				cursor.state = state;
+				cursor.bestStart = bestStart;
+				cursor.bestEnd = bestEnd;
+
+				const keep = depth[state]!;
+				const safeEnd = len - keep;
+				if (keep === 0) {
+					cursor.held = "";
+				} else {
+					cursor.held = safeEnd === 0 ? text : text.slice(safeEnd);
+					if (bestStart !== -1) {
+						cursor.bestStart = bestStart - safeEnd;
+						cursor.bestEnd = bestEnd - safeEnd;
+					}
+				}
+
+				if (parts === null) {
+					if (safeEnd === 0) return "";
+					return safeEnd === len ? text : text.slice(0, safeEnd);
+				}
+				if (safeEnd > emitPos) parts.push(text.slice(emitPos, safeEnd));
+				return parts.join("");
+			}
+
 			if (bestStart === -1) break;
 			if (parts === null) parts = [];
 			if (bestStart > emitPos) parts.push(text.slice(emitPos, bestStart));
@@ -350,6 +387,10 @@ class AhoCorasickAutomaton {
 		if (parts === null) return text;
 		if (emitPos < len) parts.push(text.slice(emitPos));
 		return parts.join("");
+	}
+
+	mask(text: string): string {
+		return this.scan(text, 0, null);
 	}
 }
 
@@ -538,165 +579,55 @@ export class SecretMasker {
 	 * split across chunks are masked without rescanning trailing tails.
 	 */
 	stream(): MaskedStream {
-		let held = "";
-		let state = 0;
-		let bestStart = -1;
-		let bestEnd = -1;
+		const cursor: ScanCursor = {
+			state: 0,
+			bestStart: -1,
+			bestEnd: -1,
+			held: "",
+		};
 		let streamVersion = -1;
 
 		return {
 			write: (chunk) => {
-				if (chunk.length === 0 && held.length === 0) return "";
+				if (chunk.length === 0 && cursor.held.length === 0) return "";
 				this.compile();
 				const automaton = this.automaton;
 				if (!automaton) {
 					streamVersion = this.compileVersion;
-					state = 0;
-					bestStart = -1;
-					bestEnd = -1;
-					if (held.length === 0) return chunk;
-					const out = held + chunk;
-					held = "";
+					cursor.state = 0;
+					cursor.bestStart = -1;
+					cursor.bestEnd = -1;
+					if (cursor.held.length === 0) return chunk;
+					const out = cursor.held + chunk;
+					cursor.held = "";
 					return out;
 				}
 
 				let text: string;
-				let i: number;
+				let startIndex: number;
 				if (streamVersion !== this.compileVersion) {
 					streamVersion = this.compileVersion;
-					state = 0;
-					bestStart = -1;
-					bestEnd = -1;
-					text = held.length === 0 ? chunk : held + chunk;
-					i = 0;
-				} else if (held.length === 0) {
+					cursor.state = 0;
+					cursor.bestStart = -1;
+					cursor.bestEnd = -1;
+					text = cursor.held.length === 0 ? chunk : cursor.held + chunk;
+					startIndex = 0;
+				} else if (cursor.held.length === 0) {
 					text = chunk;
-					i = 0;
+					startIndex = 0;
 				} else {
-					text = held + chunk;
-					i = held.length;
+					text = cursor.held + chunk;
+					startIndex = cursor.held.length;
 				}
 
-				const len = text.length;
-				const hotAscii = automaton.hotAscii;
-				const numHotStates = automaton.numHotStates;
-				const rootAscii = automaton.rootAscii;
-				const rootNonAscii = automaton.rootNonAscii;
-				const singleChar = automaton.singleChar;
-				const singleNext = automaton.singleNext;
-				const edges = automaton.edges;
-				const matchLen = automaton.matchLen;
-				const depth = automaton.depth;
-
-				let curState = state;
-				let curBestStart = bestStart;
-				let curBestEnd = bestEnd;
-				let parts: string[] | null = null;
-				let emitPos = 0;
-
-				while (i < len) {
-					if (curBestStart === -1 && curState < numHotStates) {
-						while (i < len) {
-							const ch = text.charCodeAt(i);
-							if (ch >= 128) break;
-							const next = hotAscii[(curState << 7) | ch]!;
-							if (next >= numHotStates) {
-								curState = next;
-								i += 1;
-								break;
-							}
-							curState = next;
-							i += 1;
-						}
-						if (curState >= numHotStates) {
-							const mLen = matchLen[curState]!;
-							if (mLen > 0) {
-								curBestStart = i - mLen;
-								curBestEnd = i;
-								if (singleChar[curState] === -1 && edges[curState] === null) {
-									if (parts === null) parts = [];
-									if (curBestStart > emitPos) parts.push(text.slice(emitPos, curBestStart));
-									parts.push(SECRET_MASK);
-									emitPos = curBestEnd;
-									curState = 0;
-									curBestStart = -1;
-									curBestEnd = -1;
-								}
-							}
-							continue;
-						}
-						if (i >= len) break;
-					}
-
-					const ch = text.charCodeAt(i);
-					if (curState < numHotStates && ch < 128) {
-						curState = hotAscii[(curState << 7) | ch]!;
-					} else if (curState === 0) {
-						curState = ch < 128 ? rootAscii[ch]! : (rootNonAscii?.get(ch) ?? 0);
-					} else if (singleChar[curState] === ch) {
-						curState = singleNext[curState]!;
-					} else {
-						curState = automaton.transition(curState, ch);
-					}
-
-					const pos = i + 1;
-					const mLen = matchLen[curState]!;
-					if (mLen > 0) {
-						const start = pos - mLen;
-						if (curBestStart === -1 || start <= curBestStart) {
-							curBestStart = start;
-							curBestEnd = pos;
-						}
-					}
-
-					if (
-						curBestStart !== -1 &&
-						(pos - depth[curState]! > curBestStart ||
-							(singleChar[curState] === -1 && edges[curState] === null))
-					) {
-						if (parts === null) parts = [];
-						if (curBestStart > emitPos) parts.push(text.slice(emitPos, curBestStart));
-						parts.push(SECRET_MASK);
-						emitPos = curBestEnd;
-						i = curBestEnd;
-						curState = 0;
-						curBestStart = -1;
-						curBestEnd = -1;
-						continue;
-					}
-
-					i += 1;
-				}
-
-				state = curState;
-				bestStart = curBestStart;
-				bestEnd = curBestEnd;
-
-				const keep = depth[curState]!;
-				const safeEnd = len - keep;
-				if (keep === 0) {
-					held = "";
-				} else {
-					held = safeEnd === 0 ? text : text.slice(safeEnd);
-					if (bestStart !== -1) {
-						bestStart -= safeEnd;
-						bestEnd -= safeEnd;
-					}
-				}
-
-				if (parts === null) {
-					if (safeEnd === 0) return "";
-					return safeEnd === len ? text : text.slice(0, safeEnd);
-				}
-				if (safeEnd > emitPos) parts.push(text.slice(emitPos, safeEnd));
-				return parts.join("");
+				return automaton.scan(text, startIndex, cursor);
 			},
 			flush: () => {
-				const rest = held;
-				held = "";
-				state = 0;
-				bestStart = -1;
-				bestEnd = -1;
+				const rest = cursor.held;
+				cursor.held = "";
+				cursor.state = 0;
+				cursor.bestStart = -1;
+				cursor.bestEnd = -1;
 				const masked = rest.length === 0 ? "" : this.mask(rest);
 				streamVersion = this.compileVersion;
 				return masked;
