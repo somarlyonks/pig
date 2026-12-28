@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { performance } from "node:perf_hooks";
 import {
 	chmodSync,
 	existsSync,
@@ -81,6 +82,197 @@ test("SecretMasker collects env secrets, masks values, and masks secrets split a
 	const out2 = stream.write("ret-token-987654!\n");
 	const out3 = stream.flush();
 	assert.equal(out1 + out2 + out3, `token=${SECRET_MASK}!\n`);
+});
+
+function streamAllSplits(masker: SecretMasker, input: string, expected: string): void {
+	assert.equal(masker.mask(input), expected, `mask() mismatch for ${JSON.stringify(input)}`);
+
+	// Two-chunk split at every single character boundary.
+	for (let cut = 0; cut <= input.length; cut += 1) {
+		const stream = masker.stream();
+		const actual = stream.write(input.slice(0, cut)) + stream.write(input.slice(cut)) + stream.flush();
+		assert.equal(actual, expected, `2-chunk split at ${cut} failed for ${JSON.stringify(input)}`);
+	}
+
+	// Single-character streaming across the entire input.
+	const single = masker.stream();
+	let singleOut = "";
+	for (let i = 0; i < input.length; i += 1) {
+		singleOut += single.write(input[i]!);
+	}
+	singleOut += single.flush();
+	assert.equal(singleOut, expected, `1-char stream failed for ${JSON.stringify(input)}`);
+}
+
+test("SecretMasker preserves leftmost-longest semantics across overlapping, prefix-nested, Unicode, and split secrets", () => {
+	// Overlapping secrets: leftmost match wins.
+	const overlap = new SecretMasker(["abcdefgh", "efghijkl"]);
+	streamAllSplits(overlap, "prefix-abcdefghijkl-suffix", `prefix-${SECRET_MASK}ijkl-suffix`);
+
+	// Earlier start beats earlier end (bcdefghi ends at 9, abcdefghij starts at 0 and ends at 10).
+	const earlierStart = new SecretMasker(["bcdefghi", "abcdefghij"]);
+	streamAllSplits(earlierStart, "XXXabcdefghijYYY", `XXX${SECRET_MASK}YYY`);
+	streamAllSplits(earlierStart, "XXXabcdefghiZZZ", `XXXa${SECRET_MASK}ZZZ`);
+	streamAllSplits(earlierStart, "XXXabcdefghi", `XXXa${SECRET_MASK}`);
+
+	// Prefix-nested secrets: longest match at same start wins, and fallback preserves trailing text.
+	const nested = new SecretMasker(["abcd1234", "abcd1234efgh", "1234efghijkl"]);
+	streamAllSplits(nested, "abcd1234efgh", SECRET_MASK);
+	streamAllSplits(nested, "abcd1234efXX", `${SECRET_MASK}efXX`);
+	streamAllSplits(nested, "abcd1234ef", `${SECRET_MASK}ef`);
+	streamAllSplits(nested, "abcd1234efghijkl", `${SECRET_MASK}ijkl`);
+	streamAllSplits(nested, "00abcd1234efZZ1234efghijkl99", `00${SECRET_MASK}efZZ${SECRET_MASK}99`);
+
+	// Non-ASCII / Unicode secrets split across chunk boundaries.
+	const unicode = new SecretMasker(["tok-αβγδ-9876", "κλμν-secret-42"]);
+	streamAllSplits(unicode, "auth=tok-αβγδ-9876 & κλμν-secret-42!", `auth=${SECRET_MASK} & ${SECRET_MASK}!`);
+});
+
+function buildSynthetic4096BitPem(): string {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	const lines: string[] = ["-----BEGIN RSA PRIVATE KEY-----"];
+	// 50 base64 lines of 64 chars + 44-char final line matches a ~3,311-char 4096-bit PEM key.
+	for (let row = 0; row < 50; row += 1) {
+		let line = "";
+		for (let col = 0; col < 64; col += 1) {
+			line += alphabet[(row * 31 + col * 17 + (row ^ col)) % alphabet.length]!;
+		}
+		lines.push(line);
+	}
+	lines.push("MIIJKAIBAAKCAgEA0123456789+/ABCDEFGHIJKLMNOP==");
+	lines.push("-----END RSA PRIVATE KEY-----");
+	return lines.join("\n");
+}
+
+test("SecretMasker masks multiline PEM keys and base64 lines across arbitrary stream splits", () => {
+	const pem = buildSynthetic4096BitPem();
+	const collected = collectSecretsFromEnv({ GITHUB_PRIVATE_KEY: pem });
+	const masker = new SecretMasker(collected);
+
+	// Full PEM key masked as a single SECRET_MASK both in mask() and streamed across varied boundaries.
+	const wrapped = `before\n${pem}\nafter\n`;
+	const expectedFull = `before\n${SECRET_MASK}\nafter\n`;
+	assert.equal(masker.mask(wrapped), expectedFull);
+
+	for (const chunkSize of [17, 64, 131, 509, 2048]) {
+		const stream = masker.stream();
+		let out = "";
+		for (let i = 0; i < wrapped.length; i += chunkSize) {
+			out += stream.write(wrapped.slice(i, i + chunkSize));
+		}
+		out += stream.flush();
+		assert.equal(out, expectedFull, `PEM stream with chunkSize=${chunkSize} failed`);
+	}
+
+	// Individual base64 body lines remain protected even when leaked without headers.
+	const bodyLines = pem
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => !line.startsWith("-----") && line.length >= 8);
+	assert.ok(bodyLines.length >= 40, `expected >= 40 PEM body lines, got ${bodyLines.length}`);
+	const singleLine = bodyLines[Math.floor(bodyLines.length / 2)]!;
+	streamAllSplits(masker, `leaked=${singleLine}\n`, `leaked=${SECRET_MASK}\n`);
+
+	// Truncated PEM (header + 2 body lines + non-matching tail): falls back to masking each body line.
+	const header = pem.split(/\r?\n/)[0]!;
+	const truncated = `${header}\n${bodyLines[0]!}\n${bodyLines[1]!}\nNOT_THE_REST\n`;
+	const expectedTruncated = `${header}\n${SECRET_MASK}\n${SECRET_MASK}\nNOT_THE_REST\n`;
+	assert.equal(masker.mask(truncated), expectedTruncated);
+	const truncStream = masker.stream();
+	const truncOut =
+		truncStream.write(truncated.slice(0, header.length + 20)) +
+		truncStream.write(truncated.slice(header.length + 20, header.length + 90)) +
+		truncStream.write(truncated.slice(header.length + 90)) +
+		truncStream.flush();
+	assert.equal(truncOut, expectedTruncated);
+});
+
+test("SecretMasker active streams react to mid-stream add, addTemporary, addSource, and repeated flush", () => {
+	const masker = new SecretMasker(["perm-secret-1111"]);
+	const stream = masker.stream();
+
+	// Hold a prefix of the permanent secret, then register a temporary secret mid-stream.
+	const p1 = stream.write("head perm-sec");
+	const releaseTemp = masker.addTemporary("temp-token-2222");
+	const p2 = stream.write("ret-1111 and temp-tok");
+	const p3 = stream.write("en-2222 ");
+
+	// Flush mid-stream (matching retainedOutput() behavior), then continue writing.
+	const midFlush = stream.flush();
+	assert.equal(p1 + p2 + p3 + midFlush, `head ${SECRET_MASK} and ${SECRET_MASK} `);
+
+	// Release temporary secret: subsequent chunks must stop masking it while keeping permanent secret masked.
+	releaseTemp();
+	const p4 = stream.write("temp-token-2222 perm-secret-1111 ");
+	assert.equal(p4 + stream.flush(), `temp-token-2222 ${SECRET_MASK} `);
+
+	// Dynamic source added mid-stream is picked up on the next write, including
+	// when a newly returned secret extends an already-held prefix.
+	let dynamicSecrets: string[] = [];
+	masker.addSource(() => dynamicSecrets);
+	const d1 = stream.write("perm-sec");
+	dynamicSecrets = ["perm-sec-dynamic-3333", "dyn-val-3333"];
+	const d2 = stream.write("-dynamic-3333 and dyn-val-");
+	const d3 = stream.write("3333!");
+	const d4 = stream.flush();
+	assert.equal(d1 + d2 + d3 + d4, `${SECRET_MASK} and ${SECRET_MASK}!`);
+
+	// Direct add() mid-stream is picked up on subsequent writes.
+	masker.add("added-later-4444");
+	const a1 = stream.write("added-lat");
+	const a2 = stream.write("er-4444.");
+	assert.equal(a1 + a2 + stream.flush(), `${SECRET_MASK}.`);
+});
+
+test("SecretMasker streaming stays O(chunk.length) with a 4096-bit PEM key and 100 tokens", () => {
+	const privateKey = buildSynthetic4096BitPem();
+
+	const smallEnv: Record<string, string> = {};
+	const largeEnv: Record<string, string> = { GITHUB_PRIVATE_KEY: privateKey };
+	for (let i = 0; i < 100; i += 1) {
+		const token = `ghs_${String(i).padStart(3, "0")}_abcdefghijklmnopqrstuvwxyz0123456789`;
+		largeEnv[`SECRET_TOKEN_${i}`] = token;
+		if (i < 10) smallEnv[`SECRET_TOKEN_${i}`] = token;
+	}
+
+	const smallMasker = new SecretMasker(collectSecretsFromEnv(smallEnv));
+	const largeMasker = new SecretMasker(collectSecretsFromEnv(largeEnv));
+
+	const line =
+		"2026-12-27T01:40:00Z [build] Compiling module src/durable/tools.ts -> dist/durable/tools.js (ok)\n";
+	const chunk = line.repeat(Math.ceil(4096 / line.length)).slice(0, 4096);
+	const chunkCount = 500;
+
+	const measureMedianMs = (masker: SecretMasker): number => {
+		const warmup = masker.stream();
+		for (let i = 0; i < 100; i += 1) warmup.write(chunk);
+		warmup.flush();
+
+		const runs: number[] = [];
+		for (let r = 0; r < 3; r += 1) {
+			const stream = masker.stream();
+			const start = performance.now();
+			let total = 0;
+			for (let i = 0; i < chunkCount; i += 1) {
+				total += stream.write(chunk).length;
+			}
+			total += stream.flush().length;
+			runs.push(performance.now() - start);
+			assert.equal(total, chunk.length * chunkCount);
+		}
+		runs.sort((a, b) => a - b);
+		return runs[1]!;
+	};
+
+	const smallMs = measureMedianMs(smallMasker);
+	const largeMs = measureMedianMs(largeMasker);
+	// Old O(L * S) tail scanning was ~63x slower on 100 tokens + 4096-bit PEM.
+	// Aho-Corasick is O(chunk.length), so largeMs stays near smallMs (~1x);
+	// allow a generous 5x ratio / 100ms floor to absorb GC pauses and parallel CI jitter.
+	assert.ok(
+		largeMs < Math.max(smallMs * 5, 100),
+		`expected O(chunk.length) streaming scaling, got small=${smallMs.toFixed(2)}ms vs large=${largeMs.toFixed(2)}ms`,
+	);
 });
 
 test("grepRepository and findRepositoryFiles search safely and block path traversal/symlink escape", async () => {
