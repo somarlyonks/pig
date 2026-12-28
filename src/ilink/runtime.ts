@@ -150,6 +150,7 @@ export interface IlinkRelayState extends IlinkOutboxActivity {
 	cursor: string;
 	transport: "inbound" | "outbound";
 	mediaEnabled: boolean;
+	allowedUsers: IlinkAllowedUsers;
 	credentials: IlinkCredentialsInput | null;
 }
 
@@ -708,12 +709,16 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 			opened.snapshot(IlinkAccountDoc, ACCOUNT_DOC_KEY, BACKGROUND_CONTEXT),
 			outboxActivity(),
 		]);
+		const allowedUsers: IlinkAllowedUsers = Array.isArray(config.allowedUsers)
+			? [...config.allowedUsers]
+			: config.allowedUsers;
 		if (!account) {
 			return {
 				status: "unconfigured",
 				cursor: "",
 				transport,
 				mediaEnabled,
+				allowedUsers,
 				credentials: null,
 				...activity,
 			};
@@ -723,6 +728,7 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 			cursor: account.cursor,
 			transport,
 			mediaEnabled,
+			allowedUsers,
 			credentials:
 				account.botToken && account.baseUrl
 					? {

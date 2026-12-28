@@ -2993,3 +2993,258 @@ test("produceAnswer overlaps setTyping(true) with modelAnswer and settles typing
 	}
 });
 
+test("relay skips CDN download and R2 upload for unauthorized senders, bridges allowed senders, and caps per-message items", async () => {
+	const secret = "relay-media-auth-secret";
+	const aesKey = Buffer.from("00112233445566778899aabbccddeeff", "hex");
+	const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+	const ciphertext = encryptIlinkMedia(pngBytes, aesKey);
+	const storedObjects = new Map<string, { body: ArrayBuffer; contentType: string }>();
+	const mediaStore: IlinkMediaStore = {
+		async put(key, data, contentType) {
+			storedObjects.set(key, { body: data.slice(0), contentType });
+		},
+		async get(key) {
+			return storedObjects.get(key) ?? null;
+		},
+	};
+
+	const outbox = new OutboxBridge({ textTimeoutMs: 5_000, typingTimeoutMs: 2_000 });
+	const faux = fauxProvider({ models: [{ id: "faux-vision", input: ["text", "image"] }] });
+	faux.setResponses([fauxAssistantMessage("收到图片了")]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender: new OutboundRelaySender(outbox),
+		outbox,
+		media: mediaStore,
+		mediaEnabled: true,
+		config: {
+			modelSpec: "faux/faux-vision",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: null,
+			maxTurns: 4,
+			turnTimeoutMs: 10_000,
+			maxDeliveryAttempts: 2,
+		},
+		logger: silentLogger(),
+	});
+
+	await runtime.setCredentials({
+		botToken: "tok-media-auth",
+		baseUrl: ILINK_DEFAULT_BASE_URL,
+		botId: "bot-media@im.bot",
+		ownerUserId: "owner@im.wechat",
+	});
+	assert.equal((await runtime.relayState()).allowedUsers, null);
+
+	let cdnDownloadCount = 0;
+	let stage: "unauthorized" | "owner" | "idle" = "unauthorized";
+	const imageItem = (idx: number) => ({
+		type: IlinkItemType.image,
+		image_item: {
+			aeskey: aesKey.toString("hex"),
+			media: { encrypt_query_param: `enc-param-${idx}` },
+		},
+	});
+
+	const ilinkAndCdnFetch: typeof fetch = async (input) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		if (url.includes("/download?encrypted_query_param=")) {
+			cdnDownloadCount += 1;
+			return new Response(new Uint8Array(ciphertext), {
+				status: 200,
+				headers: { "content-type": "application/octet-stream" },
+			});
+		}
+		if (url.includes("/ilink/bot/getupdates")) {
+			if (stage === "unauthorized") {
+				stage = "idle";
+				return Response.json({
+					ret: 0,
+					get_updates_buf: "cursor-unauth",
+					msgs: [
+						{
+							message_id: "unauth-img-1",
+							from_user_id: "unauthorized-user@im.wechat",
+							context_token: "ctx-unauth",
+							create_time_ms: Date.now(),
+							message_type: IlinkMessageType.user,
+							item_list: [imageItem(0)],
+						},
+					],
+				});
+			}
+			if (stage === "owner") {
+				stage = "idle";
+				return Response.json({
+					ret: 0,
+					get_updates_buf: "cursor-owner",
+					msgs: [
+						{
+							message_id: "owner-img-1",
+							from_user_id: "owner@im.wechat",
+							context_token: "ctx-owner",
+							create_time_ms: Date.now(),
+							message_type: IlinkMessageType.user,
+							item_list: Array.from({ length: 18 }, (_, i) => imageItem(i)),
+						},
+					],
+				});
+			}
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			return Response.json({ ret: 0, get_updates_buf: "cursor-idle", msgs: [] });
+		}
+		if (url.includes("/ilink/bot/getconfig")) {
+			return Response.json({ ret: 0, typing_ticket: "tt-media" });
+		}
+		if (url.includes("/ilink/bot/sendmessage")) {
+			return Response.json({ ret: 0, message_id: "sent-media-1" });
+		}
+		return Response.json({ ret: 0 });
+	};
+
+	const workerFetch: typeof fetch = async (input, init) => {
+		const request = input instanceof Request ? input : new Request(input, init);
+		const url = new URL(request.url);
+		return routeIlinkRequest(request, url, {
+			secret,
+			adminToken: undefined,
+			now: () => Date.now(),
+			media: mediaStore,
+			forward: (_account, operation, forward) =>
+				handleIlinkDoRequest(ilinkDoRequest(operation, forward), runtime),
+		});
+	};
+
+	const relay = await startRelay({
+		port: null,
+		secret,
+		worker: new IlinkWorkerClient({
+			workerUrl: "https://worker.test",
+			secret,
+			account: "default",
+			fetch: workerFetch,
+		}),
+		fetch: ilinkAndCdnFetch,
+		logger: silentLogger(),
+		minEmptyPollMs: 0,
+		outboxWaitMs: 1_000,
+	});
+
+	try {
+		await waitUntil(() => relay.status().batches === 1);
+		assert.equal(cdnDownloadCount, 0);
+		assert.equal(storedObjects.size, 0);
+		assert.equal((await runtime.relayState()).cursor, "cursor-unauth");
+
+		stage = "owner";
+		await waitUntil(() => relay.status().batches === 2);
+		assert.equal(cdnDownloadCount, 16);
+		assert.equal(storedObjects.size, 16);
+		await waitUntil(async () => (await runtime.activeTurns()) === 0);
+	} finally {
+		await relay.close();
+		await runtime.shutdown();
+	}
+});
+
+test("downloadAndDecryptMedia enforces maxBytes via Content-Length and bounded streaming", async () => {
+	const descriptor = {
+		kind: "image",
+		encryptQueryParam: "abc",
+		fullUrl: null,
+		aesKey: null,
+		fileName: null,
+		contentType: "image/jpeg",
+	};
+
+	// Default 20 MiB cap rejects 20 MiB + 1 byte without buffering the full payload.
+	await assert.rejects(
+		() =>
+			downloadAndDecryptMedia(descriptor, {
+				fetch: async () => new Response(new Uint8Array(20 * 1024 * 1024 + 1), { status: 200 }),
+			}),
+		/exceeds maximum size/,
+	);
+
+	// Content-Length header exceeding maxBytes rejects early before reading body chunks.
+	let contentLengthChunksPulled = 0;
+	let contentLengthAborted = false;
+	await assert.rejects(
+		() =>
+			downloadAndDecryptMedia(descriptor, {
+				maxBytes: 128,
+				fetch: async (_input, init) => {
+					init?.signal?.addEventListener("abort", () => {
+						contentLengthAborted = true;
+					});
+					const body = new ReadableStream<Uint8Array>(
+						{
+							pull(controller) {
+								contentLengthChunksPulled += 1;
+								controller.enqueue(new Uint8Array(256));
+								controller.close();
+							},
+						},
+						{ highWaterMark: 0 },
+					);
+					return new Response(body, {
+						status: 200,
+						headers: { "content-length": "256" },
+					});
+				},
+			}),
+		/exceeds maximum size/,
+	);
+	assert.equal(contentLengthChunksPulled, 0);
+	assert.equal(contentLengthAborted, true);
+
+	// Streaming response without Content-Length aborts as soon as accumulated bytes exceed maxBytes.
+	let streamedChunksPulled = 0;
+	let streamAborted = false;
+	await assert.rejects(
+		() =>
+			downloadAndDecryptMedia(descriptor, {
+				maxBytes: 128,
+				fetch: async (_input, init) => {
+					init?.signal?.addEventListener("abort", () => {
+						streamAborted = true;
+					});
+					const body = new ReadableStream<Uint8Array>(
+						{
+							pull(controller) {
+								streamedChunksPulled += 1;
+								if (streamedChunksPulled > 5) {
+									controller.close();
+									return;
+								}
+								controller.enqueue(new Uint8Array(64));
+							},
+						},
+						{ highWaterMark: 0 },
+					);
+					return new Response(body, { status: 200 });
+				},
+			}),
+		/exceeds maximum size/,
+	);
+	assert.equal(streamedChunksPulled, 3);
+	assert.equal(streamAborted, true);
+
+	// Payloads within maxBytes still download and decrypt cleanly.
+	const aesKey = Buffer.from("00112233445566778899aabbccddeeff", "hex");
+	const plaintext = Buffer.from("hello-bounded-media");
+	const encrypted = encryptIlinkMedia(plaintext, aesKey);
+	const decrypted = await downloadAndDecryptMedia(
+		{ ...descriptor, aesKey },
+		{
+			maxBytes: encrypted.byteLength,
+			fetch: async () => new Response(new Uint8Array(encrypted), { status: 200 }),
+		},
+	);
+	assert.deepEqual(decrypted, plaintext);
+});

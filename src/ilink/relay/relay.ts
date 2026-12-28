@@ -1,12 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Logger } from "../../logger.ts";
 import {
+	MAX_INBOUND_MEDIA_ITEMS,
 	normalizeInbound,
 	type IlinkInboundMessage,
 	type IlinkMediaRef,
 } from "../messages.ts";
 import { IlinkApiError, IlinkClient, type IlinkCredentials } from "../protocol.ts";
-import type { IlinkRelayState } from "../runtime.ts";
+import { isAllowedPeer, type IlinkCredentialsInput, type IlinkRelayState } from "../runtime.ts";
 import type { IlinkOutboxItem } from "../sender.ts";
 import { ILINK_SIGNATURE_HEADER, ILINK_TIMESTAMP_HEADER, verifyIlinkRequest } from "../signing.ts";
 import {
@@ -324,7 +325,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		}
 	}
 
-	function activeCredentials(): IlinkCredentials | null {
+	function activeCredentials(): IlinkCredentialsInput | null {
 		return state?.status === "active" && state.credentials ? state.credentials : null;
 	}
 
@@ -346,7 +347,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		}> = [];
 
 		for (const { raw, message } of entries) {
-			const descriptors = extractRawMedia(raw);
+			const descriptors = extractRawMedia(raw).slice(0, MAX_INBOUND_MEDIA_ITEMS);
 			if (descriptors.length === 0) continue;
 			const slots: Array<IlinkMediaRef | null> = Array.from(
 				{ length: descriptors.length },
@@ -406,7 +407,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		}
 	}
 
-	async function pollOnce(credentials: IlinkCredentials, current: IlinkRelayState): Promise<void> {
+	async function pollOnce(credentials: IlinkCredentialsInput, current: IlinkRelayState): Promise<void> {
 		const startedAt = now();
 		const updates = await clientFor(credentials).getUpdates(
 			pollCursor,
@@ -432,8 +433,13 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 			normalizedEntries.push({ raw, message });
 		}
 		if (current.mediaEnabled && normalizedEntries.length > 0) {
-			await bridgeInboundMedia(normalizedEntries);
-			if (stop.signal.aborted) return;
+			const authorizedEntries = normalizedEntries.filter(({ message }) =>
+				isAllowedPeer(message.fromUserId, current.allowedUsers ?? null, credentials.ownerUserId ?? null),
+			);
+			if (authorizedEntries.length > 0) {
+				await bridgeInboundMedia(authorizedEntries);
+				if (stop.signal.aborted) return;
+			}
 		}
 		const messages = normalizedEntries.map((entry) => entry.message);
 		if (messages.length === 0) {

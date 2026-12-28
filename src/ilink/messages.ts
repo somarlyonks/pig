@@ -37,6 +37,7 @@ export type NormalizeResult =
 
 const MAX_INBOUND_TEXT = 8_000;
 const MAX_ID_LENGTH = 200;
+export const MAX_INBOUND_MEDIA_ITEMS = 16;
 
 function itemKind(type: number | undefined): string {
 	switch (type) {
@@ -168,7 +169,7 @@ export function isInboundMessage(value: unknown): value is IlinkInboundMessage {
 		record.kinds.every((kind) => typeof kind === "string") &&
 		(record.media === undefined ||
 			(Array.isArray(record.media) &&
-				record.media.length <= 16 &&
+				record.media.length <= MAX_INBOUND_MEDIA_ITEMS &&
 				record.media.every((item) => isMediaRef(item))))
 	);
 }

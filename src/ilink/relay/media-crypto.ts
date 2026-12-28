@@ -24,6 +24,7 @@ const TRUSTED_MEDIA_HOSTS = new Set([
 	"thirdwx.qlogo.cn",
 ]);
 const MAX_MEDIA_REDIRECTS = 3;
+export const DEFAULT_MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 
 export function isTrustedIlinkMediaUrl(
 	url: string,
@@ -210,12 +211,51 @@ export function randomMediaKey(index: number, ext: string): string {
 	return `${randomBytes(16).toString("hex")}-${index}.${safeExt}`;
 }
 
+async function readBoundedResponse(
+	response: Response,
+	maxBytes: number,
+	onOverflow: () => void,
+): Promise<Uint8Array> {
+	if (!response.body) {
+		const payload = new Uint8Array(await response.arrayBuffer());
+		if (payload.byteLength > maxBytes) {
+			onOverflow();
+			throw new Error(`iLink CDN media exceeds maximum size (${payload.byteLength} > ${maxBytes} bytes)`);
+		}
+		return payload;
+	}
+	const reader = response.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let totalBytes = 0;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			totalBytes += value.byteLength;
+			if (totalBytes > maxBytes) {
+				await reader.cancel().catch(() => {});
+				onOverflow();
+				throw new Error(`iLink CDN media exceeds maximum size (> ${maxBytes} bytes)`);
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	return Buffer.concat(chunks, totalBytes);
+}
+
 export async function downloadAndDecryptMedia(
 	descriptor: RawMediaDescriptor,
-	options: { cdnBaseUrl?: string; fetch?: typeof fetch; signal?: AbortSignal } = {},
+	options: { cdnBaseUrl?: string; fetch?: typeof fetch; signal?: AbortSignal; maxBytes?: number } = {},
 ): Promise<Buffer> {
 	const fetchImpl = options.fetch ?? fetch;
 	const cdnBaseUrl = options.cdnBaseUrl ?? ILINK_DEFAULT_CDN_URL;
+	const maxBytes = options.maxBytes ?? DEFAULT_MAX_MEDIA_BYTES;
+	if (!Number.isFinite(maxBytes) || maxBytes < 0) {
+		throw new Error("iLink media maxBytes must be a non-negative finite number");
+	}
 	let url =
 		descriptor.fullUrl ||
 		(descriptor.encryptQueryParam
@@ -224,26 +264,52 @@ export async function downloadAndDecryptMedia(
 	if (!url) {
 		throw new Error("iLink media descriptor has no download URL");
 	}
-	let response: Response;
-	for (let hops = 0; ; hops += 1) {
-		if (!isTrustedIlinkMediaUrl(url, cdnBaseUrl)) {
-			throw new Error(`Untrusted iLink CDN media URL: ${url}`);
+	const controller = new AbortController();
+	const onAbort = () => controller.abort(options.signal?.reason);
+	if (options.signal) {
+		if (options.signal.aborted) {
+			controller.abort(options.signal.reason);
+		} else {
+			options.signal.addEventListener("abort", onAbort, { once: true });
 		}
-		response = await fetchImpl(url, {
-			method: "GET",
-			redirect: "manual",
-			...(options.signal ? { signal: options.signal } : {}),
-		});
-		const location = response.headers.get("location");
-		if (response.status < 300 || response.status >= 400 || !location) break;
-		if (hops >= MAX_MEDIA_REDIRECTS) {
-			throw new Error("iLink CDN redirected too many times");
+	}
+	try {
+		let response: Response;
+		for (let hops = 0; ; hops += 1) {
+			if (!isTrustedIlinkMediaUrl(url, cdnBaseUrl)) {
+				throw new Error(`Untrusted iLink CDN media URL: ${url}`);
+			}
+			response = await fetchImpl(url, {
+				method: "GET",
+				redirect: "manual",
+				signal: controller.signal,
+			});
+			const location = response.headers.get("location");
+			if (response.status < 300 || response.status >= 400 || !location) break;
+			await response.body?.cancel().catch(() => {});
+			if (hops >= MAX_MEDIA_REDIRECTS) {
+				throw new Error("iLink CDN redirected too many times");
+			}
+			url = new URL(location, url).href;
 		}
-		url = new URL(location, url).href;
+		if (!response.ok) {
+			await response.body?.cancel().catch(() => {});
+			throw new Error(`CDN download failed (${response.status})`);
+		}
+		const contentLengthHeader = response.headers.get("content-length");
+		if (contentLengthHeader !== null && contentLengthHeader.trim() !== "") {
+			const contentLength = Number(contentLengthHeader);
+			if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+				await response.body?.cancel().catch(() => {});
+				controller.abort();
+				throw new Error(
+					`iLink CDN media exceeds maximum size (${contentLength} > ${maxBytes} bytes)`,
+				);
+			}
+		}
+		const payload = await readBoundedResponse(response, maxBytes, () => controller.abort());
+		return descriptor.aesKey ? decryptIlinkMedia(payload, descriptor.aesKey) : Buffer.from(payload);
+	} finally {
+		options.signal?.removeEventListener("abort", onAbort);
 	}
-	if (!response.ok) {
-		throw new Error(`CDN download failed (${response.status})`);
-	}
-	const payload = new Uint8Array(await response.arrayBuffer());
-	return descriptor.aesKey ? decryptIlinkMedia(payload, descriptor.aesKey) : Buffer.from(payload);
 }
