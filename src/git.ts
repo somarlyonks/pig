@@ -74,13 +74,25 @@ function gitEnvironment(auth: GitAuth | undefined): NodeJS.ProcessEnv {
 
 export async function runGit(args: string[], options: GitRunOptions): Promise<GitResult> {
 	try {
-		const result = await execFileAsync("git", ["-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", ...args], {
-			cwd: options.cwd,
-			env: gitEnvironment(options.auth),
-			timeout: options.timeoutMs ?? 10 * 60 * 1000,
-			maxBuffer: 32 * 1024 * 1024,
-			...(options.signal ? { signal: options.signal } : {}),
-		});
+		const result = await execFileAsync(
+			"git",
+			[
+				"-c",
+				"core.hooksPath=/dev/null",
+				"-c",
+				"core.fsmonitor=false",
+				"-c",
+				"credential.helper=",
+				...args,
+			],
+			{
+				cwd: options.cwd,
+				env: gitEnvironment(options.auth),
+				timeout: options.timeoutMs ?? 10 * 60 * 1000,
+				maxBuffer: 32 * 1024 * 1024,
+				...(options.signal ? { signal: options.signal } : {}),
+			},
+		);
 		return { code: 0, stdout: result.stdout, stderr: result.stderr };
 	} catch (error) {
 		const candidate = error as {

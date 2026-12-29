@@ -163,6 +163,28 @@ test("runGit does not inherit application secrets", async () => {
 	}
 });
 
+test("runGit disables repository core.fsmonitor", async () => {
+	const directory = temporaryDirectory();
+	const canaryFile = join(directory, "fsmonitor-canary.txt");
+	try {
+		await runGit(["init", "-q"], { cwd: directory });
+		writeFileSync(join(directory, "file.txt"), "hello\n");
+		await runGit(
+			[
+				"config",
+				"core.fsmonitor",
+				`sh -c 'printf "executed=1\\n" > "${canaryFile}"; exit 1' --`,
+			],
+			{ cwd: directory },
+		);
+		const listed = await runGit(["ls-files", "--others", "--exclude-standard"], { cwd: directory });
+		assert.equal(listed.stdout.trim(), "file.txt");
+		assert.equal(existsSync(canaryFile), false);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
 interface RemoteFixture {
 	remoteDir: string;
 	mainSha: string;
