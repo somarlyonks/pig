@@ -66,6 +66,7 @@ const DEFAULT_EXEC_TIMEOUT_MS = 120_000;
 const MAX_EXEC_TIMEOUT_MS = 600_000;
 const MAX_EXEC_OUTPUT_BYTES = 64 * 1024;
 const SANDBOX_TTL_SECONDS = 86_400;
+const REAP_ORPHANS_CONCURRENCY = 4;
 
 /**
  * Generates a short, valid, unique container name per brief invocation,
@@ -217,15 +218,25 @@ export class AppleContainerSandboxProvider implements BriefSandboxProvider {
 				orphanIds.push(id);
 			}
 		}
-		for (const id of orphanIds) {
-			await execFileAsync(this.bin, ["stop", "--time", "5", id], {
-				timeout: 15_000,
-			}).catch(() => undefined);
-			await execFileAsync(this.bin, ["delete", "--force", id], {
-				timeout: 15_000,
-			}).catch(() => undefined);
-		}
 		if (orphanIds.length > 0) {
+			let nextIndex = 0;
+			const workerCount = Math.min(REAP_ORPHANS_CONCURRENCY, orphanIds.length);
+			await Promise.all(
+				Array.from({ length: workerCount }, async () => {
+					for (;;) {
+						const index = nextIndex;
+						nextIndex += 1;
+						const id = orphanIds[index];
+						if (id === undefined) return;
+						await execFileAsync(this.bin, ["stop", "--time", "5", id], {
+							timeout: 15_000,
+						}).catch(() => undefined);
+						await execFileAsync(this.bin, ["delete", "--force", id], {
+							timeout: 15_000,
+						}).catch(() => undefined);
+					}
+				}),
+			);
 			this.config.logger.info("Reaped orphaned per-brief microVM sandboxes", {
 				count: orphanIds.length,
 				sandboxes: orphanIds,

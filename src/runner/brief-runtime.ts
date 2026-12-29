@@ -808,15 +808,24 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 	}
 
 	async close(): Promise<void> {
-		for (const control of this.controls.values()) {
-			control.controller.abort(new Error("Runner shutting down."));
-			if (control.conversation) {
-				await control.conversation.abort(BACKGROUND_CONTEXT).catch(() => undefined);
-			}
-			if (control.sandbox) {
-				await control.sandbox.close().catch(() => undefined);
-			}
+		const activeControls = [...this.controls.values()].map((control) => ({
+			controller: control.controller,
+			conversation: control.conversation,
+			sandbox: control.sandbox,
+		}));
+		for (const { controller } of activeControls) {
+			controller.abort(new Error("Runner shutting down."));
 		}
+		await Promise.allSettled(
+			activeControls.map(async ({ conversation, sandbox }) => {
+				if (conversation) {
+					await conversation.abort(BACKGROUND_CONTEXT).catch(() => undefined);
+				}
+				if (sandbox) {
+					await sandbox.close().catch(() => undefined);
+				}
+			}),
+		);
 		if (this.inFlight.size > 0) {
 			const pending = Promise.allSettled([...this.inFlight.values()]);
 			let graceTimer: ReturnType<typeof setTimeout> | undefined;
