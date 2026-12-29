@@ -28,7 +28,7 @@ Users interact by commenting on an issue or pull request:
 
 An explicit keyword (`fix`, `review`, `cancel`, `stop`, `help`) is resolved at planning time and costs no model call. Any other text becomes an `intent` job: admission is committed first without joining the per-repository serial chain, then the job verifies authorization and resolves the text into work, review, cancel, help, or a reply — using the dedicated decision model (`PIG_DECISION_MODEL`, such as `gateway/subq/subq-snap-1.3` over `<gateway>/systemone`) when configured, or the repository's chat model otherwise — and records that resolution in its checkpoint so a retry reuses it. Control intents (`cancel`, `help`, `reply`) finish immediately without waiting behind active coding jobs (when a decision model resolves `reply`, the chat model writes a short answer if configured); coding intents (`work`, `review`) atomically attach to the repository's serial chain before starting work. This keeps the command key stable, makes the decision auditable, lets natural-language cancellation interrupt running work, and means a question or a compliment never turns into a pull request. A host that cannot run a model resolves nothing: it answers with a notice.
 
-An instance may also claim the repositories it serves (`PIG_REPOS`). A delivery for any other repository is recorded and ignored, so two PiG instances cannot both work the same repository by accident. An unparseable entry stops the instance instead of being dropped. Without a claim the instance serves every repository its App installation can reach, which is also what it hands the runner, so admission and execution always agree on the same set.
+An instance may also claim the repositories it serves (`PIG_REPOS`). A delivery for any other repository is ignored before admission, so two PiG instances cannot both work the same repository by accident. An unparseable entry stops the instance instead of being dropped. Without a claim the instance serves every repository its App installation can reach, which is also what it hands the runner, so admission and execution always agree on the same set.
 
 When an operator configures an allowlist, PiG acts only for those GitHub logins and ignores every other actor before admission, including automatic reviews of pull requests they opened. With no allowlist, any author the repository authorizes may use PiG.
 
@@ -72,7 +72,7 @@ Every `work` and `review` job is anchored to a real GitHub issue or pull request
 - `control` is repository-scoped and takes no anchor.
 - A console command may ask PiG to create the anchor (`anchor: auto`). PiG then creates one issue before preparing the workspace, and the job records the anchor number as a checkpoint before doing any work. This is the only way PiG creates an issue on its own.
 - Anchor creation is idempotent through a hidden marker carrying the job's idempotency key: an attempt, retry, or resumed job reuses an existing anchor instead of opening a second one, and a missing marker search never falls back to creating a duplicate.
-- A PiG-created anchor is a report location, not a command. It names the requesting login and its origin, and PiG adds no command text to it. Opening the issue plans no command, so PiG records that delivery and ignores it.
+- A PiG-created anchor is a report location, not a command. It names the requesting login and its origin, and PiG adds no command text to it. Opening the issue plans no command, so PiG ignores it without writing durable state.
 - The anchor unifies where a job reports, not what several commands mean. Two commands on one anchor are two jobs with two write targets, in admission order.
 
 ### Admission
@@ -84,7 +84,7 @@ Every webhook is verified from its raw body with `X-Hub-Signature-256`, parsed, 
 - A **repository record** tracks the tail of the per-repository job chain.
 - A **job task** and its **job document** are created atomically with those records.
 
-Ignored events (no mention, bot author, unsupported action) also record their delivery so a replay is a duplicate and no work is repeated.
+Ignored events (no mention, bot author, unsupported action, disallowed actor, unserved repository) return `202` without writing a delivery record so replays remain idempotent without growing storage.
 
 ### Task, conversation, and state
 
@@ -234,7 +234,7 @@ PiG has one durable job model and two hosts.
 
 **Cloudflare host (experimental):**
 
-- A Worker verifies webhooks with WebCrypto and routes each repository to its own Durable Object.
+- A Worker verifies webhooks with WebCrypto, pre-filters non-actionable events with `planWebhook` without waking a Durable Object, and routes actionable events to their repository Durable Object.
 - The Durable Object owns `pi-durable` SQLite storage and the `pig.job` task. It hibernates while idle and uses its alarm to wake for stored task deadlines and in-flight work.
 - It converts a PKCS#1 App key to PKCS#8 at startup, because the Workers runtime signs with WebCrypto, which accepts only PKCS#8.
 - Without a coding runner, it runs as an **orchestration host**: control jobs work, a natural-language mention is classified and answered by a model, work and review become a single notice naming the missing execution host, and automatic reviews are ignored. The notice never claims that natural language needs a model, because it does not. A model call is one HTTPS request, so it needs no execution host; only code changes and reviews do.

@@ -1,19 +1,13 @@
 import type { ExportedHandler } from "@cloudflare/workers-types";
-import { readBoundedRequestBody } from "../bounded-body.ts";
 import { PIG_CAPABILITIES } from "../dispatch/capabilities.ts";
 import { parseDispatchEnvelope } from "../dispatch/input.ts";
-import { dispatchIdempotencyKey, dispatchRepository, isValidDispatchKey } from "../dispatch/plan.ts";
+import { dispatchRepository, isValidDispatchKey } from "../dispatch/plan.ts";
 import {
 	ILINK_ROUTE_PREFIX,
 	ilinkDoRequest,
 	routeIlinkRequest,
 } from "../ilink/http.ts";
 import { isRepositoryName, repoKey } from "../repositories.ts";
-import { extractRepository } from "../webhooks/extract.ts";
-import {
-	hasValidWebhookSignatureHeader,
-	verifyWebhookSignatureWebCrypto,
-} from "../webhooks/verify-webcrypto.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
 import { r2MediaStore } from "./do-host.ts";
 import { handleRunner } from "./runner-complete.ts";
@@ -23,6 +17,7 @@ import type { CloudflareEnv } from "./env.ts";
 import { IlinkDurableObject } from "./ilink-do.ts";
 import { handleRunnerModelProxy } from "./model-proxy.ts";
 import { RepoDurableObject } from "./repo-do.ts";
+import { handleWebhook } from "./webhook.ts";
 import { errorMessage } from "../error-text.ts";
 
 function json(body: unknown, status = 200): Response {
@@ -44,43 +39,6 @@ const handleRunnerRepos = createRunnerReposHandler();
  */
 function stubFor(env: CloudflareEnv, repo: string) {
 	return env.REPOS.get(env.REPOS.idFromName(repoKey(repo)));
-}
-
-const MAX_WEBHOOK_BODY_BYTES = 10 * 1024 * 1024;
-
-async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Response> {
-	const signature = request.headers.get("x-hub-signature-256");
-	if (!env.PIG_WEBHOOK_SECRET || !hasValidWebhookSignatureHeader(signature)) {
-		return json({ error: "invalid signature" }, 401);
-	}
-	const bodyResult = await readBoundedRequestBody(request, MAX_WEBHOOK_BODY_BYTES);
-	if (!bodyResult.ok) {
-		return json({ error: "payload too large" }, 413);
-	}
-	const body = bodyResult.buffer;
-	if (!(await verifyWebhookSignatureWebCrypto(env.PIG_WEBHOOK_SECRET, body, signature))) {
-		return json({ error: "invalid signature" }, 401);
-	}
-	const event = request.headers.get("x-github-event");
-	const deliveryId = request.headers.get("x-github-delivery");
-	if (!event || !deliveryId) {
-		return json({ error: "missing GitHub webhook headers" }, 400);
-	}
-	let payload: unknown;
-	try {
-		payload = JSON.parse(new TextDecoder().decode(body));
-	} catch {
-		return json({ error: "invalid JSON payload" }, 400);
-	}
-	const repo = extractRepository(payload);
-	if (!repo) {
-		return json({ ok: true, jobId: null, ignored: "no repository" }, 202);
-	}
-	return stubFor(env, repo).fetch("https://pig-do/admit", {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ event, deliveryId, payload }),
-	});
 }
 
 async function handleRunnerConnect(request: Request, env: CloudflareEnv, url: URL): Promise<Response> {
@@ -163,7 +121,10 @@ const worker: ExportedHandler<CloudflareEnv> = {
 				if (request.method !== "POST") {
 					return json({ error: "method not allowed" }, 405);
 				}
-				return await handleWebhook(request, env);
+				return (await handleWebhook(
+					request as unknown as Request,
+					env as unknown as Parameters<typeof handleWebhook>[1],
+				)) as unknown as ReturnType<NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>>;
 			}
 			if (request.method === "GET" && url.pathname === "/api/capabilities") {
 				if (!isAdmin(request, env.PIG_ADMIN_TOKEN)) {

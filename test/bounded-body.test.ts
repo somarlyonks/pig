@@ -284,8 +284,23 @@ test("worker.fetch enforces pre-auth checks and bounded streaming reads on /api/
 	assert.equal(declaredRes.status, 413);
 	assert.equal(declaredStream.bytesPulled(), 0);
 
-	// 5. Valid signed webhook under limit succeeds.
-	const payload = JSON.stringify({ repository: { full_name: "acme/app" } });
+	// 5. Valid signed actionable webhook under limit succeeds.
+	const payload = JSON.stringify({
+		action: "created",
+		repository: { full_name: "acme/app" },
+		installation: { id: 42 },
+		issue: {
+			number: 7,
+			title: "Fix bug",
+			body: "Details",
+			user: { login: "alice" },
+		},
+		comment: {
+			id: 1001,
+			body: "@pig fix the parser",
+			user: { login: "alice", type: "User" },
+		},
+	});
 	const sig = `sha256=${createHmac("sha256", secret).update(payload).digest("hex")}`;
 	const okRes = await worker.fetch(
 		new Request("https://pig.example/api/github/webhooks", {

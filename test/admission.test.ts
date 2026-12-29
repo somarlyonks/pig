@@ -9,7 +9,7 @@ import {
 	type TaskId,
 } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { CommandDoc, JobDoc, RepoDoc } from "../src/durable/docs.ts";
+import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc } from "../src/durable/docs.ts";
 import {
 	admitDispatch,
 	admitWebhook,
@@ -165,25 +165,70 @@ test("admits once and deduplicates deliveries", async () => {
 	}
 });
 
-test("records ignored deliveries so replays are duplicates", async () => {
+test("ignores non-actionable deliveries and replays without persisting a DeliveryDoc", async () => {
 	const app = await setup();
 	try {
+		let commits = 0;
+		const originalCommit = app.harness.commit.bind(app.harness);
+		app.harness.commit = (async (...args: Parameters<Harness["commit"]>) => {
+			commits += 1;
+			return originalCommit(...args);
+		}) as Harness["commit"];
+
 		const ignored = await app.admit({
 			event: "issue_comment",
 			deliveryId: "delivery-ignore",
 			payload: issueComment("no mention here"),
 		});
 		assert.equal(ignored.status, 202);
+		assert.equal(ignored.body.ok, true);
 		assert.equal(ignored.body.jobId, null);
 		assert.equal(ignored.body.ignored, "no mention");
+		assert.equal(ignored.body.duplicate, undefined);
 
 		const replay = await app.admit({
 			event: "issue_comment",
 			deliveryId: "delivery-ignore",
 			payload: issueComment("no mention here"),
 		});
-		assert.equal(replay.body.duplicate, true);
+		assert.equal(replay.status, 202);
+		assert.equal(replay.body.ok, true);
 		assert.equal(replay.body.jobId, null);
+		assert.equal(replay.body.ignored, "no mention");
+		assert.equal(replay.body.duplicate, undefined);
+
+		assert.equal(commits, 0);
+		const doc = await app.harness.snapshot(DeliveryDoc, "d:delivery-ignore", BACKGROUND_CONTEXT);
+		assert.equal(doc, undefined);
+	} finally {
+		await app.harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("skips DeliveryDoc persistence when filterAdmission ignores a webhook", async () => {
+	const app = await setup(() => ({ kind: "ignore", reason: "filtered out" }));
+	try {
+		let commits = 0;
+		const originalCommit = app.harness.commit.bind(app.harness);
+		app.harness.commit = (async (...args: Parameters<Harness["commit"]>) => {
+			commits += 1;
+			return originalCommit(...args);
+		}) as Harness["commit"];
+
+		const ignored = await app.admit({
+			event: "issue_comment",
+			deliveryId: "delivery-filtered",
+			payload: issueComment("@pig fix the parser"),
+		});
+		assert.equal(ignored.status, 202);
+		assert.equal(ignored.body.ok, true);
+		assert.equal(ignored.body.jobId, null);
+		assert.equal(ignored.body.ignored, "filtered out");
+		assert.equal(ignored.body.duplicate, undefined);
+		assert.equal(commits, 0);
+
+		const doc = await app.harness.snapshot(DeliveryDoc, "d:delivery-filtered", BACKGROUND_CONTEXT);
+		assert.equal(doc, undefined);
 	} finally {
 		await app.harness.close(BACKGROUND_CONTEXT);
 	}

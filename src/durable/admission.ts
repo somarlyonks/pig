@@ -211,52 +211,57 @@ export async function admitWebhook<S extends { phase: string }, R>(
 		deps.allowedActors ?? [],
 		deps.servedRepos ?? [],
 	);
-	const key = deliveryKey(input.deliveryId);
 
 	if (plan.kind === "ignore") {
-		const outcome = await recordIgnoredDelivery(deps, key, now);
 		deps.logger.info("Webhook admitted", {
 			event: input.event,
 			deliveryId: input.deliveryId,
 			taskId: null,
 			ignored: plan.reason,
-			duplicate: outcome.duplicate,
+			duplicate: false,
 		});
 		return {
 			status: 202,
-			body: { ...accepted(outcome.duplicate, null), ignored: plan.reason },
+			body: { ...accepted(false, null), ignored: plan.reason },
 		};
 	}
 
 	const decision = deps.filterAdmission
 		? deps.filterAdmission(plan.admission)
 		: plan.admission;
-	const admission = isIgnoredDecision(decision) ? null : decision;
-	const ignoredReason = isIgnoredDecision(decision) ? decision.reason : null;
 
-	const outcome = admission
-		? await commitAdmission(deps, {
-				deliveryDocKey: key,
-				admission,
-				expiresAt: null,
-				now,
-			})
-		: { duplicate: (await recordIgnoredDelivery(deps, key, now)).duplicate, taskId: null, expired: false };
+	if (isIgnoredDecision(decision)) {
+		deps.logger.info("Webhook admitted", {
+			event: input.event,
+			deliveryId: input.deliveryId,
+			taskId: null,
+			ignored: decision.reason,
+			duplicate: false,
+		});
+		return {
+			status: 202,
+			body: { ...accepted(false, null), ignored: decision.reason },
+		};
+	}
+
+	const outcome = await commitAdmission(deps, {
+		deliveryDocKey: deliveryKey(input.deliveryId),
+		admission: decision,
+		expiresAt: null,
+		now,
+	});
 
 	deps.logger.info("Webhook admitted", {
 		event: input.event,
 		deliveryId: input.deliveryId,
 		taskId: outcome.taskId,
-		ignored: ignoredReason,
+		ignored: null,
 		duplicate: outcome.duplicate,
 	});
 
 	return {
 		status: 202,
-		body: {
-			...accepted(outcome.duplicate, outcome.taskId),
-			...(ignoredReason ? { ignored: ignoredReason } : {}),
-		},
+		body: accepted(outcome.duplicate, outcome.taskId),
 	};
 }
 
