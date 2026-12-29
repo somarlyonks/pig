@@ -56,7 +56,8 @@
         "PIG_TABLE_PREFIX": "pig_",
         "PIG_ILINK_TABLE_PREFIX": "ilink_",
         "PIG_ILINK_MEDIA_PUBLIC_URL": "https://pig.r2.somarl.com",
-        "PIG_ALLOWED_ACTORS": "somarlyonks",
+        "PIG_ILINK_GITHUB_ACTOR": "somarlyonks",
+        "PIG_ALLOWED_ACTORS": "somarlyonks,google-labs-stitch[bot]",
         "PIG_MODEL": "gateway/vercel/deepseek/deepseek-v4.1-flash",
         "PIG_DECISION_MODEL": "gateway/subq/subq-snap-1.3",
         "PIG_THINKING": "high"

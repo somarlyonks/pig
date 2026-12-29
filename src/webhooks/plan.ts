@@ -29,10 +29,15 @@ interface RepositoryWebhook {
 	repo: string;
 }
 
+function isExplicitlyAllowed(allowedActors: readonly string[], login: string): boolean {
+	const normalized = login.toLowerCase();
+	return allowedActors.some((actor) => actor.toLowerCase() === normalized);
+}
+
 /** An empty allowlist means "anyone the repository authorizes". */
 function actorAllowed(allowedActors: readonly string[], login: string): boolean {
 	if (allowedActors.length === 0) return true;
-	return allowedActors.includes(login.toLowerCase());
+	return isExplicitlyAllowed(allowedActors, login);
 }
 
 /** An empty list means "every repository this installation covers". */
@@ -71,9 +76,14 @@ function resolveRepository(payload: Record<string, unknown>): RepositoryWebhook 
 	return { installationId, repo };
 }
 
+function isOwnBot(login: string, appSlug: string): boolean {
+	return login.toLowerCase() === `${appSlug.toLowerCase()}[bot]`;
+}
+
 function isBot(login: string, type: string | null, appSlug: string): boolean {
 	if (type === "Bot") return true;
-	return login.toLowerCase() === `${appSlug.toLowerCase()}[bot]`;
+	if (login.toLowerCase().endsWith("[bot]")) return true;
+	return isOwnBot(login, appSlug);
 }
 
 function controlAdmission(
@@ -347,10 +357,16 @@ function handlePullRequest(
 	if (!pullRequest || number === null || !headSha || !login) {
 		return { kind: "ignore", reason: "malformed pull request" };
 	}
-	if (isBot(login, userType, appSlug)) {
+	if (isOwnBot(login, appSlug)) {
 		return { kind: "ignore", reason: "own pull request" };
 	}
-	if (!actorAllowed(allowedActors, login)) {
+	if (isBot(login, userType, appSlug)) {
+		// External bots only trigger automatic reviews when explicitly named in
+		// PIG_ALLOWED_ACTORS; an empty allowlist never admits bot-authored PRs.
+		if (!isExplicitlyAllowed(allowedActors, login)) {
+			return { kind: "ignore", reason: "bot author" };
+		}
+	} else if (!actorAllowed(allowedActors, login)) {
 		return { kind: "ignore", reason: "actor not allowed" };
 	}
 

@@ -84,7 +84,7 @@ Every webhook is verified from its raw body with `X-Hub-Signature-256`, parsed, 
 - A **repository record** tracks the tail of the per-repository job chain.
 - A **job task** and its **job document** are created atomically with those records.
 
-Ignored events (no mention, bot author, unsupported action, disallowed actor, unserved repository) return `202` without writing a delivery record so replays remain idempotent without growing storage.
+Ignored events (no mention, bot comments, PiG's own pull requests, bot pull requests not explicitly listed in `PIG_ALLOWED_ACTORS`, unsupported action, disallowed actor, unserved repository) return `202` without writing a delivery record so replays remain idempotent without growing storage. External bot pull requests trigger automatic reviews only when that bot login is explicitly named in `PIG_ALLOWED_ACTORS`; bot comments are always ignored.
 
 ### Task, conversation, and state
 
