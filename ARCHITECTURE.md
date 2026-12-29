@@ -219,7 +219,7 @@ permissions:
   allow: []                     # extra GitHub logins allowed without write access
 ```
 
-Configuration is trusted only from the default branch. A PR cannot change PiG's behavior until it is merged.
+Configuration is trusted only from the default branch. A PR cannot change PiG's behavior until it is merged. `.pig.yml` is parsed with a small subset parser supporting block mappings, single-line scalars, and block or inline lists rather than flow mappings (`{a: b}`), multi-line scalars (plain or block), anchors, aliases, or merge keys.
 
 ## 6.1 Deployment hosts
 

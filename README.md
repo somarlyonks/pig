@@ -364,7 +364,7 @@ permissions:
   allow: []                     # extra GitHub logins besides repo writers
 ```
 
-Behavior details, defaults, and edge cases are specified in [ARCHITECTURE.md](ARCHITECTURE.md).
+`.pig.yml` supports block mappings, single-line scalars, and block or inline lists rather than flow mappings (`{a: b}`), multi-line scalars (plain or block), anchors, aliases, or merge keys. Behavior details, defaults, and edge cases are specified in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## How durability works
 

@@ -77,3 +77,133 @@ test("falls back on malformed YAML", () => {
 	assert.equal(result.warnings.length, 1);
 	assert.match(result.warnings[0] ?? "", /Invalid YAML/);
 });
+
+test("supports inline comments, full-line comments, CRLF endings, and document markers", () => {
+	const defaults = defaultRepoConfig();
+	const input = [
+		"---",
+		"# Repository configuration",
+		"version: 1 # schema version",
+		"agent:",
+		"  model: anthropic/claude-sonnet-4-5 # inline comment",
+		"  thinking: high",
+		"  timeout_minutes: 25 # minutes",
+		"review: # review section",
+		"  auto: true # enabled",
+		"  request_changes_on: never # blocker | any | never",
+		"work:",
+		"  branch_prefix: pig/ # trailing slash",
+		"permissions:",
+		"  allow: [] # empty flow list",
+		"...",
+		"# trailing comment",
+	].join("\r\n");
+	const result = parseRepoConfig(input, defaults);
+	assert.deepEqual(result.warnings, []);
+	assert.equal(result.config.agent.model, "anthropic/claude-sonnet-4-5");
+	assert.equal(result.config.agent.thinking, "high");
+	assert.equal(result.config.agent.timeoutMinutes, 25);
+	assert.equal(result.config.review.auto, true);
+	assert.equal(result.config.review.requestChangesOn, "never");
+	assert.equal(result.config.work.branchPrefix, "pig/");
+	assert.deepEqual(result.config.permissions.allow, []);
+});
+
+test("supports block lists at indented and key-aligned indentation", () => {
+	const defaults = defaultRepoConfig();
+	const indented = parseRepoConfig(
+		`permissions:
+  allow:
+    - Alice
+    - bob-1
+    - "charlie"
+`,
+		defaults,
+	);
+	assert.deepEqual(indented.warnings, []);
+	assert.deepEqual(indented.config.permissions.allow, ["alice", "bob-1", "charlie"]);
+
+	const aligned = parseRepoConfig(
+		`permissions:
+  allow:
+  - alice
+  - bob
+work:
+  branch_prefix: bot/
+`,
+		defaults,
+	);
+	assert.deepEqual(aligned.warnings, []);
+	assert.deepEqual(aligned.config.permissions.allow, ["alice", "bob"]);
+	assert.equal(aligned.config.work.branchPrefix, "bot/");
+});
+
+test("supports quoted strings with # characters, colons, and escapes", () => {
+	const defaults = defaultRepoConfig();
+	const result = parseRepoConfig(
+		`agent:
+  model: "openai/gpt-5:high # not a comment" # real comment
+  thinking: 'low''s # still quoted' # trailing comment
+work:
+  branch_prefix: "pig\\x2f"
+permissions:
+  allow: ["alice", 'bob'] # flow list with quotes
+`,
+		defaults,
+	);
+	assert.deepEqual(result.warnings, []);
+	assert.equal(result.config.agent.model, "openai/gpt-5:high # not a comment");
+	assert.equal(result.config.agent.thinking, "low's # still quoted");
+	assert.equal(result.config.work.branchPrefix, "pig/");
+	assert.deepEqual(result.config.permissions.allow, ["alice", "bob"]);
+});
+
+test("tolerates unknown nested sections and empty values", () => {
+	const defaults = defaultRepoConfig();
+	const result = parseRepoConfig(
+		`version: 1
+agent:
+  model:
+custom:
+  nested:
+    flag: true
+    items:
+      - one
+      - two
+review:
+  allow_approve: true
+`,
+		defaults,
+	);
+	assert.deepEqual(result.warnings, ["agent.model must be a string"]);
+	assert.equal(result.config.agent.model, null);
+	assert.equal(result.config.review.allowApprove, true);
+});
+
+test("reports non-mapping roots cleanly", () => {
+	const defaults = defaultRepoConfig();
+	for (const input of ["just-a-scalar", "- alice\n- bob\n", "# comment only\n", "---\n...\n"]) {
+		const result = parseRepoConfig(input, defaults);
+		assert.deepEqual(result.config, defaults);
+		assert.deepEqual(result.warnings, ["Configuration must be a YAML mapping"]);
+	}
+});
+
+test("falls back with Invalid YAML on malformed syntax", () => {
+	const defaults = defaultRepoConfig();
+	const malformedCases = [
+		'agent:\n  model: "unterminated',
+		"agent:\n  model: 'unterminated",
+		"agent:\n\tmodel: sonnet",
+		"agent:\n  model: sonnet\n  not a mapping line",
+		"permissions:\n  allow: [alice, , bob]",
+		"agent:\n  model: |\n    multiline",
+	];
+	for (const input of malformedCases) {
+		const result = parseRepoConfig(input, defaults);
+		assert.deepEqual(result.config, defaults);
+		assert.equal(result.warnings.length, 1);
+		assert.match(result.warnings[0] ?? "", /^Invalid YAML:/);
+	}
+});
+
