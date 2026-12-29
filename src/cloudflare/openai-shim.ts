@@ -257,6 +257,7 @@ async function buildStatusError(response: Response): Promise<APIError> {
 function createSseStream(
 	response: Response,
 	controller: AbortController,
+	callerSignal: AbortSignal | undefined,
 	cleanupSignal: () => void,
 ): AsyncIterable<unknown> {
 	let consumed = false;
@@ -311,7 +312,19 @@ function createSseStream(
 
 			try {
 				for (;;) {
-					const { done, value } = await reader.read();
+					if (callerSignal?.aborted) {
+						throw new APIUserAbortError({ cause: callerSignal.reason });
+					}
+					let result: Awaited<ReturnType<typeof reader.read>>;
+					try {
+						result = await reader.read();
+					} catch (error) {
+						if (callerSignal?.aborted) {
+							throw new APIUserAbortError({ cause: callerSignal.reason ?? error });
+						}
+						throw error;
+					}
+					const { done, value } = result;
 					if (done) {
 						const trailing = processEvents(decoder.end());
 						for (const item of trailing.items) {
@@ -372,7 +385,22 @@ function wrapResponsePromise<T>(
 	};
 }
 
+function assertNoClientRetries(maxRetries: number | undefined): void {
+	if (maxRetries !== undefined && maxRetries > 0) {
+		throw new OpenAIError(
+			`OpenAI Cloudflare shim does not support maxRetries (${maxRetries}). ` +
+				`Pass maxRetries: 0 (or omit it); retries are handled by retryProviderRequest.`,
+		);
+	}
+}
+
 export class OpenAI {
+	static readonly OpenAIError = OpenAIError;
+	static readonly APIError = APIError;
+	static readonly APIConnectionError = APIConnectionError;
+	static readonly APIConnectionTimeoutError = APIConnectionTimeoutError;
+	static readonly APIUserAbortError = APIUserAbortError;
+
 	readonly apiKey: string | null;
 	readonly baseURL: string;
 	readonly timeout: number | undefined;
@@ -381,6 +409,7 @@ export class OpenAI {
 	readonly #defaultHeaders: HeadersInput | undefined;
 
 	constructor(options: OpenAIClientOptions = {}) {
+		assertNoClientRetries(options.maxRetries);
 		this.apiKey = typeof options.apiKey === "string" && options.apiKey.length > 0
 			? options.apiKey
 			: null;
@@ -414,6 +443,7 @@ export class OpenAI {
 		params: Record<string, unknown>,
 		requestOptions?: ChatCompletionRequestOptions,
 	): Promise<ResponseWithData<unknown>> {
+		assertNoClientRetries(requestOptions?.maxRetries);
 		const callerSignal = requestOptions?.signal;
 		if (callerSignal?.aborted) {
 			throw new APIUserAbortError({ cause: callerSignal.reason });
@@ -486,7 +516,7 @@ export class OpenAI {
 
 		if (params["stream"]) {
 			return {
-				data: createSseStream(response, controller, cleanupSignal),
+				data: createSseStream(response, controller, callerSignal, cleanupSignal),
 				response,
 			};
 		}
@@ -494,6 +524,11 @@ export class OpenAI {
 		try {
 			const data: unknown = await response.json();
 			return { data, response };
+		} catch (error) {
+			if (callerSignal?.aborted) {
+				throw new APIUserAbortError({ cause: callerSignal.reason ?? error });
+			}
+			throw error;
 		} finally {
 			cleanupSignal();
 		}

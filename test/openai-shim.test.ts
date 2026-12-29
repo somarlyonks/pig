@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { build as esbuild } from "esbuild";
 import type { Api, Context, Model, UserMessage } from "@earendil-works/pi-ai";
@@ -22,6 +22,52 @@ import OpenAI, {
 } from "../src/cloudflare/openai-shim.ts";
 
 const execFileAsync = promisify(execFile);
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+function stripJsoncComments(source: string): string {
+	let out = "";
+	let inString = false;
+	let escaped = false;
+	for (let i = 0; i < source.length; i++) {
+		const ch = source[i]!;
+		const next = source[i + 1];
+		if (inString) {
+			out += ch;
+			if (escaped) {
+				escaped = false;
+			} else if (ch === "\\") {
+				escaped = true;
+			} else if (ch === '"') {
+				inString = false;
+			}
+			continue;
+		}
+		if (ch === '"') {
+			inString = true;
+			out += ch;
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			while (i < source.length && source[i] !== "\n") {
+				i++;
+			}
+			if (i < source.length) {
+				out += "\n";
+			}
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
+				i++;
+			}
+			i++;
+			continue;
+		}
+		out += ch;
+	}
+	return out;
+}
 
 interface RunningServer {
 	baseUrl: string;
@@ -434,6 +480,119 @@ test("enforces requestOptions.signal aborts, requestOptions.timeout, and network
 	}
 });
 
+test("classifies mid-stream SSE aborts and non-streaming body-read aborts as APIUserAbortError", async () => {
+	const openResponses: ServerResponse[] = [];
+	let mode: "sse" | "json" = "sse";
+	let onHeadersSent: (() => void) | undefined;
+
+	const server = await startServer((req, res) => {
+		req.resume();
+		openResponses.push(res);
+		if (mode === "sse") {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write(
+				`data: ${JSON.stringify({ id: "chunk-1", choices: [{ delta: { content: "hello" } }] })}\n\n`,
+			);
+			return;
+		}
+		res.writeHead(200, { "content-type": "application/json" });
+		res.write('{"id":"partial"');
+		onHeadersSent?.();
+	});
+
+	try {
+		const client = new OpenAI({ apiKey: "sk-mid-abort", baseURL: server.baseUrl });
+
+		// 1. Mid-stream SSE abort after yielding first chunk
+		const sseAbort = new AbortController();
+		const { data } = await client.chat.completions
+			.create({ model: "m", messages: [], stream: true }, { signal: sseAbort.signal })
+			.withResponse();
+
+		const received: unknown[] = [];
+		await assert.rejects(
+			async () => {
+				for await (const chunk of data as AsyncIterable<unknown>) {
+					received.push(chunk);
+					setTimeout(() => sseAbort.abort(new Error("cancelled mid-stream")), 15);
+				}
+			},
+			(error: unknown) =>
+				error instanceof APIUserAbortError &&
+				error instanceof OpenAI.APIUserAbortError &&
+				error.status === undefined,
+		);
+		assert.deepEqual(received, [{ id: "chunk-1", choices: [{ delta: { content: "hello" } }] }]);
+
+		// 2. Non-streaming response.json() body-read abort after headers arrive
+		mode = "json";
+		const bodyAbort = new AbortController();
+		onHeadersSent = () => {
+			setTimeout(() => bodyAbort.abort(new Error("cancelled during body read")), 15);
+		};
+		await assert.rejects(
+			() =>
+				client.chat.completions
+					.create({ model: "m", messages: [], stream: false }, { signal: bodyAbort.signal })
+					.withResponse(),
+			(error: unknown) =>
+				error instanceof APIUserAbortError && error instanceof OpenAI.APIUserAbortError,
+		);
+	} finally {
+		for (const res of openResponses) {
+			res.destroy();
+		}
+		await server.close();
+	}
+});
+
+test("exposes static error classes on OpenAI and fails loudly on positive maxRetries", async () => {
+	assert.equal(OpenAI.OpenAIError, OpenAIError);
+	assert.equal(OpenAI.APIError, APIError);
+	assert.equal(OpenAI.APIConnectionError, APIConnectionError);
+	assert.equal(OpenAI.APIConnectionTimeoutError, APIConnectionTimeoutError);
+	assert.equal(OpenAI.APIUserAbortError, APIUserAbortError);
+
+	const apiErr = new APIError(400, { message: "bad request" }, undefined, undefined);
+	assert.ok(apiErr instanceof OpenAI.APIError);
+	assert.ok(apiErr instanceof OpenAI.OpenAIError);
+
+	// Constructor accepts maxRetries: 0 and rejects maxRetries > 0
+	const zeroRetryClient = new OpenAI({
+		apiKey: "sk-ok",
+		maxRetries: 0,
+		fetch: async () =>
+			new Response(JSON.stringify({ id: "ok" }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			}),
+	});
+	const okResult = await zeroRetryClient.chat.completions.create(
+		{ model: "m", messages: [], stream: false },
+		{ maxRetries: 0 },
+	);
+	assert.deepEqual(okResult, { id: "ok" });
+
+	assert.throws(
+		() => new OpenAI({ apiKey: "sk-bad", maxRetries: 2 }),
+		(error: unknown) =>
+			error instanceof OpenAI.OpenAIError &&
+			/maxRetries/.test(error.message) &&
+			/retryProviderRequest/.test(error.message),
+	);
+
+	await assert.rejects(
+		() =>
+			zeroRetryClient.chat.completions
+				.create({ model: "m", messages: [] }, { maxRetries: 1 })
+				.withResponse(),
+		(error: unknown) =>
+			error instanceof OpenAI.OpenAIError &&
+			/maxRetries/.test(error.message) &&
+			/retryProviderRequest/.test(error.message),
+	);
+});
+
 test("fails loudly when unimplemented OpenAI namespaces or methods are accessed", () => {
 	const client = new OpenAI({ apiKey: "sk-guard" }) as unknown as Record<string, unknown>;
 	assert.throws(
@@ -457,7 +616,6 @@ test("fails loudly when unimplemented OpenAI namespaces or methods are accessed"
 });
 
 test("openAICompletionsApi paired with the shim matches real openai SDK outputs for streaming and errors", async () => {
-	const repoRoot = resolve(new URL("..", import.meta.url).pathname);
 	const bundleDir = mkdtempSync(join(tmpdir(), "pig-openai-shim-parity-"));
 	const bundleFile = join(bundleDir, "shimmed-openai-completions.mjs");
 
@@ -465,7 +623,7 @@ test("openAICompletionsApi paired with the shim matches real openai SDK outputs 
 		stdin: {
 			contents:
 				'export { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";',
-			resolveDir: repoRoot,
+			resolveDir: REPO_ROOT,
 			loader: "ts",
 		},
 		bundle: true,
@@ -473,7 +631,7 @@ test("openAICompletionsApi paired with the shim matches real openai SDK outputs 
 		platform: "neutral",
 		mainFields: ["module", "main"],
 		alias: {
-			openai: resolve(repoRoot, "src/cloudflare/openai-shim.ts"),
+			openai: resolve(REPO_ROOT, "src/cloudflare/openai-shim.ts"),
 		},
 		outfile: bundleFile,
 	});
@@ -721,22 +879,30 @@ test("openAICompletionsApi paired with the shim matches real openai SDK outputs 
 	}
 });
 
-test("wrangler dry-run bundle excludes node_modules/openai and includes openai-shim.ts", async () => {
-	const repoRoot = resolve(new URL("..", import.meta.url).pathname);
-	const outDir = mkdtempSync(join(tmpdir(), "pig-cf-meta-"));
-	const metaFile = join(outDir, "meta.json");
-	const wranglerBin = resolve(repoRoot, "node_modules/wrangler/bin/wrangler.js");
+test("worker esbuild bundle using wrangler.jsonc alias excludes node_modules/openai and includes openai-shim.ts", async () => {
+	const wranglerConfig = JSON.parse(
+		stripJsoncComments(readFileSync(resolve(REPO_ROOT, "wrangler.jsonc"), "utf8")),
+	) as { alias?: Record<string, string> };
+	assert.ok(wranglerConfig.alias?.["openai"], "Expected alias.openai in wrangler.jsonc");
+
+	const resolvedAlias = Object.fromEntries(
+		Object.entries(wranglerConfig.alias).map(([key, target]) => [key, resolve(REPO_ROOT, target)]),
+	);
+	const outDir = mkdtempSync(join(tmpdir(), "pig-cf-esbuild-meta-"));
 
 	try {
-		await execFileAsync(
-			process.execPath,
-			[wranglerBin, "deploy", "--dry-run", "--outdir", outDir, "--metafile", metaFile],
-			{ cwd: repoRoot },
-		);
-		const meta = JSON.parse(readFileSync(metaFile, "utf8")) as {
-			inputs: Record<string, unknown>;
-		};
-		const inputKeys = Object.keys(meta.inputs);
+		const result = await esbuild({
+			entryPoints: [resolve(REPO_ROOT, "src/cloudflare/worker.ts")],
+			bundle: true,
+			metafile: true,
+			format: "esm",
+			platform: "neutral",
+			mainFields: ["module", "main"],
+			external: ["cloudflare:*", "node:*"],
+			alias: resolvedAlias,
+			outfile: join(outDir, "worker.js"),
+		});
+		const inputKeys = Object.keys(result.metafile.inputs);
 		const openaiModules = inputKeys.filter((key) =>
 			/(^|\/)node_modules\/openai(\/|$)/.test(key),
 		);
@@ -753,3 +919,46 @@ test("wrangler dry-run bundle excludes node_modules/openai and includes openai-s
 		rmSync(outDir, { recursive: true, force: true });
 	}
 });
+
+test(
+	"wrangler dry-run bundle excludes node_modules/openai and includes openai-shim.ts",
+	{ skip: process.env["PIG_CF_BUNDLE_TEST"] !== "1" },
+	async () => {
+		const outDir = mkdtempSync(join(tmpdir(), "pig-cf-meta-"));
+		const metaFile = join(outDir, "meta.json");
+		const wranglerBin = resolve(REPO_ROOT, "node_modules/wrangler/bin/wrangler.js");
+
+		try {
+			await execFileAsync(
+				process.execPath,
+				[wranglerBin, "deploy", "--dry-run", "--outdir", outDir, "--metafile", metaFile],
+				{
+					cwd: REPO_ROOT,
+					env: {
+						...process.env,
+						HOME: outDir,
+						XDG_CONFIG_HOME: outDir,
+					},
+				},
+			);
+			const meta = JSON.parse(readFileSync(metaFile, "utf8")) as {
+				inputs: Record<string, unknown>;
+			};
+			const inputKeys = Object.keys(meta.inputs);
+			const openaiModules = inputKeys.filter((key) =>
+				/(^|\/)node_modules\/openai(\/|$)/.test(key),
+			);
+			assert.deepEqual(
+				openaiModules,
+				[],
+				`Expected zero node_modules/openai modules in Worker bundle, found: ${openaiModules.slice(0, 5).join(", ")}`,
+			);
+			assert.ok(
+				inputKeys.some((key) => key.endsWith("src/cloudflare/openai-shim.ts")),
+				"Expected src/cloudflare/openai-shim.ts in Worker bundle metafile",
+			);
+		} finally {
+			rmSync(outDir, { recursive: true, force: true });
+		}
+	},
+);
