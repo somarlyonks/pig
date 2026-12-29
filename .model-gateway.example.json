@@ -1,10 +1,10 @@
 {
-    "baseUrl": "https://your-gateway.example/v1",
-    "apiKey": "sk-replace-me",
-    "models": [
-        {
-            "id": "vercel/deepseek/deepseek-v4.1-flash",
-            "alias": "deepseek/deepseek-flash"
-        }
-    ]
+	"baseUrl": "https://your-gateway.example/v1",
+	"apiKey": "sk-replace-me",
+	"models": [
+		{
+			"id": "vercel/deepseek/deepseek-v4.1-flash",
+			"alias": "deepseek/deepseek-flash"
+		}
+	]
 }

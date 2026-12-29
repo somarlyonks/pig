@@ -26,6 +26,8 @@ const MODEL_FIELDS = new Set([
 	"contextWindow",
 	"maxTokens",
 	"cost",
+	"compat",
+	"thinkingLevelMap",
 ]);
 const COST_FIELDS = new Set(["input", "output", "cacheRead", "cacheWrite"]);
 
@@ -47,6 +49,14 @@ export interface ModelGatewayModel {
 	contextWindow: number | null;
 	maxTokens: number | null;
 	cost: ModelCost | null;
+	compat?: Record<string, unknown> | null;
+	thinkingLevelMap?: Record<string, unknown> | null;
+}
+
+export interface SerializedModelGateway {
+	baseUrl: string;
+	apiKey: string;
+	models: Array<Record<string, unknown>>;
 }
 
 export interface ModelGatewayConfig {
@@ -129,8 +139,16 @@ export function gatewayModel(
 ): Model<Api> {
 	const spec = catalogModel(entry.alias ?? entry.id, lookupCatalogModel);
 	const wire = spec?.api === CHAT_COMPLETIONS_API ? spec : undefined;
-	const thinkingLevelMap = wire?.thinkingLevelMap;
-	const compat = wire?.compat;
+	const thinkingLevelMap = (entry.thinkingLevelMap ?? wire?.thinkingLevelMap) as
+		| Model<Api>["thinkingLevelMap"]
+		| undefined;
+	const compat = (
+		entry.compat
+			? wire?.compat && typeof wire.compat === "object"
+				? { ...(wire.compat as Record<string, unknown>), ...entry.compat }
+				: { ...entry.compat }
+			: wire?.compat
+	) as Model<Api>["compat"] | undefined;
 	return {
 		id: entry.id,
 		name: entry.name ?? spec?.name ?? entry.id,
@@ -144,6 +162,57 @@ export function gatewayModel(
 		maxTokens: entry.maxTokens ?? spec?.maxTokens ?? DEFAULT_MAX_TOKENS,
 		...(thinkingLevelMap ? { thinkingLevelMap } : {}),
 		...(compat ? { compat } : {}),
+	};
+}
+
+/**
+ * Expands `alias` entries against a catalog lookup into explicit model fields
+ * so environments without a bundled catalog (such as the Cloudflare Worker)
+ * keep full reasoning, input, limits, cost, compat, and thinkingLevelMap
+ * metadata. Throws `ModelGatewayConfigError` when an explicit `alias` cannot
+ * be resolved from the catalog.
+ */
+export function materializeModelGateway(
+	gateway: ModelGatewayConfig,
+	lookupCatalogModel: CatalogModelLookup,
+): SerializedModelGateway {
+	const models = gateway.models.map((entry) => {
+		if (entry.alias && !catalogModel(entry.alias, lookupCatalogModel)) {
+			throw new ModelGatewayConfigError(
+				`Model "${entry.id}" alias "${entry.alias}" was not found in the builtin catalog`,
+			);
+		}
+		const resolved = gatewayModel(entry, gateway.baseUrl, lookupCatalogModel);
+		const record: Record<string, unknown> = {
+			id: resolved.id,
+			...(resolved.name !== resolved.id ? { name: resolved.name } : {}),
+			reasoning: resolved.reasoning,
+			input: [...resolved.input],
+			contextWindow: resolved.contextWindow,
+			maxTokens: resolved.maxTokens,
+		};
+		if (
+			resolved.cost.input > 0 ||
+			resolved.cost.output > 0 ||
+			resolved.cost.cacheRead > 0 ||
+			resolved.cost.cacheWrite > 0
+		) {
+			record["cost"] = { ...resolved.cost };
+		}
+		if (resolved.compat && typeof resolved.compat === "object") {
+			record["compat"] = { ...(resolved.compat as Record<string, unknown>) };
+		}
+		if (resolved.thinkingLevelMap && typeof resolved.thinkingLevelMap === "object") {
+			record["thinkingLevelMap"] = {
+				...(resolved.thinkingLevelMap as Record<string, unknown>),
+			};
+		}
+		return record;
+	});
+	return {
+		baseUrl: gateway.baseUrl,
+		apiKey: gateway.apiKey,
+		models,
 	};
 }
 
@@ -197,6 +266,12 @@ function readModel(entry: unknown, variable: string): ModelGatewayModel {
 		contextWindow: readOptionalSize(record["contextWindow"], "models[].contextWindow", variable),
 		maxTokens: readOptionalSize(record["maxTokens"], "models[].maxTokens", variable),
 		cost: readCost(record["cost"], variable),
+		compat: readOptionalRecord(record["compat"], "models[].compat", variable),
+		thinkingLevelMap: readOptionalRecord(
+			record["thinkingLevelMap"],
+			"models[].thinkingLevelMap",
+			variable,
+		),
 	};
 }
 
@@ -210,6 +285,8 @@ function blankGatewayModel(id: string): ModelGatewayModel {
 		contextWindow: null,
 		maxTokens: null,
 		cost: null,
+		compat: null,
+		thinkingLevelMap: null,
 	};
 }
 
@@ -305,6 +382,21 @@ function readOptionalBoolean(
 		throw new ModelGatewayConfigError(`${variable} ${field} must be true or false`);
 	}
 	return value;
+}
+
+function readOptionalRecord(
+	value: unknown,
+	field: string,
+	variable: string,
+): Record<string, unknown> | null {
+	if (value === undefined) {
+		return null;
+	}
+	const record = asRecord(value);
+	if (!record) {
+		throw new ModelGatewayConfigError(`${variable} ${field} must be an object`);
+	}
+	return { ...record };
 }
 
 function readOptionalString(

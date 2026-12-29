@@ -7,6 +7,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import {
 	ModelGatewayConfigError,
 	gatewayModel,
+	materializeModelGateway,
 	parseModelGateway,
 	registerModelGateway,
 } from "../src/durable/model-gateway.ts";
@@ -48,6 +49,8 @@ test("parses a gateway declaration and normalizes the base URL", () => {
 			contextWindow: null,
 			maxTokens: null,
 			cost: null,
+			compat: null,
+			thinkingLevelMap: null,
 		},
 	]);
 });
@@ -85,6 +88,8 @@ test("reads per-model overrides", () => {
 		contextWindow: 200_000,
 		maxTokens: 8_192,
 		cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 },
+		compat: null,
+		thinkingLevelMap: null,
 	});
 });
 
@@ -330,6 +335,94 @@ test("resolves a configured gateway model without provider keys", async () => {
 
 	const thinking = await resolveModel(models, "gateway/deepseek/deepseek-flash", "low");
 	assert.equal(thinking.thinking, "low");
+});
+
+test("parses explicit compat and thinkingLevelMap and materializes alias metadata for catalog-free Workers", async () => {
+	const deepseek = catalogEntry("deepseek");
+	const parsed = parseModelGateway(
+		JSON.stringify({
+			baseUrl: "https://gateway.example/v1",
+			apiKey: "sk-gw",
+			models: [
+				{
+					id: "vercel/deepseek/deepseek-v4.1-flash",
+					alias: `deepseek/${deepseek.id}`,
+				},
+				{
+					id: "fireworks/custom-ds",
+					name: "Fireworks DS",
+					reasoning: true,
+					compat: {
+						supportsStore: false,
+						maxTokensField: "max_tokens",
+						thinkingFormat: "openai",
+					},
+					thinkingLevelMap: {
+						off: "none",
+						high: "high",
+					},
+				},
+			],
+		}),
+	);
+	assert.ok(parsed);
+	assert.deepEqual(parsed.models[1]?.compat, {
+		supportsStore: false,
+		maxTokensField: "max_tokens",
+		thinkingFormat: "openai",
+	});
+	assert.deepEqual(parsed.models[1]?.thinkingLevelMap, {
+		off: "none",
+		high: "high",
+	});
+
+	// Hydrating against the builtin catalog preserves all alias metadata for a
+	// catalog-free runtime (Cloudflare Worker).
+	const materialized = materializeModelGateway(parsed, lookupBuiltinCatalogModel);
+	const reparsed = parseModelGateway(JSON.stringify(materialized));
+	assert.ok(reparsed);
+
+	const workerModels = createModels();
+	registerModelGateway(workerModels, reparsed);
+
+	const aliased = await resolveModel(
+		workerModels,
+		"gateway/vercel/deepseek/deepseek-v4.1-flash",
+		"high",
+	);
+	assert.equal(aliased.model.reasoning, deepseek.reasoning);
+	assert.equal(aliased.model.contextWindow, deepseek.contextWindow);
+	assert.equal(aliased.model.maxTokens, deepseek.maxTokens);
+	assert.deepEqual(aliased.model.input, deepseek.input);
+	assert.deepEqual(aliased.model.compat, deepseek.compat);
+	assert.deepEqual(aliased.model.thinkingLevelMap, deepseek.thinkingLevelMap);
+
+	const custom = await resolveModel(workerModels, "gateway/fireworks/custom-ds", "high");
+	assert.equal(custom.model.name, "Fireworks DS");
+	assert.equal(custom.model.reasoning, true);
+	assert.deepEqual(custom.model.compat, {
+		supportsStore: false,
+		maxTokensField: "max_tokens",
+		thinkingFormat: "openai",
+	});
+	assert.deepEqual(custom.model.thinkingLevelMap, {
+		off: "none",
+		high: "high",
+	});
+
+	// Unknown explicit alias fails loudly during materialization.
+	const badAlias = parseModelGateway(
+		JSON.stringify({
+			baseUrl: "https://gateway.example/v1",
+			apiKey: "sk-gw",
+			models: [{ id: "bad/model", alias: "deepseek/does-not-exist" }],
+		}),
+	);
+	assert.ok(badAlias);
+	assert.throws(
+		() => materializeModelGateway(badAlias, lookupBuiltinCatalogModel),
+		ModelGatewayConfigError,
+	);
 });
 
 test("leaves the runtime untouched without a gateway", async () => {

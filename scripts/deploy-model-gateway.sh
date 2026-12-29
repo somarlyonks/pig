@@ -245,6 +245,17 @@ extract_declaration_field() {
 	' "$1" "$2"
 }
 
+hydrate_declaration() {
+	node --input-type=module -e '
+		const { parseModelGateway, materializeModelGateway } = await import("./src/durable/model-gateway.ts");
+		const { lookupBuiltinCatalogModel } = await import("./src/durable/models.ts");
+		const gateway = parseModelGateway(process.argv[1]);
+		if (!gateway) throw new Error("declaration parsed to nothing");
+		const materialized = materializeModelGateway(gateway, lookupBuiltinCatalogModel);
+		process.stdout.write(JSON.stringify(materialized));
+	' "$1"
+}
+
 validate_declaration() {
 	local declaration="$1"
 	local primary_model="$2"
@@ -254,19 +265,22 @@ validate_declaration() {
 	ilink_model=$(read_config_var "PIG_ILINK_MODEL")
 
 	node --input-type=module -e '
-		const { parseModelGateway } = await import("./src/durable/model-gateway.ts");
-		const { resolveModel, createModelRuntime } = await import("./src/durable/models.ts");
+		const { createModels } = await import("@earendil-works/pi-ai/models");
+		const { parseModelGateway, registerModelGateway } = await import("./src/durable/model-gateway.ts");
+		const { resolveModel } = await import("./src/durable/model-resolution.ts");
 		const { resolveGatewayDecisionEndpoint } = await import("./src/agent/decision.ts");
 		const [rawDeclaration, primaryModel, decisionModel, ilinkModel] = process.argv.slice(1);
 		try {
 			const gateway = parseModelGateway(rawDeclaration);
 			if (!gateway) throw new Error("declaration parsed to nothing");
-			const runtime = createModelRuntime(gateway);
+			// Validate against a catalog-free registry matching Cloudflare Worker openDoModels().
+			const runtime = createModels();
+			registerModelGateway(runtime, gateway);
 			const resolved = await resolveModel(runtime, primaryModel, null);
 			console.log(`  baseUrl ${gateway.baseUrl}`);
 			console.log(`  models  ${gateway.models.map((model) => model.id).join(", ")}`);
 			console.log(`  selects ${resolved.ref.provider}/${resolved.ref.modelId}`);
-			console.log(`  wire    ${resolved.model.api}, context ${resolved.model.contextWindow}, max ${resolved.model.maxTokens}, reasoning ${resolved.model.reasoning}, compat ${resolved.model.compat ? "inherited" : "default"}`);
+			console.log(`  wire    ${resolved.model.api}, context ${resolved.model.contextWindow}, max ${resolved.model.maxTokens}, reasoning ${resolved.model.reasoning}, input [${resolved.model.input.join(", ")}], compat ${resolved.model.compat ? "configured" : "default"}`);
 			if (ilinkModel && ilinkModel.startsWith("gateway/")) {
 				const extra = await resolveModel(runtime, ilinkModel, null);
 				console.log(`  PIG_ILINK_MODEL -> ${extra.ref.provider}/${extra.ref.modelId}`);
@@ -330,7 +344,8 @@ else
 	step "skipping the reachability probe"
 fi
 
-step "validating the declaration against wrangler.jsonc"
+step "hydrating aliases and validating against wrangler.jsonc"
+DECLARATION=$(hydrate_declaration "$DECLARATION")
 validate_declaration "$DECLARATION" "$MODEL"
 
 step "checking the deploy configuration"
@@ -340,6 +355,10 @@ if [ "$CURRENT_MODEL" = "$MODEL" ]; then
 	printf '  wrangler.jsonc PIG_MODEL already %s\n' "$MODEL"
 elif [ "$MODE" = "dry-run" ]; then
 	printf '  wrangler.jsonc PIG_MODEL would change %s -> %s\n' "${CURRENT_MODEL:-<unset>}" "$MODEL"
+fi
+
+if [ "$DEPLOY" = "0" ] && [ "$CURRENT_MODEL" != "$MODEL" ]; then
+	fail "wrangler.jsonc PIG_MODEL would change (${CURRENT_MODEL:-<unset>} -> $MODEL); re-run without --secret-only so the secret and var are published together"
 fi
 
 if [ "$MODE" = "dry-run" ]; then
@@ -365,9 +384,6 @@ if [ "$DEPLOY" = "1" ]; then
 	npm run cf:deploy
 else
 	step "skipping Worker deploy (--secret-only)"
-	if [ "$CURRENT_MODEL" != "$MODEL" ]; then
-		printf '  note: wrangler.jsonc PIG_MODEL changed; run npm run cf:deploy to publish the var update.\n'
-	fi
 fi
 
 step "next"
