@@ -249,6 +249,7 @@ export async function grepRepository(repoDir: string, options: GrepOptions): Pro
 		try {
 			const { stdout } = await execFileAsync(rg, args, {
 				cwd: rootReal,
+				env: buildShellEnvironment(),
 				timeout: SEARCH_TIMEOUT_MS,
 				maxBuffer: 2 * 1024 * 1024,
 			});
@@ -422,6 +423,16 @@ export function buildFdArgs(options: {
 	return args;
 }
 
+function isInvalidFdGlobError(error: unknown, pattern: string | undefined): boolean {
+	if (!pattern) return false;
+	const candidate = error as { code?: unknown; stderr?: unknown };
+	if (typeof candidate.code !== "number") return false;
+	if (typeof candidate.stderr !== "string") return false;
+	return /error parsing glob|unclosed (character class|alternate group)|unopened alternate group/i.test(
+		candidate.stderr,
+	);
+}
+
 async function listGitFiles(
 	rootReal: string,
 	relTarget: string,
@@ -433,6 +444,12 @@ async function listGitFiles(
 		const { stdout } = await execFileAsync(
 			git,
 			[
+				"-c",
+				"core.fsmonitor=false",
+				"-c",
+				"core.hooksPath=/dev/null",
+				"-c",
+				"core.pager=cat",
 				"ls-files",
 				"--cached",
 				"--others",
@@ -443,6 +460,13 @@ async function listGitFiles(
 			],
 			{
 				cwd: rootReal,
+				env: {
+					...buildShellEnvironment(),
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_CONFIG_GLOBAL: "/dev/null",
+					GIT_TERMINAL_PROMPT: "0",
+					GIT_PAGER: "cat",
+				},
 				timeout: SEARCH_TIMEOUT_MS,
 				maxBuffer: 4 * 1024 * 1024,
 			},
@@ -499,6 +523,7 @@ export async function findRepositoryFiles(repoDir: string, options: FindOptions 
 	const limit = clampLimit(options.limit, DEFAULT_FIND_LIMIT);
 	const { rootReal, target } = await resolveSearchRoot(repoDir, options.path);
 	const relTarget = relative(rootReal, target) || ".";
+	let skipGitFallback = false;
 	const fd = await fdPath();
 	if (fd) {
 		const args = buildFdArgs({
@@ -520,17 +545,21 @@ export async function findRepositoryFiles(repoDir: string, options: FindOptions 
 				.sort((a, b) => a.localeCompare(b));
 			const truncated = found.length > limit;
 			return { files: found.slice(0, limit), truncated };
-		} catch {
-			// Fall through to git / pure-Node walker.
+		} catch (error) {
+			if (isInvalidFdGlobError(error, options.pattern)) {
+				skipGitFallback = true;
+			}
 		}
 	}
 
-	const gitFiles = await listGitFiles(rootReal, relTarget, {
-		...(options.pattern ? { pattern: options.pattern } : {}),
-		limit,
-	});
-	if (gitFiles !== null) {
-		return { files: gitFiles.slice(0, limit), truncated: gitFiles.length > limit };
+	if (!skipGitFallback) {
+		const gitFiles = await listGitFiles(rootReal, relTarget, {
+			...(options.pattern ? { pattern: options.pattern } : {}),
+			limit,
+		});
+		if (gitFiles !== null) {
+			return { files: gitFiles.slice(0, limit), truncated: gitFiles.length > limit };
+		}
 	}
 
 	const all: string[] = [];
