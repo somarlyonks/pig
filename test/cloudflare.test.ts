@@ -149,6 +149,15 @@ test("openDoModels builds a lean gateway-only registry by default and supports e
 			/@earendil-works\/pi-ai\/providers\/deepseek/.test(error.message),
 	);
 
+	// Requesting an undeclared gateway model reports available gateway models instead of blaming DEEPSEEK_API_KEY.
+	await assert.rejects(
+		() => resolveModel(models, "gateway/vercel/deepseek/deepseek-v4.1-flash", null),
+		(error: unknown) =>
+			error instanceof ModelResolutionError &&
+			/Available models: gateway\/opendesign\/deepseek-v4\.1-flash/.test(error.message) &&
+			!/DEEPSEEK_API_KEY/.test(error.message),
+	);
+
 	// Explicitly enabled direct providers are registered alongside gateway.
 	const withDirect = openDoModels(gatewayEnv, {
 		directProviders: [() => fauxProvider({ models: [{ id: "direct-1" }] }).provider],
