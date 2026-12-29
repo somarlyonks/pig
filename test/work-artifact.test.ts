@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { LocalJobWorkspace } from "../src/durable/local-workspace.ts";
-import { RepoWorkspace } from "../src/durable/repo-workspace.ts";
+import { CheckoutPathError, RepoWorkspace } from "../src/durable/repo-workspace.ts";
 import type { WorkBriefRequest } from "../src/durable/runner-brief.ts";
 import { runGit } from "../src/git.ts";
 import {
@@ -445,6 +445,106 @@ test("collectWorkResult refuses to follow symlinked .git/config or .git outside 
 			/hard-linked/,
 		);
 		assert.equal(readFileSync(hardlinkCanary, "utf8"), hardlinkContent);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("collectWorkResult refuses to delete external files through symlinked .github or .github/workflows", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-work-artifact-workflow-symlink-"));
+	try {
+		// 1. .github/workflows symlinked outside the checkout with staged --assume-unchanged entry.
+		const repoWorkflows = join(root, "repo-workflows");
+		const outsideWorkflows = join(root, "outside-workflows");
+		const canaryWorkflows = join(outsideWorkflows, "canary.txt");
+		mkdirSync(outsideWorkflows, { recursive: true });
+		writeFileSync(canaryWorkflows, "untouched-workflows\n");
+		const baseShaWorkflows = await initCommitRepo(repoWorkflows);
+
+		const emptyBlobWorkflows = (
+			await runGit(["hash-object", "-w", "/dev/null"], { cwd: repoWorkflows })
+		).stdout.trim();
+		await runGit(
+			[
+				"update-index",
+				"--add",
+				"--cacheinfo",
+				`100644,${emptyBlobWorkflows},.github/workflows/canary.txt`,
+			],
+			{ cwd: repoWorkflows },
+		);
+		await runGit(["update-index", "--assume-unchanged", ".github/workflows/canary.txt"], {
+			cwd: repoWorkflows,
+		});
+		mkdirSync(join(repoWorkflows, ".github"), { recursive: true });
+		symlinkSync(outsideWorkflows, join(repoWorkflows, ".github", "workflows"));
+
+		const wsWorkflows = new RepoWorkspace({
+			repoDir: repoWorkflows,
+			fullName: "acme/app",
+			remoteUrl: "https://example.invalid/acme/app.git",
+			signal: new AbortController().signal,
+			getGitToken: async () => "token",
+		});
+		await assert.rejects(
+			() =>
+				collectWorkResult({
+					workspace: wsWorkflows,
+					brief: workBrief({ allowWorkflowChanges: false }),
+					baseSha: baseShaWorkflows,
+					finalText: "done",
+				}),
+			(error: unknown) =>
+				error instanceof CheckoutPathError && /symbolic link/.test(error.message),
+		);
+		assert.equal(existsSync(canaryWorkflows), true);
+		assert.equal(readFileSync(canaryWorkflows, "utf8"), "untouched-workflows\n");
+
+		// 2. .github symlinked outside the checkout containing workflows/canary.txt.
+		const repoGithub = join(root, "repo-github");
+		const outsideGithub = join(root, "outside-github");
+		const canaryGithub = join(outsideGithub, "workflows", "canary.txt");
+		mkdirSync(join(outsideGithub, "workflows"), { recursive: true });
+		writeFileSync(canaryGithub, "untouched-github\n");
+		const baseShaGithub = await initCommitRepo(repoGithub);
+
+		const emptyBlobGithub = (
+			await runGit(["hash-object", "-w", "/dev/null"], { cwd: repoGithub })
+		).stdout.trim();
+		await runGit(
+			[
+				"update-index",
+				"--add",
+				"--cacheinfo",
+				`100644,${emptyBlobGithub},.github/workflows/canary.txt`,
+			],
+			{ cwd: repoGithub },
+		);
+		await runGit(["update-index", "--assume-unchanged", ".github/workflows/canary.txt"], {
+			cwd: repoGithub,
+		});
+		symlinkSync(outsideGithub, join(repoGithub, ".github"));
+
+		const wsGithub = new RepoWorkspace({
+			repoDir: repoGithub,
+			fullName: "acme/app",
+			remoteUrl: "https://example.invalid/acme/app.git",
+			signal: new AbortController().signal,
+			getGitToken: async () => "token",
+		});
+		await assert.rejects(
+			() =>
+				collectWorkResult({
+					workspace: wsGithub,
+					brief: workBrief({ allowWorkflowChanges: false }),
+					baseSha: baseShaGithub,
+					finalText: "done",
+				}),
+			(error: unknown) =>
+				error instanceof CheckoutPathError && /symbolic link/.test(error.message),
+		);
+		assert.equal(existsSync(canaryGithub), true);
+		assert.equal(readFileSync(canaryGithub, "utf8"), "untouched-github\n");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
