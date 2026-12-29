@@ -1,11 +1,23 @@
+const WEBHOOK_SIGNATURE_PATTERN = /^sha256=([0-9a-f]{64})$/;
+
+export function parseWebhookSignatureHeader(signature: string | null): string | null {
+	if (!signature) return null;
+	const match = WEBHOOK_SIGNATURE_PATTERN.exec(signature.trim());
+	return match?.[1] ?? null;
+}
+
+export function hasValidWebhookSignatureHeader(signature: string | null): boolean {
+	return parseWebhookSignatureHeader(signature) !== null;
+}
+
 export async function verifyWebhookSignatureWebCrypto(
 	secret: string,
 	body: ArrayBuffer,
 	signature: string | null,
 ): Promise<boolean> {
-	if (!signature) return false;
-	const match = /^sha256=([0-9a-f]{64})$/.exec(signature.trim());
-	if (!match?.[1]) return false;
+	if (!secret) return false;
+	const signatureHex = parseWebhookSignatureHeader(signature);
+	if (!signatureHex) return false;
 	const key = await crypto.subtle.importKey(
 		"raw",
 		new TextEncoder().encode(secret),
@@ -20,7 +32,7 @@ export async function verifyWebhookSignatureWebCrypto(
 	}
 	let difference = 0;
 	for (let index = 0; index < hex.length; index += 1) {
-		difference |= hex.charCodeAt(index) ^ match[1].charCodeAt(index);
+		difference |= hex.charCodeAt(index) ^ signatureHex.charCodeAt(index);
 	}
 	return difference === 0;
 }

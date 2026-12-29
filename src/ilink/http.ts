@@ -1,9 +1,11 @@
+import { readBoundedRequestBody } from "../bounded-body.ts";
 import { isInboundMessage, type IlinkInboundMessage } from "./messages.ts";
 import type { IlinkAccountStatus } from "./docs.ts";
 import type { IlinkCredentialsInput, IlinkRuntime, IlinkUpdateBatch } from "./runtime.ts";
 import {
 	ILINK_SIGNATURE_HEADER,
 	ILINK_TIMESTAMP_HEADER,
+	hasValidIlinkRequestHeaders,
 	verifyIlinkRequest,
 } from "./signing.ts";
 import { errorMessage } from "../error-text.ts";
@@ -86,14 +88,25 @@ async function handleMediaRoute(
 	if (request.method !== "PUT" && request.method !== "GET") {
 		return json({ error: "method not allowed" }, 405);
 	}
-	const buffer = request.method === "PUT" ? await request.arrayBuffer() : new ArrayBuffer(0);
-	if (buffer.byteLength > MAX_MEDIA_BYTES) return json({ error: "media too large" }, 413);
+	const timestamp = request.headers.get(ILINK_TIMESTAMP_HEADER);
+	const signature = request.headers.get(ILINK_SIGNATURE_HEADER);
+	if (!hasValidIlinkRequestHeaders({ timestamp, signature, now })) {
+		return json({ error: "invalid signature" }, 401);
+	}
+	let buffer: ArrayBuffer;
+	if (request.method === "PUT") {
+		const bodyResult = await readBoundedRequestBody(request, MAX_MEDIA_BYTES);
+		if (!bodyResult.ok) return json({ error: "media too large" }, 413);
+		buffer = bodyResult.buffer;
+	} else {
+		buffer = new ArrayBuffer(0);
+	}
 	const verified = await verifyIlinkRequest(secret, {
 		method: request.method,
 		path: `${url.pathname}${url.search}`,
 		body: new Uint8Array(buffer),
-		timestamp: request.headers.get(ILINK_TIMESTAMP_HEADER),
-		signature: request.headers.get(ILINK_SIGNATURE_HEADER),
+		timestamp,
+		signature,
 		now,
 	});
 	if (!verified) return json({ error: "invalid signature" }, 401);
@@ -157,16 +170,22 @@ export async function routeIlinkRequest(
 	const route = RELAY_OPERATIONS[opPath];
 	if (!route) return json({ error: "not found" }, 404);
 	if (request.method !== route.method) return json({ error: "method not allowed" }, 405);
-	const buffer = await request.arrayBuffer();
-	if (buffer.byteLength > MAX_BODY_BYTES) return json({ error: "body too large" }, 413);
-	const body = new TextDecoder().decode(buffer);
+	const now = options.now();
+	const timestamp = request.headers.get(ILINK_TIMESTAMP_HEADER);
+	const signature = request.headers.get(ILINK_SIGNATURE_HEADER);
+	if (!hasValidIlinkRequestHeaders({ timestamp, signature, now })) {
+		return json({ error: "invalid signature" }, 401);
+	}
+	const bodyResult = await readBoundedRequestBody(request, MAX_BODY_BYTES);
+	if (!bodyResult.ok) return json({ error: "body too large" }, 413);
+	const body = new TextDecoder().decode(bodyResult.buffer);
 	const verified = await verifyIlinkRequest(options.secret, {
 		method: request.method,
 		path: `${url.pathname}${url.search}`,
 		body,
-		timestamp: request.headers.get(ILINK_TIMESTAMP_HEADER),
-		signature: request.headers.get(ILINK_SIGNATURE_HEADER),
-		now: options.now(),
+		timestamp,
+		signature,
+		now,
 	});
 	if (!verified) return json({ error: "invalid signature" }, 401);
 	return options.forward(account, route.operation, {
