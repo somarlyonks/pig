@@ -1,7 +1,7 @@
 {
 	"name": "pig-github-app",
 	"version": "0.1.0",
-	"description": "PiG \u2014 Pi-durable In GitHub. A durable GitHub App built on @earendil-works/pi-durable that makes pull requests, reviews code, and manages releases with Pi.",
+	"description": "PiG — Pi-durable In GitHub. A durable GitHub App built on @earendil-works/pi-durable that makes pull requests, reviews code, and manages releases with Pi.",
 	"private": true,
 	"type": "module",
 	"engines": {
@@ -45,8 +45,7 @@
 		"@earendil-works/pi-ai": "1.9.0",
 		"@earendil-works/pi-durable": "1.9.0",
 		"@octokit/auth-app": "^8.3.1",
-		"@octokit/rest": "^22.0.1",
-		"yaml": "^2.9.1"
+		"@octokit/rest": "^22.0.1"
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "^5.20261109.1",

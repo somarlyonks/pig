@@ -364,7 +364,7 @@ permissions:
   allow: []                     # extra GitHub logins besides repo writers
 ```
 
-Behavior details, defaults, and edge cases are specified in [ARCHITECTURE.md](ARCHITECTURE.md).
+`.pig.yml` supports standard YAML mappings, scalars, and lists (inline or block) rather than advanced YAML 1.2 features such as anchors, aliases, merge keys, or multi-line block scalars. Behavior details, defaults, and edge cases are specified in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## How durability works
 
