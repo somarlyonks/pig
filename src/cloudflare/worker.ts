@@ -1,4 +1,5 @@
 import type { ExportedHandler } from "@cloudflare/workers-types";
+import { readBoundedRequestBody } from "../bounded-body.ts";
 import { PIG_CAPABILITIES } from "../dispatch/capabilities.ts";
 import { parseDispatchEnvelope } from "../dispatch/input.ts";
 import { dispatchIdempotencyKey, dispatchRepository, isValidDispatchKey } from "../dispatch/plan.ts";
@@ -9,7 +10,10 @@ import {
 } from "../ilink/http.ts";
 import { isRepositoryName, repoKey } from "../repositories.ts";
 import { extractRepository } from "../webhooks/extract.ts";
-import { verifyWebhookSignatureWebCrypto } from "../webhooks/verify-webcrypto.ts";
+import {
+	hasValidWebhookSignatureHeader,
+	verifyWebhookSignatureWebCrypto,
+} from "../webhooks/verify-webcrypto.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
 import { r2MediaStore } from "./do-host.ts";
 import { handleRunner } from "./runner-complete.ts";
@@ -42,9 +46,18 @@ function stubFor(env: CloudflareEnv, repo: string) {
 	return env.REPOS.get(env.REPOS.idFromName(repoKey(repo)));
 }
 
+const MAX_WEBHOOK_BODY_BYTES = 10 * 1024 * 1024;
+
 async function handleWebhook(request: Request, env: CloudflareEnv): Promise<Response> {
-	const body = await request.arrayBuffer();
 	const signature = request.headers.get("x-hub-signature-256");
+	if (!env.PIG_WEBHOOK_SECRET || !hasValidWebhookSignatureHeader(signature)) {
+		return json({ error: "invalid signature" }, 401);
+	}
+	const bodyResult = await readBoundedRequestBody(request, MAX_WEBHOOK_BODY_BYTES);
+	if (!bodyResult.ok) {
+		return json({ error: "payload too large" }, 413);
+	}
+	const body = bodyResult.buffer;
 	if (!(await verifyWebhookSignatureWebCrypto(env.PIG_WEBHOOK_SECRET, body, signature))) {
 		return json({ error: "invalid signature" }, 401);
 	}

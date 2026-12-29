@@ -66,6 +66,36 @@ export async function signedIlinkHeaders(
 	};
 }
 
+const ILINK_TIMESTAMP_PATTERN = /^\d{1,16}$/;
+const ILINK_SIGNATURE_PATTERN = /^sha256=([0-9a-f]{64})$/;
+
+export interface ValidatedIlinkHeaders {
+	timestamp: number;
+	signatureHex: string;
+}
+
+export function validateIlinkRequestHeaders(input: {
+	timestamp: string | null;
+	signature: string | null;
+	now: number;
+}): ValidatedIlinkHeaders | null {
+	if (!input.timestamp || !input.signature) return null;
+	if (!ILINK_TIMESTAMP_PATTERN.test(input.timestamp)) return null;
+	const timestamp = Number(input.timestamp);
+	if (Math.abs(input.now - timestamp) > ILINK_MAX_SKEW_MS) return null;
+	const match = ILINK_SIGNATURE_PATTERN.exec(input.signature.trim());
+	if (!match?.[1]) return null;
+	return { timestamp, signatureHex: match[1] };
+}
+
+export function hasValidIlinkRequestHeaders(input: {
+	timestamp: string | null;
+	signature: string | null;
+	now: number;
+}): boolean {
+	return validateIlinkRequestHeaders(input) !== null;
+}
+
 export async function verifyIlinkRequest(
 	secret: string,
 	input: {
@@ -77,15 +107,17 @@ export async function verifyIlinkRequest(
 		now: number;
 	},
 ): Promise<boolean> {
-	if (!secret || !input.timestamp || !input.signature) return false;
-	if (!/^\d{1,16}$/.test(input.timestamp)) return false;
-	const timestamp = Number(input.timestamp);
-	if (Math.abs(input.now - timestamp) > ILINK_MAX_SKEW_MS) return false;
-	const match = /^sha256=([0-9a-f]{64})$/.exec(input.signature.trim());
-	if (!match?.[1]) return false;
+	if (!secret) return false;
+	const headers = validateIlinkRequestHeaders(input);
+	if (!headers) return false;
 	const expected = await hmacHex(
 		secret,
-		canonicalBytes({ method: input.method, path: input.path, body: input.body, timestamp }),
+		canonicalBytes({
+			method: input.method,
+			path: input.path,
+			body: input.body,
+			timestamp: headers.timestamp,
+		}),
 	);
-	return constantTimeEquals(expected, match[1]);
+	return constantTimeEquals(expected, headers.signatureHex);
 }
