@@ -244,3 +244,49 @@ process.exit(0);
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("findRepositoryFiles falls back to listGitFiles and honors .gitignore on unrelated fd CLI errors", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-search-fd-cli-error-"));
+	const repoDir = join(root, "repo");
+	const shimDir = join(root, "bin");
+
+	try {
+		mkdirSync(join(repoDir, "src"), { recursive: true });
+		mkdirSync(shimDir, { recursive: true });
+		writeFileSync(join(repoDir, ".gitignore"), "secret.env\n", "utf8");
+		writeFileSync(join(repoDir, "secret.env"), "SECRET=1\n", "utf8");
+		writeFileSync(join(repoDir, "src", "env-config.ts"), "export const env = true;\n", "utf8");
+
+		await execFileAsync("git", ["init", "-q"], { cwd: repoDir });
+
+		const fdShim = join(shimDir, "fd");
+		writeFileSync(
+			fdShim,
+			`#!${process.execPath}
+process.stderr.write("error: unexpected argument '--search-path' found\\n\\nUsage: fd [OPTIONS] [pattern] [path]...\\n");
+process.exit(2);
+`,
+			"utf8",
+		);
+		chmodSync(fdShim, 0o755);
+
+		const script = `
+			import { findRepositoryFiles } from "./src/search.ts";
+			const res = await findRepositoryFiles(${JSON.stringify(repoDir)}, { pattern: "*env*" });
+			process.stdout.write(JSON.stringify(res));
+		`;
+		const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
+			cwd: process.cwd(),
+			env: {
+				...process.env,
+				PATH: `${shimDir}${delimiter}${process.env.PATH ?? ""}`,
+			},
+		});
+
+		const parsed = JSON.parse(stdout) as { files: string[]; truncated: boolean };
+		assert.deepEqual(parsed.files, ["src/env-config.ts"]);
+		assert.equal(parsed.truncated, false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

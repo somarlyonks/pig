@@ -427,7 +427,10 @@ function isInvalidFdGlobError(error: unknown, pattern: string | undefined): bool
 	if (!pattern) return false;
 	const candidate = error as { code?: unknown; stderr?: unknown };
 	if (typeof candidate.code !== "number") return false;
-	return typeof candidate.stderr === "string" && /glob|pattern|unclosed/i.test(candidate.stderr);
+	if (typeof candidate.stderr !== "string") return false;
+	return /error parsing glob|unclosed (character class|alternate group)|unopened alternate group/i.test(
+		candidate.stderr,
+	);
 }
 
 async function listGitFiles(
