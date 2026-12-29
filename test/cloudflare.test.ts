@@ -6,6 +6,7 @@ import type { TaskInspection } from "@earendil-works/pi-durable";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { openDoModels } from "../src/cloudflare/models.ts";
 import { handleRunner, handleRunnerComplete } from "../src/cloudflare/runner-complete.ts";
+import { handleWebhook, type WebhookEnv } from "../src/cloudflare/webhook.ts";
 import type { CloudflareEnv } from "../src/cloudflare/env.ts";
 import { nextAlarmForTasks } from "../src/durable/alarm.ts";
 import { ModelResolutionError, resolveModel } from "../src/durable/model-resolution.ts";
@@ -496,4 +497,221 @@ test("handleRunner + RepoDurableObject /runner/complete returns 400 for malforme
 	);
 	assert.equal(omittedBodyRepo.status, 200);
 	assert.equal(completed.length, 2);
+});
+
+function signedWebhookRequest(options: {
+	event?: string | null;
+	deliveryId?: string | null;
+	body: string;
+	secret?: string;
+	signature?: string | null;
+}): Request {
+	const buffer = arrayBuffer(options.body);
+	const headers: Record<string, string> = {
+		"content-type": "application/json",
+	};
+	const signature =
+		options.signature !== undefined ? options.signature : sign(buffer, options.secret ?? SECRET);
+	if (signature !== null) {
+		headers["x-hub-signature-256"] = signature;
+	}
+	if (options.event !== undefined && options.event !== null) {
+		headers["x-github-event"] = options.event;
+	}
+	if (options.deliveryId !== undefined && options.deliveryId !== null) {
+		headers["x-github-delivery"] = options.deliveryId;
+	}
+	return new Request("https://pig.example/api/github/webhooks", {
+		method: "POST",
+		headers,
+		body: options.body,
+	});
+}
+
+function issueCommentPayload(options: {
+	body: string;
+	repo?: string;
+	actor?: string;
+	commentId?: number;
+} = { body: "@pig fix it" }): Record<string, unknown> {
+	return {
+		action: "created",
+		repository: { full_name: options.repo ?? "Acme/App" },
+		installation: { id: 42 },
+		issue: {
+			number: 7,
+			title: "Fix bug",
+			body: "Details",
+			user: { login: options.actor ?? "alice" },
+		},
+		comment: {
+			id: options.commentId ?? 1001,
+			body: options.body,
+			user: { login: options.actor ?? "alice", type: "User" },
+		},
+	};
+}
+
+test("handleWebhook pre-filters ignored events without waking RepoDurableObject and routes actionable mentions canonically", async () => {
+	const workerSource = readFileSync(new URL("../src/cloudflare/worker.ts", import.meta.url), "utf8");
+	assert.match(workerSource, /handleWebhook\(/);
+
+	let idFromNameCalls = 0;
+	let getCalls = 0;
+	const forwarded: Array<{
+		repoId: string;
+		url: string;
+		method: string | undefined;
+		body: { event: string; deliveryId: string; payload: unknown };
+	}> = [];
+
+	const makeEnv = (overrides: Partial<WebhookEnv<string>> = {}): WebhookEnv<string> => ({
+		PIG_WEBHOOK_SECRET: SECRET,
+		REPOS: {
+			idFromName: (name: string) => {
+				idFromNameCalls += 1;
+				return name;
+			},
+			get: (repoId: string) => {
+				getCalls += 1;
+				return {
+					fetch: async (input, init) => {
+						const raw = init?.body ? await new Response(init.body).text() : "{}";
+						forwarded.push({
+							repoId,
+							url: input,
+							method: init?.method,
+							body: JSON.parse(raw) as { event: string; deliveryId: string; payload: unknown },
+						});
+						return Response.json({ ok: true, jobId: "1" }, { status: 202 });
+					},
+				};
+			},
+		},
+		...overrides,
+	});
+
+	// Validation errors return 401/400 before touching env.REPOS.
+	const badSig = await handleWebhook(
+		signedWebhookRequest({
+			event: "push",
+			deliveryId: "d-bad-sig",
+			body: JSON.stringify({ repository: { full_name: "acme/app" } }),
+			signature: sign(arrayBuffer("{}"), "wrong-secret"),
+		}),
+		makeEnv(),
+	);
+	assert.equal(badSig.status, 401);
+
+	const missingHeaders = await handleWebhook(
+		signedWebhookRequest({
+			body: JSON.stringify({ repository: { full_name: "acme/app" } }),
+		}),
+		makeEnv(),
+	);
+	assert.equal(missingHeaders.status, 400);
+
+	const badJson = await handleWebhook(
+		signedWebhookRequest({
+			event: "issue_comment",
+			deliveryId: "d-bad-json",
+			body: "{not-json",
+		}),
+		makeEnv(),
+	);
+	assert.equal(badJson.status, 400);
+
+	// Ignored events never invoke env.REPOS.idFromName or env.REPOS.get.
+	const ignoredCases: Array<{
+		name: string;
+		event: string;
+		payload: Record<string, unknown>;
+		envOverrides?: Partial<WebhookEnv<string>>;
+		expectedReason: string;
+	}> = [
+		{
+			name: "push",
+			event: "push",
+			payload: { repository: { full_name: "acme/app" }, installation: { id: 42 } },
+			expectedReason: "event",
+		},
+		{
+			name: "check_run",
+			event: "check_run",
+			payload: { action: "completed", repository: { full_name: "acme/app" }, installation: { id: 42 } },
+			expectedReason: "event",
+		},
+		{
+			name: "unmentioned issue_comment",
+			event: "issue_comment",
+			payload: issueCommentPayload({ body: "looks good to me" }),
+			expectedReason: "no mention",
+		},
+		{
+			name: "disallowed actor",
+			event: "issue_comment",
+			payload: issueCommentPayload({ body: "@pig fix it", actor: "mallory" }),
+			envOverrides: { PIG_ALLOWED_ACTORS: "alice, bob" },
+			expectedReason: "actor not allowed",
+		},
+		{
+			name: "unserved repository",
+			event: "issue_comment",
+			payload: issueCommentPayload({ body: "@pig fix it", repo: "other/repo" }),
+			envOverrides: { PIG_REPOS: "acme/app" },
+			expectedReason: "repo not served",
+		},
+	];
+
+	for (const tc of ignoredCases) {
+		const res = await handleWebhook(
+			signedWebhookRequest({
+				event: tc.event,
+				deliveryId: `d-${tc.name}`,
+				body: JSON.stringify(tc.payload),
+			}),
+			makeEnv(tc.envOverrides),
+		);
+		assert.equal(res.status, 202, `expected 202 for ${tc.name}`);
+		assert.deepEqual(await res.json(), {
+			ok: true,
+			jobId: null,
+			ignored: tc.expectedReason,
+		});
+	}
+
+	assert.equal(idFromNameCalls, 0);
+	assert.equal(getCalls, 0);
+	assert.equal(forwarded.length, 0);
+
+	// Valid @pig mention routes to the canonical lowercased repository Durable Object.
+	const mentionPayload = issueCommentPayload({
+		body: "@pig fix the parser",
+		repo: "Acme/App",
+		actor: "alice",
+	});
+	const admitted = await handleWebhook(
+		signedWebhookRequest({
+			event: "issue_comment",
+			deliveryId: "d-admit-1",
+			body: JSON.stringify(mentionPayload),
+		}),
+		makeEnv({
+			PIG_ALLOWED_ACTORS: "alice",
+			PIG_REPOS: "acme/app",
+		}),
+	);
+	assert.equal(admitted.status, 202);
+	assert.deepEqual(await admitted.json(), { ok: true, jobId: "1" });
+	assert.equal(idFromNameCalls, 1);
+	assert.equal(getCalls, 1);
+	assert.equal(forwarded.length, 1);
+	assert.equal(forwarded[0]?.repoId, "acme/app");
+	assert.equal(forwarded[0]?.url, "https://pig-do/admit");
+	assert.equal(forwarded[0]?.method, "POST");
+	assert.deepEqual(forwarded[0]?.body, {
+		event: "issue_comment",
+		deliveryId: "d-admit-1",
+		payload: mentionPayload,
+	});
 });
