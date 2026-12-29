@@ -7,11 +7,14 @@ import {
 	openSync,
 	readFileSync,
 	realpathSync,
-	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { rm } from "node:fs/promises";
 import { resolve, sep } from "node:path";
+import {
+	CheckoutPathError,
+	isCheckoutPathError,
+	removeCheckoutPath,
+} from "../checkout-path.ts";
 import { isSafeRepositoryPath } from "../diff.ts";
 import {
 	commitAll,
@@ -25,23 +28,7 @@ import {
 } from "../git.ts";
 import type { WorkArtifactWorkspace } from "../jobs/work-artifact.ts";
 
-export class CheckoutPathError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "CheckoutPathError";
-	}
-}
-
-export function isCheckoutPathError(error: unknown): boolean {
-	if (error instanceof CheckoutPathError) {
-		return true;
-	}
-	if (typeof error === "object" && error !== null) {
-		const code = (error as NodeJS.ErrnoException).code;
-		return code === "ELOOP" || code === "ENOTDIR";
-	}
-	return false;
-}
+export { CheckoutPathError, isCheckoutPathError, removeCheckoutPath };
 
 function rootPrefixFor(realRoot: string): string {
 	return realRoot.endsWith(sep) ? realRoot : realRoot + sep;
@@ -181,75 +168,6 @@ export function readCheckoutTextFile(repoDir: string, path: string): string | nu
 	} finally {
 		closeSync(fd);
 	}
-}
-
-/**
- * Safely removes a path inside `repoDir`. Rejects any symlinked parent
- * directories or checkout escapes so deletion cannot reach outside `repoDir`,
- * while allowing a final-component symbolic link to be unlinked without
- * touching its target.
- */
-export async function removeCheckoutPath(repoDir: string, path: string): Promise<void> {
-	if (!isSafeRepositoryPath(path)) {
-		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
-	}
-	let realRoot: string;
-	try {
-		realRoot = realpathSync(repoDir);
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ENOTDIR") return;
-		throw error;
-	}
-	const rootPrefix = rootPrefixFor(realRoot);
-	const segments = path.split("/");
-	const parentSegments = segments.slice(0, -1);
-
-	let current = realRoot;
-	for (const segment of parentSegments) {
-		current = resolve(current, segment);
-		assertWithinRoot(current, rootPrefix, path);
-
-		let stat;
-		try {
-			stat = lstatSync(current);
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "ENOENT" || code === "ENOTDIR") return;
-			throw error;
-		}
-
-		if (stat.isSymbolicLink()) {
-			throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
-		}
-		assertWithinRoot(realpathSync(current), rootPrefix, path);
-	}
-
-	const target = resolve(current, segments[segments.length - 1]!);
-	assertWithinRoot(target, rootPrefix, path);
-
-	let targetStat;
-	try {
-		targetStat = lstatSync(target);
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ENOTDIR") return;
-		throw error;
-	}
-
-	if (targetStat.isSymbolicLink()) {
-		try {
-			unlinkSync(target);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-				throw error;
-			}
-		}
-		return;
-	}
-
-	assertWithinRoot(realpathSync(target), rootPrefix, path);
-	await rm(target, { recursive: true, force: true });
 }
 
 export interface RepoWorkspaceOptions {
