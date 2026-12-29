@@ -1,6 +1,22 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, appendFileSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	closeSync,
+	constants,
+	existsSync,
+	fstatSync,
+	ftruncateSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -212,10 +228,72 @@ export async function prepareRepository(options: PrepareRepositoryOptions): Prom
 }
 
 export function resetLocalGitConfig(cwd: string, fullName: string): void {
-	const configPath = join(cwd, ".git", "config");
-	writeFileSync(
-		configPath,
-		`[core]
+	const realRoot = realpathSync(cwd);
+	const rootStat = lstatSync(realRoot);
+	const gitDir = resolve(realRoot, ".git");
+
+	let gitDirStat;
+	try {
+		gitDirStat = lstatSync(gitDir);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			throw new Error(`Refusing to reset Git config: .git directory does not exist in ${cwd}`);
+		}
+		throw error;
+	}
+	if (gitDirStat.isSymbolicLink()) {
+		throw new Error("Refusing to reset Git config: .git is a symbolic link");
+	}
+	if (!gitDirStat.isDirectory()) {
+		throw new Error("Refusing to reset Git config: .git is not a directory");
+	}
+	if (gitDirStat.dev !== rootStat.dev) {
+		throw new Error("Refusing to reset Git config: .git is on a different filesystem");
+	}
+
+	const configPath = resolve(gitDir, "config");
+
+	let configStat;
+	try {
+		configStat = lstatSync(configPath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			throw error;
+		}
+	}
+	if (configStat) {
+		if (configStat.isSymbolicLink()) {
+			throw new Error("Refusing to reset Git config: .git/config is a symbolic link");
+		}
+		if (!configStat.isFile()) {
+			throw new Error("Refusing to reset Git config: .git/config is not a regular file");
+		}
+		if (configStat.nlink > 1) {
+			throw new Error("Refusing to reset Git config: .git/config is hard-linked");
+		}
+	}
+
+	const flags =
+		constants.O_WRONLY |
+		constants.O_CREAT |
+		(constants.O_NOFOLLOW ?? 0) |
+		(constants.O_NONBLOCK ?? 0);
+	const fd = openSync(configPath, flags, 0o666);
+	try {
+		const opened = fstatSync(fd);
+		if (!opened.isFile()) {
+			throw new Error("Refusing to reset Git config: .git/config is not a regular file");
+		}
+		if (opened.nlink > 1) {
+			throw new Error("Refusing to reset Git config: .git/config is hard-linked");
+		}
+		if (opened.nlink !== 1) {
+			throw new Error("Refusing to reset Git config: .git/config was unlinked");
+		}
+		ftruncateSync(fd, 0);
+		writeFileSync(
+			fd,
+			`[core]
 	repositoryformatversion = 0
 	filemode = true
 	bare = false
@@ -223,7 +301,10 @@ export function resetLocalGitConfig(cwd: string, fullName: string): void {
 	url = ${repositoryUrl(fullName)}
 	fetch = +refs/heads/*:refs/remotes/origin/*
 `,
-	);
+		);
+	} finally {
+		closeSync(fd);
+	}
 }
 
 export async function listChangedPaths(

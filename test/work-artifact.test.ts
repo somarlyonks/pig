@@ -1,4 +1,15 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	linkSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -6,6 +17,7 @@ import assert from "node:assert/strict";
 import { LocalJobWorkspace } from "../src/durable/local-workspace.ts";
 import { RepoWorkspace } from "../src/durable/repo-workspace.ts";
 import type { WorkBriefRequest } from "../src/durable/runner-brief.ts";
+import { runGit } from "../src/git.ts";
 import {
 	collectWorkResult,
 	isNonFastForwardPushError,
@@ -309,5 +321,131 @@ test("RepoWorkspace.removePath removes paths asynchronously and rejects unsafe p
 		await assert.rejects(() => workspace.removePath("../outside"), /Unsafe workspace path/);
 	} finally {
 		rmSync(repoDir, { recursive: true, force: true });
+	}
+});
+
+async function initCommitRepo(repoDir: string): Promise<string> {
+	mkdirSync(repoDir, { recursive: true });
+	await runGit(["init", "-q"], { cwd: repoDir });
+	await runGit(["config", "user.email", "test@example.com"], { cwd: repoDir });
+	await runGit(["config", "user.name", "Test"], { cwd: repoDir });
+	writeFileSync(join(repoDir, "README.md"), "hello\n");
+	await runGit(["add", "README.md"], { cwd: repoDir });
+	await runGit(["commit", "-q", "-m", "initial"], { cwd: repoDir });
+	return (await runGit(["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim();
+}
+
+test("collectWorkResult refuses to follow symlinked .git/config or .git outside the checkout", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-work-artifact-symlink-"));
+	try {
+		// 1. Existing external INI canary targeted by .git/config symlink.
+		const repoExisting = join(root, "repo-existing");
+		const baseShaExisting = await initCommitRepo(repoExisting);
+		const existingCanary = join(root, "existing-canary.ini");
+		writeFileSync(existingCanary, "[canary]\n\tsecret = original\n");
+		unlinkSync(join(repoExisting, ".git", "config"));
+		symlinkSync(existingCanary, join(repoExisting, ".git", "config"));
+
+		const wsExisting = new RepoWorkspace({
+			repoDir: repoExisting,
+			fullName: "acme/app",
+			remoteUrl: "https://example.invalid/acme/app.git",
+			signal: new AbortController().signal,
+			getGitToken: async () => "token",
+		});
+		await assert.rejects(
+			() =>
+				collectWorkResult({
+					workspace: wsExisting,
+					brief: workBrief(),
+					baseSha: baseShaExisting,
+					finalText: "completed without code changes",
+				}),
+			/symbolic link/,
+		);
+		assert.equal(readFileSync(existingCanary, "utf8"), "[canary]\n\tsecret = original\n");
+
+		// 2. Dangling .git/config symlink pointing outside the checkout.
+		const repoDangling = join(root, "repo-dangling");
+		const baseShaDangling = await initCommitRepo(repoDangling);
+		const danglingCanary = join(root, "dangling-canary.ini");
+		unlinkSync(join(repoDangling, ".git", "config"));
+		symlinkSync(danglingCanary, join(repoDangling, ".git", "config"));
+
+		const wsDangling = new RepoWorkspace({
+			repoDir: repoDangling,
+			fullName: "acme/app",
+			remoteUrl: "https://example.invalid/acme/app.git",
+			signal: new AbortController().signal,
+			getGitToken: async () => "token",
+		});
+		await assert.rejects(
+			() =>
+				collectWorkResult({
+					workspace: wsDangling,
+					brief: workBrief(),
+					baseSha: baseShaDangling,
+					finalText: "completed without code changes",
+				}),
+			/symbolic link/,
+		);
+		assert.equal(existsSync(danglingCanary), false);
+
+		// 3. Symlinked .git directory pointing outside the checkout.
+		const repoSymlinkGit = join(root, "repo-symlink-git");
+		const baseShaSymlinkGit = await initCommitRepo(repoSymlinkGit);
+		const externalGitDir = join(root, "external-git-dir");
+		renameSync(join(repoSymlinkGit, ".git"), externalGitDir);
+		const originalExternalConfig = readFileSync(join(externalGitDir, "config"), "utf8");
+		symlinkSync(externalGitDir, join(repoSymlinkGit, ".git"));
+
+		const wsSymlinkGit = new RepoWorkspace({
+			repoDir: repoSymlinkGit,
+			fullName: "acme/app",
+			remoteUrl: "https://example.invalid/acme/app.git",
+			signal: new AbortController().signal,
+			getGitToken: async () => "token",
+		});
+		await assert.rejects(
+			() =>
+				collectWorkResult({
+					workspace: wsSymlinkGit,
+					brief: workBrief(),
+					baseSha: baseShaSymlinkGit,
+					finalText: "completed without code changes",
+				}),
+			/\.git is a symbolic link/,
+		);
+		assert.equal(readFileSync(join(externalGitDir, "config"), "utf8"), originalExternalConfig);
+
+		// 4. Hard-linked .git/config targeting an existing external INI canary.
+		const repoHardlink = join(root, "repo-hardlink");
+		const baseShaHardlink = await initCommitRepo(repoHardlink);
+		const hardlinkCanary = join(root, "hardlink-canary.ini");
+		const hardlinkContent = "[canary]\n\tsecret = hardlink-original\n";
+		writeFileSync(hardlinkCanary, hardlinkContent);
+		unlinkSync(join(repoHardlink, ".git", "config"));
+		linkSync(hardlinkCanary, join(repoHardlink, ".git", "config"));
+
+		const wsHardlink = new RepoWorkspace({
+			repoDir: repoHardlink,
+			fullName: "acme/app",
+			remoteUrl: "https://example.invalid/acme/app.git",
+			signal: new AbortController().signal,
+			getGitToken: async () => "token",
+		});
+		await assert.rejects(
+			() =>
+				collectWorkResult({
+					workspace: wsHardlink,
+					brief: workBrief(),
+					baseSha: baseShaHardlink,
+					finalText: "completed without code changes",
+				}),
+			/hard-linked/,
+		);
+		assert.equal(readFileSync(hardlinkCanary, "utf8"), hardlinkContent);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
 	}
 });
