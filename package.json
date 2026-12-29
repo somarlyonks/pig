@@ -1,7 +1,7 @@
 {
 	"name": "pig-github-app",
 	"version": "0.1.0",
-	"description": "PiG — Pi-durable In GitHub. A durable GitHub App built on @earendil-works/pi-durable that makes pull requests, reviews code, and manages releases with Pi.",
+	"description": "PiG \u2014 Pi-durable In GitHub. A durable GitHub App built on @earendil-works/pi-durable that makes pull requests, reviews code, and manages releases with Pi.",
 	"private": true,
 	"type": "module",
 	"engines": {

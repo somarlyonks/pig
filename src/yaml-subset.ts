@@ -24,7 +24,7 @@ function scanQuote(s: string, start: number, n?: number): number {
 
 function stripComment(s: string): string {
 	for (let i = 0; i < s.length; i++) {
-		if (s[i] === '"' || s[i] === "'") i = scanQuote(s, i);
+		if ((s[i] === '"' || s[i] === "'") && (i === 0 || /[\s[,{]/.test(s[i - 1]!))) i = scanQuote(s, i);
 		else if (s[i] === "#" && (i === 0 || ws(s[i - 1]))) return s.slice(0, i).trimEnd();
 	}
 	return s.trimEnd();
@@ -49,7 +49,7 @@ function parseFlowSeq(raw: string, n: number): unknown[] {
 	const out: unknown[] = [];
 	for (let i = 0, s = 0, d = 0; i <= inner.length; i++) {
 		const c = inner[i];
-		if (c === '"' || c === "'") i = scanQuote(inner, i, n);
+		if ((c === '"' || c === "'") && (!d ? inner.slice(s, i).trim() === "" : i === 0 || /[\s[,]/.test(inner[i - 1]!))) i = scanQuote(inner, i, n);
 		else if (c === "[") d++;
 		else if (c === "]") { if (!d) fail("Unexpected ']'", n); d--; }
 		else if ((c === "," && !d) || i === inner.length) {
@@ -101,9 +101,10 @@ function preprocess(input: string): Line[] {
 		if (ended) fail("Multiple YAML documents unsupported", n);
 		let indent = 0;
 		while (ws(raw[indent])) { if (raw[indent] === "\t") fail("Tab indentation not allowed", n); indent++; }
-		const text = raw.slice(indent);
-		if (!indent && /^---(?:\s+#.*|\s*)$/.test(text)) { if (started) fail("Multiple YAML documents unsupported", n); started = true; continue; }
-		if (!indent && /^\.\.\.(?:\s+#.*|\s*)$/.test(text)) { ended = true; continue; }
+		const text = stripComment(raw.slice(indent));
+		if (!text) continue;
+		if (!indent && text === "---") { if (started) fail("Multiple YAML documents unsupported", n); started = true; continue; }
+		if (!indent && text === "...") { ended = true; continue; }
 		started = true;
 		lines.push({ n, indent, text });
 	}
@@ -117,7 +118,7 @@ function parseBlock(lines: Line[], i: number, indent: number): [unknown, number]
 		while (i < lines.length && lines[i]!.indent >= indent && isSeq(lines[i]!.text)) {
 			const l = lines[i++]!;
 			if (l.indent > indent) fail("Unexpected indentation", l.n);
-			const item = stripComment(l.text.slice(1).trimStart());
+			const item = l.text.slice(1).trimStart();
 			let val: unknown = null;
 			if (item) {
 				val = parseScalar(item, l.n);
@@ -127,14 +128,14 @@ function parseBlock(lines: Line[], i: number, indent: number): [unknown, number]
 		}
 		return [out, i];
 	}
-	if (!splitEntry(first.text, first.n)) return [parseScalar(stripComment(first.text), first.n), i + 1];
+	if (!splitEntry(first.text, first.n)) return [parseScalar(first.text, first.n), i + 1];
 	const out: Record<string, unknown> = {};
 	while (i < lines.length && lines[i]!.indent >= indent) {
 		const l = lines[i++]!;
 		if (l.indent > indent) fail("Unexpected indentation", l.n);
 		if (isSeq(l.text)) fail("Unexpected sequence item", l.n);
 		const e = splitEntry(l.text, l.n) ?? fail("Invalid mapping entry", l.n);
-		const vt = stripComment(e[1]);
+		const vt = e[1];
 		let val: unknown = null;
 		if (vt) {
 			val = parseScalar(vt, l.n);
