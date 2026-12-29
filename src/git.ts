@@ -604,7 +604,7 @@ export async function syncRepoMirror(options: {
 	);
 }
 
-export async function checkoutFromMirror(options: {
+interface CheckoutFromMirrorOptions {
 	mirrorDir: string;
 	dir: string;
 	fullName: string;
@@ -615,18 +615,54 @@ export async function checkoutFromMirror(options: {
 	localBranch?: string;
 	remoteUrl?: string | undefined;
 	signal?: AbortSignal;
-}): Promise<void> {
-	assertSafeGitRef(options.ref);
-	for (const extra of options.extraRefs ?? []) {
-		assertSafeGitRef(extra);
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal | undefined): boolean {
+	return Boolean(signal?.aborted || (error instanceof Error && error.name === "AbortError"));
+}
+
+function extraRefTarget(extra: string): { srcRef: string; remoteRef: string | null } {
+	const srcRef = toMirrorRef(extra);
+	const branchName = extra.replace(/^refs\/heads\//, "");
+	const remoteRef =
+		branchName && !branchName.startsWith("refs/") ? `refs/remotes/origin/${branchName}` : null;
+	return { srcRef, remoteRef };
+}
+
+async function removeCopiedMirrorRefs(
+	dir: string,
+	signal?: AbortSignal | undefined,
+): Promise<void> {
+	const existing = await runGit(["for-each-ref", "--format=%(refname)"], { cwd: dir, signal });
+	const refs = existing.stdout
+		.trim()
+		.split("\n")
+		.filter((ref) => ref.length > 0);
+	for (const ref of refs) {
+		await runGit(["update-ref", "--no-deref", "-d", ref], { cwd: dir, signal });
 	}
-	if (!options.detached) {
-		if (!options.localBranch) {
-			throw new Error("localBranch is required when checking out a branch");
-		}
-		assertSafeGitRef(options.localBranch);
+}
+
+async function hasCommitObject(
+	dir: string,
+	sha: string,
+	signal?: AbortSignal | undefined,
+): Promise<boolean> {
+	const check = await runGit(["cat-file", "-e", `${sha}^{commit}`], {
+		cwd: dir,
+		signal,
+		allowFailure: true,
+	});
+	if (signal?.aborted) {
+		throw abortError(signal);
 	}
-	const mirrorRef = toMirrorRef(options.ref);
+	return check.code === 0;
+}
+
+async function checkoutFromMirrorWithFetch(
+	options: CheckoutFromMirrorOptions,
+	mirrorRef: string,
+): Promise<void> {
 	mkdirSync(options.dir, { recursive: true });
 	await runGit(["init", "-q"], { cwd: options.dir, signal: options.signal });
 	await runGit(["remote", "add", "origin", options.remoteUrl ?? repositoryUrl(options.fullName)], {
@@ -634,12 +670,8 @@ export async function checkoutFromMirror(options: {
 		signal: options.signal,
 	});
 	for (const extra of options.extraRefs ?? []) {
-		const srcRef = toMirrorRef(extra);
-		const branchName = extra.replace(/^refs\/heads\//, "");
-		const refspec =
-			branchName && !branchName.startsWith("refs/")
-				? `+${srcRef}:refs/remotes/origin/${branchName}`
-				: srcRef;
+		const { srcRef, remoteRef } = extraRefTarget(extra);
+		const refspec = remoteRef ? `+${srcRef}:${remoteRef}` : srcRef;
 		await runGit(["fetch", "--no-tags", options.mirrorDir, refspec], {
 			cwd: options.dir,
 			signal: options.signal,
@@ -661,6 +693,129 @@ export async function checkoutFromMirror(options: {
 		});
 	}
 	addLocalExclude(options.dir);
+}
+
+export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Promise<void> {
+	assertSafeGitRef(options.ref);
+	for (const extra of options.extraRefs ?? []) {
+		assertSafeGitRef(extra);
+	}
+	if (!options.detached) {
+		if (!options.localBranch) {
+			throw new Error("localBranch is required when checking out a branch");
+		}
+		assertSafeGitRef(options.localBranch);
+	}
+	if (options.signal?.aborted) {
+		throw abortError(options.signal);
+	}
+
+	const mirrorRef = toMirrorRef(options.ref);
+	const resolvedMirrorDir = resolve(options.mirrorDir);
+	const resolvedDir = resolve(options.dir);
+	const remoteUrl = options.remoteUrl ?? repositoryUrl(options.fullName);
+
+	// Only use local hardlink clones for detached (read-only review) checkouts.
+	// Writable work checkouts (!options.detached) run in a read-write sandbox and must not share
+	// object inodes with the persistent host mirror. Pre-existing directories are also preserved
+	// via git init + fetch instead of attempting git clone into them.
+	const preexisting = existsSync(resolvedDir);
+	if (!options.detached || preexisting) {
+		await checkoutFromMirrorWithFetch(options, mirrorRef);
+		return;
+	}
+
+	mkdirSync(dirname(resolvedDir), { recursive: true });
+	try {
+		await runGit(
+			[
+				"clone",
+				"--local",
+				"--no-checkout",
+				"--no-tags",
+				"-q",
+				"--",
+				resolvedMirrorDir,
+				resolvedDir,
+			],
+			{ cwd: dirname(resolvedDir), signal: options.signal },
+		);
+	} catch (error) {
+		if (!preexisting) {
+			rmSync(resolvedDir, { recursive: true, force: true });
+		}
+		if (isAbortError(error, options.signal)) {
+			throw options.signal?.aborted ? abortError(options.signal) : error;
+		}
+		await checkoutFromMirrorWithFetch(options, mirrorRef);
+		return;
+	}
+
+	await runGit(["remote", "set-url", "origin", remoteUrl], {
+		cwd: resolvedDir,
+		signal: options.signal,
+	});
+	await removeCopiedMirrorRefs(resolvedDir, options.signal);
+
+	const extraTargets = (options.extraRefs ?? []).map((extra) => extraRefTarget(extra));
+	const refsToResolve = [mirrorRef, ...extraTargets.map((entry) => entry.srcRef)];
+	const resolved = await runGit(
+		["rev-parse", ...refsToResolve.map((ref) => `${ref}^{commit}`)],
+		{ cwd: resolvedMirrorDir, signal: options.signal },
+	);
+	const resolvedShas = resolved.stdout
+		.trim()
+		.split("\n")
+		.filter((line) => line.length > 0);
+	if (resolvedShas.length !== refsToResolve.length) {
+		throw new GitError(`Failed to resolve mirror refs in ${options.mirrorDir}`);
+	}
+	const targetSha = resolvedShas[0]!;
+
+	const allPresentCheck = await runGit(
+		["rev-parse", ...resolvedShas.map((sha) => `${sha}^{commit}`)],
+		{ cwd: resolvedDir, signal: options.signal, allowFailure: true },
+	);
+	if (options.signal?.aborted) {
+		throw abortError(options.signal);
+	}
+	const allObjectsPresent = allPresentCheck.code === 0;
+
+	for (let i = 0; i < extraTargets.length; i++) {
+		const entry = extraTargets[i]!;
+		const extraSha = resolvedShas[i + 1]!;
+		const hasExtra =
+			allObjectsPresent || (await hasCommitObject(resolvedDir, extraSha, options.signal));
+		if (!hasExtra) {
+			const refspec = entry.remoteRef ? `+${entry.srcRef}:${entry.remoteRef}` : entry.srcRef;
+			await runGit(["fetch", "--no-tags", resolvedMirrorDir, refspec], {
+				cwd: resolvedDir,
+				signal: options.signal,
+			});
+		} else if (entry.remoteRef) {
+			await runGit(["update-ref", entry.remoteRef, extraSha], {
+				cwd: resolvedDir,
+				signal: options.signal,
+			});
+		}
+	}
+
+	const hasTarget =
+		allObjectsPresent || (await hasCommitObject(resolvedDir, targetSha, options.signal));
+	let checkoutTarget = targetSha;
+	if (!hasTarget) {
+		await runGit(["fetch", "--no-tags", resolvedMirrorDir, mirrorRef], {
+			cwd: resolvedDir,
+			signal: options.signal,
+		});
+		checkoutTarget = "FETCH_HEAD";
+	}
+
+	await runGit(["checkout", "-q", "--detach", checkoutTarget], {
+		cwd: resolvedDir,
+		signal: options.signal,
+	});
+	addLocalExclude(resolvedDir);
 }
 
 export async function diffRange(options: {

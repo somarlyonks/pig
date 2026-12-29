@@ -6,8 +6,10 @@ import {
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
@@ -21,6 +23,7 @@ import {
 	commitAll,
 	GitError,
 	listChangedPaths,
+	repositoryUrl,
 	resetLocalGitConfig,
 	revertWorkflowChanges,
 	runGit,
@@ -657,6 +660,451 @@ test("withMirrorLock hands off lock when abort races with holder release and unb
 		await assert.rejects(() => second, { name: "AbortError" });
 		assert.equal(racedWaiterRan, false);
 		assert.equal(await third, "third-ok");
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+async function withGitShim<T>(
+	scriptBody: (realGit: string, shimDir: string) => string,
+	operation: (shimDir: string) => Promise<T>,
+): Promise<T> {
+	const shimDir = temporaryDirectory();
+	const gitWrapper = join(shimDir, "git");
+	const realGit = findRealGitPath();
+	writeFileSync(gitWrapper, scriptBody(realGit, shimDir), { mode: 0o755 });
+	const previousPath = process.env.PATH;
+	process.env.PATH = `${shimDir}:${previousPath ?? ""}`;
+	try {
+		return await operation(shimDir);
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		rmSync(shimDir, { recursive: true, force: true });
+	}
+}
+
+test("checkoutFromMirror supports detached PR refs, localBranch work checkouts, origin URL config, and cleans unrelated mirror refs", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createRemoteFixture(rootDir);
+		const mirrorDir = join(rootDir, "mirror.git");
+		const auth = { token: "unused", askpassPath: "/bin/true" };
+
+		await syncRepoMirror({
+			mirrorDir,
+			remoteUrl: fixture.remoteDir,
+			refs: ["main", "refs/pull/7/head"],
+			auth,
+		});
+		// Seed an unrelated refs/heads/* branch in the mirror so git clone copies it and checkoutFromMirror must clean it.
+		await runGit(["update-ref", "refs/heads/unrelated", fixture.mainSha], { cwd: mirrorDir });
+		await runGit(["symbolic-ref", "HEAD", "refs/heads/unrelated"], { cwd: mirrorDir });
+
+		const reviewDir = join(rootDir, "review-checkout");
+		await checkoutFromMirror({
+			mirrorDir,
+			dir: reviewDir,
+			fullName: "acme/app",
+			ref: "refs/pull/7/head",
+			extraRefs: ["main"],
+			detached: true,
+			remoteUrl: fixture.remoteDir,
+		});
+
+		assert.equal(
+			(await runGit(["rev-parse", "HEAD"], { cwd: reviewDir })).stdout.trim(),
+			fixture.prSha,
+		);
+		assert.equal(
+			(await runGit(["symbolic-ref", "--short", "HEAD"], { cwd: reviewDir, allowFailure: true })).code !== 0,
+			true,
+		);
+		assert.equal(
+			(await runGit(["rev-parse", "refs/remotes/origin/main"], { cwd: reviewDir })).stdout.trim(),
+			fixture.mainSha,
+		);
+		assert.equal(
+			(await runGit(["remote", "get-url", "origin"], { cwd: reviewDir })).stdout.trim(),
+			fixture.remoteDir,
+		);
+		const reviewRefs = (await runGit(["for-each-ref", "--format=%(refname)"], { cwd: reviewDir })).stdout
+			.trim()
+			.split("\n")
+			.filter(Boolean);
+		assert.deepEqual(reviewRefs, ["refs/remotes/origin/main"]);
+		assert.match(readFileSync(join(reviewDir, ".git", "info", "exclude"), "utf8"), /\.pig\//);
+
+		const workDir = join(rootDir, "work-checkout");
+		await checkoutFromMirror({
+			mirrorDir,
+			dir: workDir,
+			fullName: "acme/app",
+			ref: "main",
+			detached: false,
+			localBranch: "pig/fix-parser",
+		});
+
+		assert.equal(
+			(await runGit(["rev-parse", "HEAD"], { cwd: workDir })).stdout.trim(),
+			fixture.mainSha,
+		);
+		assert.equal(
+			(await runGit(["symbolic-ref", "--short", "HEAD"], { cwd: workDir })).stdout.trim(),
+			"pig/fix-parser",
+		);
+		assert.equal(
+			(await runGit(["remote", "get-url", "origin"], { cwd: workDir })).stdout.trim(),
+			repositoryUrl("acme/app"),
+		);
+		const workRefs = (await runGit(["for-each-ref", "--format=%(refname)"], { cwd: workDir })).stdout
+			.trim()
+			.split("\n")
+			.filter(Boolean);
+		assert.deepEqual(workRefs, ["refs/heads/pig/fix-parser"]);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+function collectFileInodes(dir: string): Map<string, number> {
+	const result = new Map<string, number>();
+	const walk = (currentDir: string): void => {
+		for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+			const fullPath = join(currentDir, entry.name);
+			if (entry.isDirectory()) {
+				walk(fullPath);
+			} else if (entry.isFile()) {
+				result.set(fullPath, statSync(fullPath).ino);
+			}
+		}
+	};
+	if (existsSync(dir)) {
+		walk(dir);
+	}
+	return result;
+}
+
+test("checkoutFromMirror hardlinks mirror packfiles for detached checkouts only and isolates work checkouts", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createRemoteFixture(rootDir);
+		const mirrorDir = join(rootDir, "mirror.git");
+		const reviewDir = join(rootDir, "review-checkout");
+		const workDir = join(rootDir, "work-checkout");
+		const auth = { token: "unused", askpassPath: "/bin/true" };
+
+		await syncRepoMirror({
+			mirrorDir,
+			remoteUrl: fixture.remoteDir,
+			refs: ["main", "refs/pull/7/head"],
+			auth,
+		});
+		await runGit(["repack", "-adq"], { cwd: mirrorDir });
+
+		// 1. Detached (review) checkout hardlinks mirror packfiles without alternates.
+		await checkoutFromMirror({
+			mirrorDir,
+			dir: reviewDir,
+			fullName: "acme/app",
+			ref: "refs/pull/7/head",
+			extraRefs: ["main"],
+			detached: true,
+			remoteUrl: fixture.remoteDir,
+		});
+
+		assert.equal(existsSync(join(reviewDir, ".git", "objects", "info", "alternates")), false);
+
+		const mirrorPackDir = join(mirrorDir, "objects", "pack");
+		const reviewPackDir = join(reviewDir, ".git", "objects", "pack");
+		const mirrorPacks = readdirSync(mirrorPackDir).filter((file) => file.endsWith(".pack"));
+		const reviewPacks = readdirSync(reviewPackDir).filter((file) => file.endsWith(".pack"));
+		assert.ok(mirrorPacks.length > 0, "expected at least one packfile in mirror");
+		assert.deepEqual(reviewPacks.sort(), mirrorPacks.sort());
+		for (const packFile of mirrorPacks) {
+			assert.equal(
+				statSync(join(reviewPackDir, packFile)).ino,
+				statSync(join(mirrorPackDir, packFile)).ino,
+			);
+		}
+
+		// 2. Non-detached (work) checkout must not share any object inodes with mirrorDir.
+		await checkoutFromMirror({
+			mirrorDir,
+			dir: workDir,
+			fullName: "acme/app",
+			ref: "main",
+			detached: false,
+			localBranch: "pig/isolated-work",
+			remoteUrl: fixture.remoteDir,
+		});
+
+		assert.equal(existsSync(join(workDir, ".git", "objects", "info", "alternates")), false);
+		const mirrorObjectInodes = new Set(collectFileInodes(join(mirrorDir, "objects")).values());
+		const workObjects = collectFileInodes(join(workDir, ".git", "objects"));
+		assert.ok(workObjects.size > 0, "expected git objects in work checkout");
+		for (const [objectPath, inode] of workObjects) {
+			assert.equal(
+				mirrorObjectInodes.has(inode),
+				false,
+				`work checkout object ${objectPath} must not share an inode with mirrorDir`,
+			);
+		}
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("checkoutFromMirror preserves pre-existing files in options.dir", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createRemoteFixture(rootDir);
+		const mirrorDir = join(rootDir, "mirror.git");
+		const checkoutDir = join(rootDir, "existing-checkout");
+		const auth = { token: "unused", askpassPath: "/bin/true" };
+
+		await syncRepoMirror({
+			mirrorDir,
+			remoteUrl: fixture.remoteDir,
+			refs: ["main", "refs/pull/7/head"],
+			auth,
+		});
+
+		mkdirSync(checkoutDir, { recursive: true });
+		const preservedPath = join(checkoutDir, "preexisting.txt");
+		writeFileSync(preservedPath, "keep this file\n");
+
+		await checkoutFromMirror({
+			mirrorDir,
+			dir: checkoutDir,
+			fullName: "acme/app",
+			ref: "refs/pull/7/head",
+			extraRefs: ["main"],
+			detached: true,
+			remoteUrl: fixture.remoteDir,
+		});
+
+		assert.equal(readFileSync(preservedPath, "utf8"), "keep this file\n");
+		assert.equal(
+			(await runGit(["rev-parse", "HEAD"], { cwd: checkoutDir })).stdout.trim(),
+			fixture.prSha,
+		);
+		assert.equal(
+			(await runGit(["rev-parse", "refs/remotes/origin/main"], { cwd: checkoutDir })).stdout.trim(),
+			fixture.mainSha,
+		);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("checkoutFromMirror fetches only missing refspecs when a ref is synced concurrently after clone", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createRemoteFixture(rootDir);
+		const mirrorDir = join(rootDir, "mirror.git");
+		const checkoutDir = join(rootDir, "checkout");
+		const auth = { token: "unused", askpassPath: "/bin/true" };
+
+		// Initially mirror only has main; refs/pull/7/head will be written right after git clone completes.
+		await syncRepoMirror({
+			mirrorDir,
+			remoteUrl: fixture.remoteDir,
+			refs: ["main"],
+			auth,
+		});
+
+		const fetchLog = join(rootDir, "missing-ref-fetches.log");
+		await withGitShim(
+			(realGit) => `#!/bin/sh
+cmd=""
+for arg in "$@"; do
+  case "$arg" in
+    clone|fetch)
+      cmd="$arg"
+      break
+      ;;
+  esac
+done
+if [ "$cmd" = "fetch" ]; then
+  printf '%s\\n' "$*" >> '${fetchLog}'
+  exec '${realGit}' "$@"
+fi
+if [ "$cmd" = "clone" ]; then
+  '${realGit}' "$@"
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    '${realGit}' -C '${mirrorDir}' fetch --no-tags --force '${fixture.remoteDir}' 'refs/pull/7/head:refs/pull/7/head' >/dev/null 2>&1
+  fi
+  exit "$status"
+fi
+exec '${realGit}' "$@"
+`,
+			async () => {
+				await checkoutFromMirror({
+					mirrorDir,
+					dir: checkoutDir,
+					fullName: "acme/app",
+					ref: "refs/pull/7/head",
+					extraRefs: ["main"],
+					detached: true,
+					remoteUrl: fixture.remoteDir,
+				});
+			},
+		);
+
+		assert.equal(
+			(await runGit(["rev-parse", "HEAD"], { cwd: checkoutDir })).stdout.trim(),
+			fixture.prSha,
+		);
+		assert.equal(
+			(await runGit(["rev-parse", "refs/remotes/origin/main"], { cwd: checkoutDir })).stdout.trim(),
+			fixture.mainSha,
+		);
+		const fetches = existsSync(fetchLog)
+			? readFileSync(fetchLog, "utf8").trim().split("\n").filter(Boolean)
+			: [];
+		assert.equal(fetches.length, 1);
+		assert.match(fetches[0] ?? "", /refs\/pull\/7\/head/);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("checkoutFromMirror cleans up and falls back to git init and fetch when local clone fails", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createRemoteFixture(rootDir);
+		const mirrorDir = join(rootDir, "mirror.git");
+		const checkoutDir = join(rootDir, "checkout");
+		const auth = { token: "unused", askpassPath: "/bin/true" };
+
+		await syncRepoMirror({
+			mirrorDir,
+			remoteUrl: fixture.remoteDir,
+			refs: ["main", "refs/pull/7/head"],
+			auth,
+		});
+
+		const fetchLog = join(rootDir, "fallback-fetches.log");
+		await withGitShim(
+			(realGit) => `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "clone" ]; then
+    mkdir -p '${checkoutDir}'
+    printf 'partial' > '${checkoutDir}/partial.txt'
+    echo "simulated local clone failure" >&2
+    exit 128
+  fi
+  if [ "$arg" = "fetch" ]; then
+    printf '%s\\n' "$*" >> '${fetchLog}'
+    break
+  fi
+done
+exec '${realGit}' "$@"
+`,
+			async () => {
+				await checkoutFromMirror({
+					mirrorDir,
+					dir: checkoutDir,
+					fullName: "acme/app",
+					ref: "refs/pull/7/head",
+					extraRefs: ["main"],
+					detached: true,
+					remoteUrl: fixture.remoteDir,
+				});
+			},
+		);
+
+		assert.equal(existsSync(join(checkoutDir, "partial.txt")), false);
+		assert.equal(
+			(await runGit(["rev-parse", "HEAD"], { cwd: checkoutDir })).stdout.trim(),
+			fixture.prSha,
+		);
+		assert.equal(
+			(await runGit(["rev-parse", "refs/remotes/origin/main"], { cwd: checkoutDir })).stdout.trim(),
+			fixture.mainSha,
+		);
+		const fetches = readFileSync(fetchLog, "utf8").trim().split("\n").filter(Boolean);
+		assert.equal(fetches.length, 2);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("checkoutFromMirror propagates AbortSignal without falling back", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createRemoteFixture(rootDir);
+		const mirrorDir = join(rootDir, "mirror.git");
+		const checkoutDir = join(rootDir, "checkout");
+		const auth = { token: "unused", askpassPath: "/bin/true" };
+
+		await syncRepoMirror({
+			mirrorDir,
+			remoteUrl: fixture.remoteDir,
+			refs: ["main"],
+			auth,
+		});
+
+		const controller = new AbortController();
+		controller.abort();
+		await assert.rejects(
+			() =>
+				checkoutFromMirror({
+					mirrorDir,
+					dir: checkoutDir,
+					fullName: "acme/app",
+					ref: "main",
+					detached: true,
+					signal: controller.signal,
+				}),
+			{ name: "AbortError" },
+		);
+		assert.equal(existsSync(checkoutDir), false);
+
+		// Also verify mid-clone abort normalizes GitError to AbortError, cleans up partial dir, and never falls back.
+		const midCloneController = new AbortController();
+		const midCloneDir = join(rootDir, "mid-clone-checkout");
+		const cloneStartedMarker = join(rootDir, "clone-started");
+		const fallbackLog = join(rootDir, "abort-fallback.log");
+		await withGitShim(
+			(realGit) => `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "clone" ]; then
+    mkdir -p '${midCloneDir}'
+    printf 'partial' > '${midCloneDir}/partial.txt'
+    printf 'started' > '${cloneStartedMarker}'
+    sleep 30
+    exit 1
+  fi
+  if [ "$arg" = "fetch" ]; then
+    printf '%s\\n' "$*" >> '${fallbackLog}'
+    break
+  fi
+done
+exec '${realGit}' "$@"
+`,
+			async () => {
+				const checkoutPromise = checkoutFromMirror({
+					mirrorDir,
+					dir: midCloneDir,
+					fullName: "acme/app",
+					ref: "main",
+					detached: true,
+					signal: midCloneController.signal,
+				});
+				const deadline = Date.now() + 5000;
+				while (!existsSync(cloneStartedMarker) && Date.now() < deadline) {
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				}
+				assert.equal(existsSync(cloneStartedMarker), true, "expected git clone shim to start");
+				midCloneController.abort();
+				await assert.rejects(() => checkoutPromise, { name: "AbortError" });
+			},
+		);
+		assert.equal(existsSync(midCloneDir), false);
+		assert.equal(existsSync(fallbackLog), false);
 	} finally {
 		rmSync(rootDir, { recursive: true, force: true });
 	}
