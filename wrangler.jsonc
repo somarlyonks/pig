@@ -6,6 +6,9 @@
     "compatibility_flags": [
         "nodejs_compat"
     ],
+    "alias": {
+        "openai": "./src/cloudflare/openai-shim.ts"
+    },
     "durable_objects": {
         "bindings": [
             {

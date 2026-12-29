@@ -63,6 +63,11 @@ export interface OpenDoModelsOptions {
  * Empty by default because production Workers route through `PIG_MODEL_GATEWAY`
  * (`gateway/*`). Add subpath factories from `@earendil-works/pi-ai/providers/*`
  * here when deploying a Worker that calls a direct provider API.
+ *
+ * Note: `wrangler.jsonc` aliases `"openai"` to `./src/cloudflare/openai-shim.ts`
+ * (which implements only `chat.completions.create()`). Enabling a direct OpenAI
+ * provider (or any provider that uses other `openai` SDK APIs such as Responses)
+ * requires reviewing or removing that alias.
  */
 export const CLOUDFLARE_DIRECT_PROVIDERS: readonly CloudflareProviderFactory[] = [];
 

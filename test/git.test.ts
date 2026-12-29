@@ -2,12 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
 	existsSync,
+	linkSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -67,6 +71,119 @@ test("resets agent-controlled Git configuration", async () => {
 		assert.doesNotMatch(config, /steal/);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("resetLocalGitConfig rejects symlinked .git/config targeting an existing external file", async () => {
+	const root = temporaryDirectory();
+	try {
+		const repoDir = join(root, "repo");
+		const externalCanary = join(root, "canary.ini");
+		mkdirSync(repoDir);
+		await runGit(["init", "-q"], { cwd: repoDir });
+		writeFileSync(externalCanary, "[canary]\n\tuntouched = true\n");
+
+		unlinkSync(join(repoDir, ".git", "config"));
+		symlinkSync(externalCanary, join(repoDir, ".git", "config"));
+
+		assert.throws(
+			() => resetLocalGitConfig(repoDir, "acme/app"),
+			/symbolic link/,
+		);
+		assert.equal(readFileSync(externalCanary, "utf8"), "[canary]\n\tuntouched = true\n");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("resetLocalGitConfig rejects dangling symlinked .git/config without creating external target", async () => {
+	const root = temporaryDirectory();
+	try {
+		const repoDir = join(root, "repo");
+		const missingCanary = join(root, "dangling-target.ini");
+		mkdirSync(repoDir);
+		await runGit(["init", "-q"], { cwd: repoDir });
+
+		unlinkSync(join(repoDir, ".git", "config"));
+		symlinkSync(missingCanary, join(repoDir, ".git", "config"));
+
+		assert.throws(
+			() => resetLocalGitConfig(repoDir, "acme/app"),
+			/symbolic link/,
+		);
+		assert.equal(existsSync(missingCanary), false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("resetLocalGitConfig rejects symlinked .git directory", () => {
+	const root = temporaryDirectory();
+	try {
+		const repoDir = join(root, "repo");
+		const externalDir = join(root, "external-git");
+		const externalConfig = join(externalDir, "config");
+		mkdirSync(repoDir);
+		mkdirSync(externalDir);
+		writeFileSync(externalConfig, "[external]\n\tuntouched = true\n");
+		symlinkSync(externalDir, join(repoDir, ".git"));
+
+		assert.throws(
+			() => resetLocalGitConfig(repoDir, "acme/app"),
+			/\.git is a symbolic link/,
+		);
+		assert.equal(readFileSync(externalConfig, "utf8"), "[external]\n\tuntouched = true\n");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("resetLocalGitConfig rejects hard-linked .git/config without overwriting or truncating external target", async () => {
+	const root = temporaryDirectory();
+	try {
+		const repoDir = join(root, "repo");
+		const externalCanary = join(root, "hardlink-canary.ini");
+		mkdirSync(repoDir);
+		await runGit(["init", "-q"], { cwd: repoDir });
+		const canaryContent = "[canary]\n\tuntouched = true\n\tpadding = keep-all-bytes-intact\n";
+		writeFileSync(externalCanary, canaryContent);
+
+		unlinkSync(join(repoDir, ".git", "config"));
+		linkSync(externalCanary, join(repoDir, ".git", "config"));
+
+		assert.throws(
+			() => resetLocalGitConfig(repoDir, "acme/app"),
+			/hard-linked/,
+		);
+		assert.equal(readFileSync(externalCanary, "utf8"), canaryContent);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("resetLocalGitConfig recreates missing .git/config and rejects non-regular targets", async () => {
+	const root = temporaryDirectory();
+	try {
+		const repoDir = join(root, "repo");
+		mkdirSync(repoDir);
+		await runGit(["init", "-q"], { cwd: repoDir });
+
+		// Missing .git/config is recreated safely as a regular file.
+		unlinkSync(join(repoDir, ".git", "config"));
+		resetLocalGitConfig(repoDir, "acme/app");
+		const configPath = join(repoDir, ".git", "config");
+		assert.equal(lstatSync(configPath).isFile(), true);
+		assert.match(readFileSync(configPath, "utf8"), /url = https:\/\/github\.com\/acme\/app\.git/);
+
+		// Directory at .git/config is rejected cleanly.
+		unlinkSync(configPath);
+		mkdirSync(configPath);
+		assert.throws(
+			() => resetLocalGitConfig(repoDir, "acme/app"),
+			/not a regular file/,
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
 	}
 });
 
@@ -162,6 +279,28 @@ test("runGit does not inherit application secrets", async () => {
 	} finally {
 		if (previous === undefined) delete process.env.PIG_WEBHOOK_SECRET;
 		else process.env.PIG_WEBHOOK_SECRET = previous;
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("runGit disables repository core.fsmonitor", async () => {
+	const directory = temporaryDirectory();
+	const canaryFile = join(directory, "fsmonitor-canary.txt");
+	try {
+		await runGit(["init", "-q"], { cwd: directory });
+		writeFileSync(join(directory, "file.txt"), "hello\n");
+		await runGit(
+			[
+				"config",
+				"core.fsmonitor",
+				`sh -c 'printf "executed=1\\n" > "${canaryFile}"; exit 1' --`,
+			],
+			{ cwd: directory },
+		);
+		const listed = await runGit(["ls-files", "--others", "--exclude-standard"], { cwd: directory });
+		assert.equal(listed.stdout.trim(), "file.txt");
+		assert.equal(existsSync(canaryFile), false);
+	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
 });

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Octokit } from "@octokit/rest";
@@ -49,6 +49,7 @@ import { defaultRepoConfig } from "../src/repo-config.ts";
 import { SecretMasker } from "../src/secrets.ts";
 import { isPathInsideCheckout, readOptionalText, RunnerBriefRuntime } from "../src/runner/brief-runtime.ts";
 import {
+	AppleContainerSandboxProvider,
 	buildAppleContainerStartArgs,
 	extractSandboxOwnerPid,
 	sandboxContainerName,
@@ -3039,4 +3040,339 @@ test("LocalBriefRunner omits diffIndex on non-done/null-review runs and skips pu
 	assert.deepEqual(prJson.changedFiles, [
 		{ filename: "src/a.ts", status: "modified", additions: 2, deletions: 1 },
 	]);
+});
+
+test("RunnerBriefRuntime.close() aborts all active briefs synchronously and tears down sandboxes in parallel", async () => {
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-close-parallel-"));
+	const models = createModels();
+	const fauxProviders = [1, 2, 3].map((index) => {
+		const provider = fauxProvider({
+			provider: `faux-close-${index}`,
+			models: [{ id: `m-close-${index}` }],
+		});
+		models.setProvider(provider.provider);
+		provider.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("bash", { command: `echo brief-${index}` }),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("Done."),
+		]);
+		return serializeBriefModel(models.getModel(provider.provider.id, `m-close-${index}`)!, null);
+	});
+
+	const briefCount = 3;
+	const briefSignals: Array<AbortSignal | undefined> = [];
+	const allAbortedOnCloseEntry: boolean[] = [];
+	let activeExecCount = 0;
+	let resolveAllActive!: () => void;
+	const allActive = new Promise<void>((resolve) => {
+		resolveAllActive = resolve;
+	});
+
+	let enteredCloses = 0;
+	let inFlightCloses = 0;
+	let peakInFlightCloses = 0;
+	let resolveAllClosesEntered!: () => void;
+	let rejectAllClosesEntered!: (error: Error) => void;
+	const allClosesEntered = new Promise<void>((resolve, reject) => {
+		resolveAllClosesEntered = resolve;
+		rejectAllClosesEntered = reject;
+	});
+
+	const parallelSandboxProvider: BriefSandboxProvider = {
+		kind: "fake-parallel-close",
+		async start(options): Promise<BriefSandbox> {
+			briefSignals.push(options.signal);
+			let closePromise: Promise<void> | null = null;
+			return {
+				id: `fake-${options.briefId}`,
+				mode: options.mode,
+				async exec({ signal }) {
+					activeExecCount += 1;
+					if (activeExecCount === briefCount) {
+						resolveAllActive();
+					}
+					if (!signal?.aborted) {
+						await new Promise<void>((resolve) => {
+							signal?.addEventListener("abort", () => resolve(), { once: true });
+						});
+					}
+					// Keep exec pending until all sandbox.close() calls have entered from runtime.close()
+					// so executeReviewBrief's finally block cannot mask sequential teardown in close().
+					await allClosesEntered;
+					return { output: "aborted", exitCode: 130, truncated: false };
+				},
+				close() {
+					if (closePromise) return closePromise;
+					closePromise = (async () => {
+						allAbortedOnCloseEntry.push(
+							briefSignals.length === briefCount &&
+								briefSignals.every((signal) => signal?.aborted === true),
+						);
+						inFlightCloses += 1;
+						peakInFlightCloses = Math.max(peakInFlightCloses, inFlightCloses);
+						enteredCloses += 1;
+						if (enteredCloses === briefCount) {
+							resolveAllClosesEntered();
+						}
+						try {
+							await allClosesEntered;
+						} finally {
+							inFlightCloses -= 1;
+						}
+						if (options.briefId === "close-parallel:2") {
+							throw new Error("simulated sandbox close failure");
+						}
+					})();
+					return closePromise;
+				},
+			};
+		},
+	};
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+		sandbox: parallelSandboxProvider,
+		maxConcurrentBriefs: 4,
+	});
+
+	let safetyTimer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const baseBrief = {
+			kind: "review" as const,
+			jobId: "close-parallel-job",
+			attempt: 1,
+			remoteUrl: repo.bare,
+			gitToken: "fake-token",
+			prNumber: 42,
+			baseRef: "main",
+			baseSha: repo.baseSha,
+			headRef: "feat/split",
+			headSha: repo.commit2Sha,
+			title: "Parallel close PR",
+			body: "",
+			author: "alice",
+			focus: null,
+			inlineContext: null,
+			changedFiles: [{ filename: "a.ts", status: "modified", additions: 1, deletions: 0 }],
+			maxFindings: 5,
+			maxTurns: 5,
+			timeoutMs: 30_000,
+			instructions: "Review.",
+			prompt: "Review.",
+		};
+
+		const briefPromises = fauxProviders.map((model, index) =>
+			runtime.runBrief({
+				...baseBrief,
+				briefId: `close-parallel:${index + 1}`,
+				repo: `acme/app-${index + 1}`,
+				model,
+			}),
+		);
+
+		await allActive;
+		assert.equal(briefSignals.length, briefCount);
+		assert.equal(
+			briefSignals.some((signal) => signal?.aborted),
+			false,
+		);
+
+		safetyTimer = setTimeout(() => {
+			rejectAllClosesEntered(new Error("Timed out waiting for parallel sandbox.close() calls"));
+		}, 5_000);
+		await runtime.close();
+		clearTimeout(safetyTimer);
+
+		assert.equal(enteredCloses, briefCount);
+		assert.equal(peakInFlightCloses, briefCount);
+		assert.deepEqual(allAbortedOnCloseEntry, [true, true, true]);
+
+		const results = await Promise.all(briefPromises);
+		for (const result of results) {
+			assert.equal(result.status, "aborted");
+		}
+	} finally {
+		if (safetyTimer) clearTimeout(safetyTimer);
+		await runtime.close().catch(() => undefined);
+		rmSync(repo.root, { recursive: true, force: true });
+		rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
+
+test("AppleContainerSandboxProvider.reapOrphans() bounds concurrency, preserves stop-then-delete order, and tolerates partial failures", async () => {
+	const { createServer } = await import("node:http");
+	const root = mkdtempSync(join(tmpdir(), "pig-reap-orphans-"));
+	const orphanIds = [
+		"pig-sbx-p900001-orphan-1-aaaa11111111",
+		"pig-sbx-p900002-orphan-2-bbbb22222222",
+		"pig-sbx-p900003-orphan-3-cccc33333333",
+		"pig-sbx-p900004-orphan-4-dddd44444444",
+		"pig-sbx-p900005-orphan-5-eeee55555555",
+		"pig-sbx-p900006-orphan-6-ffff66666666",
+	];
+	const liveId = "pig-sbx-p800001-live-000000000000";
+	const unrelatedId = "other-service-container";
+	const expectedConcurrency = 4;
+
+	let inFlight = 0;
+	let peakInFlight = 0;
+	let firstWaveCount = 0;
+	let firstWaveReleased = false;
+	let resolveFirstWave!: () => void;
+	const firstWaveGate = new Promise<void>((resolve) => {
+		resolveFirstWave = resolve;
+	});
+	const actionsById = new Map<string, string[]>();
+	const orderViolations: string[] = [];
+	const argViolations: string[] = [];
+	let firstWaveTimer: ReturnType<typeof setTimeout> | undefined;
+	const safetyTimer = setTimeout(() => {
+		firstWaveReleased = true;
+		resolveFirstWave();
+	}, 5_000);
+
+	const server = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			void (async () => {
+				const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { args: string[] };
+				const [cmd, ...rest] = payload.args;
+				if (cmd === "list") {
+					const lines = [
+						"ID IMAGE STATUS",
+						...orphanIds.map((id) => `${id} pig-runner:latest running`),
+						`${liveId} pig-runner:latest running`,
+						`${unrelatedId} alpine:latest running`,
+					];
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(JSON.stringify({ exitCode: 0, stdout: `${lines.join("\n")}\n` }));
+					return;
+				}
+
+				const id = rest[rest.length - 1] ?? "";
+				inFlight += 1;
+				peakInFlight = Math.max(peakInFlight, inFlight);
+				try {
+					const actions = actionsById.get(id) ?? [];
+					if (cmd === "stop") {
+						if (rest.length !== 3 || rest[0] !== "--time" || rest[1] !== "5" || rest[2] !== id) {
+							argViolations.push(`unexpected stop args: ${JSON.stringify(rest)}`);
+						}
+						actions.push("stop");
+						actionsById.set(id, actions);
+						if (!firstWaveReleased) {
+							firstWaveCount += 1;
+							if (firstWaveCount === expectedConcurrency) {
+								// Allow a brief tick to ensure no 5th worker starts before releasing the first wave.
+								firstWaveTimer = setTimeout(() => {
+									firstWaveReleased = true;
+									resolveFirstWave();
+								}, 25);
+							}
+							await firstWaveGate;
+						}
+						const exitCode = id === orphanIds[1] ? 1 : 0;
+						res.writeHead(200, { "content-type": "application/json" });
+						res.end(JSON.stringify({ exitCode, stdout: "" }));
+						return;
+					}
+
+					if (cmd === "delete") {
+						if (rest.length !== 2 || rest[0] !== "--force" || rest[1] !== id) {
+							argViolations.push(`unexpected delete args: ${JSON.stringify(rest)}`);
+						}
+						if (!actions.includes("stop")) {
+							orderViolations.push(`delete before stop for ${id}`);
+						}
+						actions.push("delete");
+						actionsById.set(id, actions);
+						const exitCode = id === orphanIds[2] ? 1 : 0;
+						res.writeHead(200, { "content-type": "application/json" });
+						res.end(JSON.stringify({ exitCode, stdout: "" }));
+						return;
+					}
+
+					res.writeHead(400, { "content-type": "application/json" });
+					res.end(JSON.stringify({ exitCode: 1, stdout: `unexpected command: ${cmd}` }));
+				} finally {
+					inFlight -= 1;
+				}
+			})();
+		});
+	});
+
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	const addr = server.address();
+	const port = typeof addr === "object" && addr ? addr.port : 0;
+
+	const stubPath = join(root, "fake-container.mjs");
+	writeFileSync(
+		stubPath,
+		[
+			`#!${process.execPath}`,
+			`const res = await fetch("http://127.0.0.1:${port}/cmd", {`,
+			`  method: "POST",`,
+			`  headers: { "content-type": "application/json" },`,
+			`  body: JSON.stringify({ args: process.argv.slice(2) }),`,
+			`});`,
+			`const data = await res.json();`,
+			`if (data.stdout) process.stdout.write(data.stdout);`,
+			`process.exit(data.exitCode ?? 0);`,
+		].join("\n"),
+		"utf8",
+	);
+	chmodSync(stubPath, 0o755);
+
+	const infoLogs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+	const logger: Logger = {
+		debug: () => {},
+		info: (message, fields) => {
+			infoLogs.push(fields ? { message, fields } : { message });
+		},
+		warn: () => {},
+		error: () => {},
+		child: () => logger,
+	};
+
+	const provider = new AppleContainerSandboxProvider({
+		image: "pig-runner:latest",
+		containerBin: stubPath,
+		logger,
+		isPidAlive: (pid) => pid === 800001,
+	});
+
+	try {
+		const reaped = await provider.reapOrphans();
+		assert.equal(reaped, orphanIds.length);
+		assert.equal(peakInFlight, expectedConcurrency);
+		assert.deepEqual(argViolations, []);
+		assert.deepEqual(orderViolations, []);
+		for (const id of orphanIds) {
+			assert.deepEqual(actionsById.get(id), ["stop", "delete"]);
+		}
+		assert.equal(actionsById.has(liveId), false);
+		assert.equal(actionsById.has(unrelatedId), false);
+		assert.deepEqual(infoLogs, [
+			{
+				message: "Reaped orphaned per-brief microVM sandboxes",
+				fields: {
+					count: orphanIds.length,
+					sandboxes: orphanIds,
+				},
+			},
+		]);
+	} finally {
+		clearTimeout(safetyTimer);
+		if (firstWaveTimer) clearTimeout(firstWaveTimer);
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		rmSync(root, { recursive: true, force: true });
+	}
 });
