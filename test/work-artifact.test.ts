@@ -1,5 +1,6 @@
 import {
 	existsSync,
+	linkSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -416,6 +417,34 @@ test("collectWorkResult refuses to follow symlinked .git/config or .git outside 
 			/\.git is a symbolic link/,
 		);
 		assert.equal(readFileSync(join(externalGitDir, "config"), "utf8"), originalExternalConfig);
+
+		// 4. Hard-linked .git/config targeting an existing external INI canary.
+		const repoHardlink = join(root, "repo-hardlink");
+		const baseShaHardlink = await initCommitRepo(repoHardlink);
+		const hardlinkCanary = join(root, "hardlink-canary.ini");
+		const hardlinkContent = "[canary]\n\tsecret = hardlink-original\n";
+		writeFileSync(hardlinkCanary, hardlinkContent);
+		unlinkSync(join(repoHardlink, ".git", "config"));
+		linkSync(hardlinkCanary, join(repoHardlink, ".git", "config"));
+
+		const wsHardlink = new RepoWorkspace({
+			repoDir: repoHardlink,
+			fullName: "acme/app",
+			remoteUrl: "https://example.invalid/acme/app.git",
+			signal: new AbortController().signal,
+			getGitToken: async () => "token",
+		});
+		await assert.rejects(
+			() =>
+				collectWorkResult({
+					workspace: wsHardlink,
+					brief: workBrief(),
+					baseSha: baseShaHardlink,
+					finalText: "completed without code changes",
+				}),
+			/hard-linked/,
+		);
+		assert.equal(readFileSync(hardlinkCanary, "utf8"), hardlinkContent);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

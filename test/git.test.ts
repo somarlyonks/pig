@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
 	existsSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -129,6 +130,29 @@ test("resetLocalGitConfig rejects symlinked .git directory", () => {
 			/\.git is a symbolic link/,
 		);
 		assert.equal(readFileSync(externalConfig, "utf8"), "[external]\n\tuntouched = true\n");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("resetLocalGitConfig rejects hard-linked .git/config without overwriting or truncating external target", async () => {
+	const root = temporaryDirectory();
+	try {
+		const repoDir = join(root, "repo");
+		const externalCanary = join(root, "hardlink-canary.ini");
+		mkdirSync(repoDir);
+		await runGit(["init", "-q"], { cwd: repoDir });
+		const canaryContent = "[canary]\n\tuntouched = true\n\tpadding = keep-all-bytes-intact\n";
+		writeFileSync(externalCanary, canaryContent);
+
+		unlinkSync(join(repoDir, ".git", "config"));
+		linkSync(externalCanary, join(repoDir, ".git", "config"));
+
+		assert.throws(
+			() => resetLocalGitConfig(repoDir, "acme/app"),
+			/hard-linked/,
+		);
+		assert.equal(readFileSync(externalCanary, "utf8"), canaryContent);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

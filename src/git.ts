@@ -6,6 +6,7 @@ import {
 	constants,
 	existsSync,
 	fstatSync,
+	ftruncateSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -17,7 +18,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { isSafeRepositoryPath } from "./diff.ts";
 
@@ -216,7 +217,7 @@ export async function prepareRepository(options: PrepareRepositoryOptions): Prom
 
 export function resetLocalGitConfig(cwd: string, fullName: string): void {
 	const realRoot = realpathSync(cwd);
-	const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+	const rootStat = lstatSync(realRoot);
 	const gitDir = resolve(realRoot, ".git");
 
 	let gitDirStat;
@@ -234,16 +235,11 @@ export function resetLocalGitConfig(cwd: string, fullName: string): void {
 	if (!gitDirStat.isDirectory()) {
 		throw new Error("Refusing to reset Git config: .git is not a directory");
 	}
-
-	const realGitDir = realpathSync(gitDir);
-	if (!realGitDir.startsWith(rootPrefix)) {
-		throw new Error("Refusing to reset Git config: .git escapes the checkout");
+	if (gitDirStat.dev !== rootStat.dev) {
+		throw new Error("Refusing to reset Git config: .git is on a different filesystem");
 	}
 
-	const configPath = resolve(realGitDir, "config");
-	if (!configPath.startsWith(rootPrefix)) {
-		throw new Error("Refusing to reset Git config: .git/config escapes the checkout");
-	}
+	const configPath = resolve(gitDir, "config");
 
 	let configStat;
 	try {
@@ -260,19 +256,29 @@ export function resetLocalGitConfig(cwd: string, fullName: string): void {
 		if (!configStat.isFile()) {
 			throw new Error("Refusing to reset Git config: .git/config is not a regular file");
 		}
+		if (configStat.nlink > 1) {
+			throw new Error("Refusing to reset Git config: .git/config is hard-linked");
+		}
 	}
 
 	const flags =
 		constants.O_WRONLY |
 		constants.O_CREAT |
-		constants.O_TRUNC |
 		(constants.O_NOFOLLOW ?? 0) |
 		(constants.O_NONBLOCK ?? 0);
 	const fd = openSync(configPath, flags, 0o666);
 	try {
-		if (!fstatSync(fd).isFile()) {
+		const opened = fstatSync(fd);
+		if (!opened.isFile()) {
 			throw new Error("Refusing to reset Git config: .git/config is not a regular file");
 		}
+		if (opened.nlink > 1) {
+			throw new Error("Refusing to reset Git config: .git/config is hard-linked");
+		}
+		if (opened.nlink !== 1) {
+			throw new Error("Refusing to reset Git config: .git/config was unlinked");
+		}
+		ftruncateSync(fd, 0);
 		writeFileSync(
 			fd,
 			`[core]
