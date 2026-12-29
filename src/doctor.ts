@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "./github/app.ts";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { splitRepository } from "./github/repo.ts";
 import { resolveModel } from "./durable/models.ts";
@@ -59,11 +59,11 @@ function formatPermissions(permissions: Record<string, string> | undefined): str
 
 export interface DoctorOptions {
 	config: AppConfig;
-	app: Octokit;
+	app: GitHubClient;
 	models: Models;
 	repos: string[];
-	installation(client: Octokit, repo: string): Promise<number | null>;
-	client(installationId: number): Octokit;
+	installation(client: GitHubClient, repo: string): Promise<number | null>;
+	client(installationId: number): GitHubClient;
 }
 
 async function checkApp(options: DoctorOptions, checks: Check[]): Promise<void> {

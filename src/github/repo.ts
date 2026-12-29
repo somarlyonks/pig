@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "./app.ts";
 
 export interface RepositoryInfo {
 	owner: string;
@@ -19,7 +19,7 @@ export function splitRepository(fullName: string): { owner: string; name: string
 	};
 }
 
-export async function fetchRepository(octokit: Octokit, fullName: string): Promise<RepositoryInfo> {
+export async function fetchRepository(octokit: GitHubClient, fullName: string): Promise<RepositoryInfo> {
 	const { owner, name } = splitRepository(fullName);
 	const { data } = await octokit.repos.get({ owner, repo: name });
 	return {

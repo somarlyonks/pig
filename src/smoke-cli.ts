@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "./github/app.ts";
 import { loadConfig } from "./config.ts";
 import { openPigApp } from "./durable/app.ts";
 import { resolveInstallationId } from "./dispatch/admit.ts";
@@ -127,7 +127,7 @@ async function main(): Promise<void> {
 	}
 }
 
-async function installationAccount(app: Octokit, installationId: number): Promise<string | null> {
+async function installationAccount(app: GitHubClient, installationId: number): Promise<string | null> {
 	try {
 		const response = await app.request("GET /app/installations/{installation_id}", {
 			installation_id: installationId,
@@ -140,7 +140,7 @@ async function installationAccount(app: Octokit, installationId: number): Promis
 }
 
 async function readAnchor(
-	octokit: Octokit,
+	octokit: GitHubClient,
 	repo: string,
 	number: number,
 ): Promise<{ number: number; title: string | null; isPullRequest: boolean }> {

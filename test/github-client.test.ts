@@ -1,0 +1,560 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, verify } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { build as esbuild } from "esbuild";
+import { createAppJwtSigner } from "../src/github/auth.ts";
+import {
+	classifyGitHubError,
+	createGitHubClients,
+	GitHubRequestError,
+} from "../src/github/app.ts";
+import { createGitHubClient } from "../src/github/client.ts";
+import type { Logger } from "../src/logger.ts";
+
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+function generateRsaKeyPair(type: "pkcs1" | "pkcs8"): { publicKey: string; privateKey: string } {
+	const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+		modulusLength: 2048,
+		publicKeyEncoding: { type: "spki", format: "pem" },
+		privateKeyEncoding: { type, format: "pem" },
+	});
+	return { publicKey, privateKey };
+}
+
+function decodeJwtPart(segment: string): Record<string, unknown> {
+	const padded = segment.replace(/-/g, "+").replace(/_/g, "/");
+	const json = Buffer.from(padded, "base64").toString("utf8");
+	return JSON.parse(json) as Record<string, unknown>;
+}
+
+function verifyRs256Jwt(token: string, publicKeyPem: string): {
+	header: Record<string, unknown>;
+	payload: Record<string, unknown>;
+} {
+	const parts = token.split(".");
+	assert.equal(parts.length, 3, "JWT must have 3 dot-separated segments");
+	const [headerPart, payloadPart, signaturePart] = parts as [string, string, string];
+	const signingInput = Buffer.from(`${headerPart}.${payloadPart}`, "utf8");
+	const signature = Buffer.from(signaturePart.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+	const ok = verify("RSA-SHA256", signingInput, publicKeyPem, signature);
+	assert.equal(ok, true, "JWT RS256 signature must verify against the RSA public key");
+	return {
+		header: decodeJwtPart(headerPart),
+		payload: decodeJwtPart(payloadPart),
+	};
+}
+
+function stripJsoncComments(source: string): string {
+	let out = "";
+	let inString = false;
+	let escaped = false;
+	for (let i = 0; i < source.length; i += 1) {
+		const ch = source[i]!;
+		const next = source[i + 1];
+		if (inString) {
+			out += ch;
+			if (escaped) {
+				escaped = false;
+			} else if (ch === "\\") {
+				escaped = true;
+			} else if (ch === '"') {
+				inString = false;
+			}
+			continue;
+		}
+		if (ch === '"') {
+			inString = true;
+			out += ch;
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			while (i < source.length && source[i] !== "\n") i += 1;
+			if (i < source.length) out += "\n";
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+			i += 1;
+			continue;
+		}
+		out += ch;
+	}
+	return out;
+}
+
+test("signs RS256 App JWTs with Web Crypto for both PKCS#1 and PKCS#8 keys and caches until 60s before expiry", async () => {
+	for (const format of ["pkcs1", "pkcs8"] as const) {
+		const { publicKey, privateKey } = generateRsaKeyPair(format);
+		let nowMs = 1_700_000_000_000;
+		const signJwt = createAppJwtSigner({
+			appId: 4242,
+			privateKey,
+			now: () => nowMs,
+		});
+
+		const token1 = await signJwt();
+		const { header, payload } = verifyRs256Jwt(token1, publicKey);
+		assert.deepEqual(header, { alg: "RS256", typ: "JWT" });
+		assert.equal(payload["iss"], "4242");
+		assert.equal(payload["iat"], 1_700_000_000 - 60);
+		assert.equal(payload["exp"], 1_700_000_000 + 9 * 60);
+
+		// 7m59s later (61s before exp): cached JWT is reused.
+		nowMs += (8 * 60 - 1) * 1000;
+		assert.equal(await signJwt(), token1);
+
+		// 8m00s later (60s before exp): fresh JWT is signed.
+		nowMs += 1000;
+		const token2 = await signJwt();
+		assert.notEqual(token2, token1);
+		const verified2 = verifyRs256Jwt(token2, publicKey);
+		assert.equal(verified2.payload["iat"], Math.floor(nowMs / 1000) - 60);
+		assert.equal(verified2.payload["exp"], Math.floor(nowMs / 1000) + 9 * 60);
+	}
+});
+
+test("createGitHubClients imports keys lazily so placeholder PEM strings do not throw at construction", async () => {
+	const clients = createGitHubClients(
+		{
+			appId: 123,
+			privateKey: "-----BEGIN PRIVATE KEY-----\nnot-real-der\n-----END PRIVATE KEY-----",
+		},
+		undefined,
+		{
+			fetch: async () => Response.json({}),
+		},
+	);
+	assert.ok(clients.app);
+	assert.ok(clients.installation(1));
+
+	await assert.rejects(() => clients.app.request("GET /app"));
+});
+
+test("exchanges installation access tokens with App JWT and caches until 5 minutes before expires_at", async () => {
+	const { publicKey, privateKey } = generateRsaKeyPair("pkcs1");
+	let nowMs = 1_700_000_000_000;
+	let tokenExchanges = 0;
+	const seenAuthHeaders: { path: string; auth: string | null }[] = [];
+
+	const clients = createGitHubClients(
+		{ appId: 777, privateKey },
+		undefined,
+		{
+			now: () => nowMs,
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				const headers = new Headers(init?.headers);
+				seenAuthHeaders.push({ path: url.pathname, auth: headers.get("authorization") });
+
+				if (url.pathname === "/app/installations/99/access_tokens" && init?.method === "POST") {
+					tokenExchanges += 1;
+					const auth = headers.get("authorization") ?? "";
+					assert.ok(auth.startsWith("Bearer "));
+					verifyRs256Jwt(auth.slice("Bearer ".length), publicKey);
+					return Response.json({
+						token: `ghs_token_${tokenExchanges}`,
+						expires_at: new Date(nowMs + 60 * 60 * 1000).toISOString(),
+					});
+				}
+				if (url.pathname === "/repos/acme/app") {
+					return Response.json({
+						full_name: "acme/app",
+						default_branch: "main",
+						archived: false,
+					});
+				}
+				return new Response("Not Found", { status: 404 });
+			},
+		},
+	);
+
+	const inst = clients.installation(99);
+	const first = await inst.repos.get({ owner: "acme", repo: "app" });
+	assert.equal(first.data.full_name, "acme/app");
+	assert.equal(tokenExchanges, 1);
+
+	// 54m59s later (5m01s before expires_at): cached installation token is reused.
+	nowMs += (55 * 60 - 1) * 1000;
+	await inst.repos.get({ owner: "acme", repo: "app" });
+	assert.equal(tokenExchanges, 1);
+	assert.equal(seenAuthHeaders.at(-1)?.auth, "Bearer ghs_token_1");
+
+	// 55m00s later (5m00s before expires_at): installation token is refreshed.
+	nowMs += 1000;
+	await inst.repos.get({ owner: "acme", repo: "app" });
+	assert.equal(tokenExchanges, 2);
+	assert.equal(seenAuthHeaders.at(-1)?.auth, "Bearer ghs_token_2");
+});
+
+test("handles REST path encoding, query params, JSON bodies, plain-text diffs, and 204 responses", async () => {
+	const requests: {
+		method: string;
+		url: string;
+		headers: Record<string, string>;
+		body: string | null;
+	}[] = [];
+
+	const client = createGitHubClient({
+		getToken: async () => "test-token",
+		fetch: async (input, init) => {
+			const headersObj: Record<string, string> = {};
+			new Headers(init?.headers).forEach((value, key) => {
+				headersObj[key] = value;
+			});
+			requests.push({
+				method: init?.method ?? "GET",
+				url: String(input),
+				headers: headersObj,
+				body: typeof init?.body === "string" ? init.body : null,
+			});
+
+			const url = new URL(String(input));
+			if (url.pathname === "/repos/acme/app/pulls/12" && headersObj["accept"] === "application/vnd.github.diff") {
+				return new Response("diff --git a/a.ts b/a.ts\n+hello\n", {
+					status: 200,
+					headers: { "content-type": "application/vnd.github.v3.diff; charset=utf-8" },
+				});
+			}
+			if (url.pathname === "/repos/acme/app/issues/12/reactions/55" && init?.method === "DELETE") {
+				return new Response(null, { status: 204 });
+			}
+			if (url.pathname === "/repos/acme/app/contents/.github/nested/.pig.yml") {
+				return Response.json({
+					type: "file",
+					content: Buffer.from("model: test\n").toString("base64"),
+				});
+			}
+			if (url.pathname === "/users/yangs-pig%5Bbot%5D") {
+				return Response.json({ id: 1001, login: "yangs-pig[bot]" });
+			}
+			if (url.pathname === "/repos/acme/app/issues/12/comments" && init?.method === "POST") {
+				return Response.json({ id: 88, body: "hi" }, { status: 201 });
+			}
+			return Response.json({ ok: true });
+		},
+	});
+
+	// 1. Plain-text diff response via .request()
+	const diffRes = await client.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
+		owner: "acme",
+		repo: "app",
+		pull_number: 12,
+		headers: { accept: "application/vnd.github.diff" },
+	});
+	assert.equal(diffRes.status, 200);
+	assert.equal(diffRes.data, "diff --git a/a.ts b/a.ts\n+hello\n");
+	assert.equal(requests[0]?.headers["authorization"], "Bearer test-token");
+	assert.equal(requests[0]?.headers["x-github-api-version"], "2022-11-28");
+	assert.equal(requests[0]?.headers["user-agent"], "pig-github-app");
+	assert.equal(requests[0]?.headers["accept"], "application/vnd.github.diff");
+
+	// 2. 204 No Content response via reactions.deleteForIssue
+	const delRes = await client.reactions.deleteForIssue({
+		owner: "acme",
+		repo: "app",
+		issue_number: 12,
+		reaction_id: 55,
+	});
+	assert.equal(delRes.status, 204);
+	assert.equal(delRes.data, undefined);
+	assert.equal(requests[1]?.method, "DELETE");
+	assert.equal(requests[1]?.body, null);
+
+	// 3. Nested path + query param in repos.getContent
+	const contentRes = await client.repos.getContent({
+		owner: "acme",
+		repo: "app",
+		path: ".github/nested/.pig.yml",
+		ref: "main",
+	});
+	assert.equal(contentRes.status, 200);
+	assert.equal(
+		requests[2]?.url,
+		"https://api.github.com/repos/acme/app/contents/.github/nested/.pig.yml?ref=main",
+	);
+
+	// 4. Special characters encoded in users.getByUsername
+	const userRes = await client.users.getByUsername({ username: "yangs-pig[bot]" });
+	assert.equal(userRes.data.id, 1001);
+	assert.equal(requests[3]?.url, "https://api.github.com/users/yangs-pig%5Bbot%5D");
+
+	// 5. JSON body on POST issues.createComment
+	const commentRes = await client.issues.createComment({
+		owner: "acme",
+		repo: "app",
+		issue_number: 12,
+		body: "hello world",
+	});
+	assert.equal(commentRes.status, 201);
+	assert.equal(commentRes.data.id, 88);
+	assert.equal(requests[4]?.headers["content-type"], "application/json");
+	assert.deepEqual(JSON.parse(requests[4]?.body ?? "{}"), { body: "hello world" });
+});
+
+test("paginates array and repositories-keyed responses using Link rel=next headers and blocks cross-origin links", async () => {
+	const client = createGitHubClient({
+		getToken: async () => "page-token",
+		fetch: async (input) => {
+			const url = new URL(String(input));
+			const page = url.searchParams.get("page") ?? "1";
+
+			if (url.pathname === "/app/installations") {
+				if (page === "1") {
+					return Response.json([{ id: 1 }, { id: 2 }], {
+						headers: {
+							link: '<https://api.github.com/app/installations?per_page=100&page=2>; rel="next", <https://api.github.com/app/installations?per_page=100&page=2>; rel="last"',
+						},
+					});
+				}
+				return Response.json([{ id: 3 }], {
+					headers: {
+						link: '<https://api.github.com/app/installations?per_page=100&page=1>; rel="prev"',
+					},
+				});
+			}
+
+			if (url.pathname === "/installation/repositories") {
+				if (page === "1") {
+					return Response.json(
+						{
+							total_count: 3,
+							repositories: [
+								{ full_name: "acme/one", default_branch: "main", archived: false },
+								{ full_name: "acme/two", default_branch: "main", archived: false },
+							],
+						},
+						{
+							headers: {
+								link: '<https://api.github.com/installation/repositories?per_page=100&page=2>; rel="next"',
+							},
+						},
+					);
+				}
+				return Response.json({
+					total_count: 3,
+					repositories: [
+						{ full_name: "acme/three", default_branch: "main", archived: true },
+					],
+				});
+			}
+
+			return new Response("Not Found", { status: 404 });
+		},
+	});
+
+	const installations = await client.paginate(client.rest.apps.listInstallations, {
+		per_page: 100,
+	});
+	assert.deepEqual(
+		installations.map((entry) => entry.id),
+		[1, 2, 3],
+	);
+
+	const repos = await client.paginate(client.rest.apps.listReposAccessibleToInstallation, {
+		per_page: 100,
+	});
+	assert.deepEqual(
+		repos.map((repo) => repo.full_name),
+		["acme/one", "acme/two", "acme/three"],
+	);
+
+	// Cross-origin Link rel="next" must be rejected so Bearer tokens cannot leak.
+	const maliciousClient = createGitHubClient({
+		getToken: async () => "secret-token",
+		fetch: async () =>
+			Response.json([{ id: 1 }], {
+				headers: {
+					link: '<https://evil.example.com/steal?page=2>; rel="next"',
+				},
+			}),
+	});
+	await assert.rejects(
+		() => maliciousClient.paginate(maliciousClient.rest.apps.listInstallations),
+		/cross-origin/i,
+	);
+});
+
+test("throws structured GitHubRequestError, routes non-2xx logs to logger.debug, and classifies rate limits", async () => {
+	const logCalls: { level: string; message: string }[] = [];
+	const logger: Logger = {
+		debug: (message) => {
+			logCalls.push({ level: "debug", message });
+		},
+		info: (message) => {
+			logCalls.push({ level: "info", message });
+		},
+		warn: (message) => {
+			logCalls.push({ level: "warn", message });
+		},
+		error: (message) => {
+			logCalls.push({ level: "error", message });
+		},
+		child: () => logger,
+	};
+
+	let nextStatus = 403;
+	let nextHeaders: Record<string, string> = {};
+	let nextBody: unknown = { message: "API rate limit exceeded" };
+
+	const client = createGitHubClient({
+		getToken: async () => "err-token",
+		logger,
+		fetch: async () =>
+			new Response(typeof nextBody === "string" ? nextBody : JSON.stringify(nextBody), {
+				status: nextStatus,
+				headers: {
+					"content-type": typeof nextBody === "string" ? "text/plain" : "application/json",
+					...nextHeaders,
+				},
+			}),
+	});
+
+	// 1. 403 with x-ratelimit-remaining: 0 -> retryable
+	nextStatus = 403;
+	nextHeaders = { "X-RateLimit-Remaining": "0" };
+	nextBody = { message: "API rate limit exceeded" };
+	await assert.rejects(
+		() => client.repos.get({ owner: "acme", repo: "app" }),
+		(error: unknown) => {
+			assert.ok(error instanceof GitHubRequestError);
+			assert.equal(error.status, 403);
+			assert.equal(error.message, "API rate limit exceeded");
+			assert.equal(error.response.headers["x-ratelimit-remaining"], "0");
+			assert.deepEqual(classifyGitHubError(error), {
+				status: 403,
+				retryable: true,
+				message: "API rate limit exceeded",
+			});
+			return true;
+		},
+	);
+
+	// 2. 403 with Retry-After -> retryable
+	nextStatus = 403;
+	nextHeaders = { "Retry-After": "60" };
+	nextBody = { message: "Secondary rate limit" };
+	await assert.rejects(
+		() => client.repos.get({ owner: "acme", repo: "app" }),
+		(error: unknown) => {
+			assert.ok(error instanceof GitHubRequestError);
+			assert.equal(error.response.headers["retry-after"], "60");
+			assert.equal(classifyGitHubError(error).retryable, true);
+			return true;
+		},
+	);
+
+	// 3. 429 -> retryable
+	nextStatus = 429;
+	nextHeaders = { "Retry-After": "30" };
+	nextBody = { message: "Too Many Requests" };
+	await assert.rejects(
+		() => client.repos.get({ owner: "acme", repo: "app" }),
+		(error: unknown) => {
+			assert.equal(classifyGitHubError(error).retryable, true);
+			assert.equal(classifyGitHubError(error).status, 429);
+			return true;
+		},
+	);
+
+	// 4. 404 -> non-retryable, numeric status === 404
+	nextStatus = 404;
+	nextHeaders = {};
+	nextBody = { message: "Not Found" };
+	await assert.rejects(
+		() => client.repos.getContent({ owner: "acme", repo: "app", path: ".pig.yml" }),
+		(error: unknown) => {
+			assert.ok(error instanceof GitHubRequestError);
+			assert.equal(error.status, 404);
+			assert.deepEqual(classifyGitHubError(error), {
+				status: 404,
+				retryable: false,
+				message: "Not Found",
+			});
+			return true;
+		},
+	);
+
+	// 5. 502 plain text -> retryable
+	nextStatus = 502;
+	nextHeaders = {};
+	nextBody = "Bad Gateway";
+	await assert.rejects(
+		() => client.repos.get({ owner: "acme", repo: "app" }),
+		(error: unknown) => {
+			assert.deepEqual(classifyGitHubError(error), {
+				status: 502,
+				retryable: true,
+				message: "Bad Gateway",
+			});
+			return true;
+		},
+	);
+
+	// All non-2xx diagnostics were routed exclusively to logger.debug.
+	assert.equal(logCalls.length, 5);
+	assert.ok(logCalls.every((entry) => entry.level === "debug"));
+});
+
+test("worker esbuild bundle contains zero @octokit/* modules and package.json has no Octokit dependencies", async () => {
+	const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8")) as {
+		dependencies?: Record<string, string>;
+		devDependencies?: Record<string, string>;
+	};
+	for (const depName of [
+		...Object.keys(pkg.dependencies ?? {}),
+		...Object.keys(pkg.devDependencies ?? {}),
+	]) {
+		assert.ok(
+			!depName.startsWith("@octokit/"),
+			`Unexpected @octokit dependency in package.json: ${depName}`,
+		);
+	}
+
+	const wranglerConfig = JSON.parse(
+		stripJsoncComments(readFileSync(resolve(REPO_ROOT, "wrangler.jsonc"), "utf8")),
+	) as { alias?: Record<string, string> };
+	const resolvedAlias = Object.fromEntries(
+		Object.entries(wranglerConfig.alias ?? {}).map(([key, target]) => [
+			key,
+			resolve(REPO_ROOT, target),
+		]),
+	);
+	const outDir = mkdtempSync(join(tmpdir(), "pig-octokit-bundle-check-"));
+
+	try {
+		const result = await esbuild({
+			entryPoints: [resolve(REPO_ROOT, "src/cloudflare/worker.ts")],
+			bundle: true,
+			metafile: true,
+			format: "esm",
+			platform: "neutral",
+			mainFields: ["module", "main"],
+			external: ["cloudflare:*", "node:*"],
+			alias: resolvedAlias,
+			outfile: join(outDir, "worker.js"),
+		});
+		const inputKeys = Object.keys(result.metafile.inputs);
+		const octokitModules = inputKeys.filter((key) => /(^|\/)node_modules\/@octokit\//.test(key));
+		assert.deepEqual(
+			octokitModules,
+			[],
+			`Expected zero @octokit/* modules in Worker bundle, found: ${octokitModules.join(", ")}`,
+		);
+		assert.ok(
+			inputKeys.some((key) => key.endsWith("src/github/auth.ts")),
+			"Expected src/github/auth.ts in Worker bundle metafile",
+		);
+		assert.ok(
+			inputKeys.some((key) => key.endsWith("src/github/client.ts")),
+			"Expected src/github/client.ts in Worker bundle metafile",
+		);
+	} finally {
+		rmSync(outDir, { recursive: true, force: true });
+	}
+});

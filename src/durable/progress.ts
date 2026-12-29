@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "../github/app.ts";
 import type { Logger } from "../logger.ts";
 
 export interface ProgressRepo {
@@ -13,14 +13,14 @@ export function truncateComment(text: string): string {
 
 export class ProgressComment {
 	private id: number | null;
-	private readonly octokit: Octokit;
+	private readonly octokit: GitHubClient;
 	private readonly repoInfo: ProgressRepo;
 	private issueNumber: number | null;
 	private readonly onCreated: (id: number) => Promise<void>;
 	private readonly logger: Logger;
 
 	constructor(options: {
-		octokit: Octokit;
+		octokit: GitHubClient;
 		repoInfo: ProgressRepo;
 		issueNumber: number | null;
 		initialId: number | null;

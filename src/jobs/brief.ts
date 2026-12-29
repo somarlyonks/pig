@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "../github/app.ts";
 import type { Context } from "@earendil-works/chord/context";
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { Extension, Harness, TaskId } from "@earendil-works/pi-durable";
@@ -107,7 +107,7 @@ export function briefIdFor(repo: string, jobId: string, attempt: number): string
 export interface BriefRunnerOptions {
 	logger: Logger;
 	harness: Harness;
-	octokit: Octokit;
+	octokit: GitHubClient;
 	repoInfo: RepositoryInfo;
 	jobId: string;
 	taskId: TaskId;

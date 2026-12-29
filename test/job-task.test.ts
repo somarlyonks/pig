@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient as Octokit } from "../src/github/app.ts";
 import {
 	createRegistry,
 	defineTask,
