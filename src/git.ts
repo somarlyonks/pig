@@ -715,6 +715,16 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 	const resolvedDir = resolve(options.dir);
 	const remoteUrl = options.remoteUrl ?? repositoryUrl(options.fullName);
 
+	// Only use local hardlink clones for detached (read-only review) checkouts.
+	// Writable work checkouts (!options.detached) run in a read-write sandbox and must not share
+	// object inodes with the persistent host mirror. Pre-existing directories are also preserved
+	// via git init + fetch instead of attempting git clone into them.
+	const preexisting = existsSync(resolvedDir);
+	if (!options.detached || preexisting) {
+		await checkoutFromMirrorWithFetch(options, mirrorRef);
+		return;
+	}
+
 	mkdirSync(dirname(resolvedDir), { recursive: true });
 	try {
 		await runGit(
@@ -731,10 +741,12 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 			{ cwd: dirname(resolvedDir), signal: options.signal },
 		);
 	} catch (error) {
-		if (isAbortError(error, options.signal)) {
-			throw error;
+		if (!preexisting) {
+			rmSync(resolvedDir, { recursive: true, force: true });
 		}
-		rmSync(resolvedDir, { recursive: true, force: true });
+		if (isAbortError(error, options.signal)) {
+			throw options.signal?.aborted ? abortError(options.signal) : error;
+		}
 		await checkoutFromMirrorWithFetch(options, mirrorRef);
 		return;
 	}
@@ -799,17 +811,10 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 		checkoutTarget = "FETCH_HEAD";
 	}
 
-	if (options.detached) {
-		await runGit(["checkout", "-q", "--detach", checkoutTarget], {
-			cwd: resolvedDir,
-			signal: options.signal,
-		});
-	} else {
-		await runGit(["checkout", "-q", "-B", options.localBranch!, checkoutTarget], {
-			cwd: resolvedDir,
-			signal: options.signal,
-		});
-	}
+	await runGit(["checkout", "-q", "--detach", checkoutTarget], {
+		cwd: resolvedDir,
+		signal: options.signal,
+	});
 	addLocalExclude(resolvedDir);
 }
 
