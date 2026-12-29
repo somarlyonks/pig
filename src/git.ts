@@ -14,12 +14,12 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
-	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { assertSafeCheckoutParents, removeCheckoutPath } from "./checkout-path.ts";
 import { isSafeRepositoryPath } from "./diff.ts";
 
 const execFileAsync = promisify(execFile);
@@ -332,11 +332,11 @@ export async function revertWorkflowChanges(
 	signal?: AbortSignal,
 ): Promise<WorkflowGuardResult> {
 	const reverted: string[] = [];
-	const root = resolve(cwd);
 	for (const path of changedPaths) {
 		if (!path.startsWith(".github/workflows/")) {
 			continue;
 		}
+		assertSafeCheckoutParents(cwd, path);
 		const existsAtHead = await runGit(["cat-file", "-e", `HEAD:${path}`], {
 			cwd,
 			signal,
@@ -350,10 +350,7 @@ export async function revertWorkflowChanges(
 				signal,
 				allowFailure: true,
 			});
-			const absolute = resolve(cwd, path);
-			if (absolute.startsWith(`${root}/`) && existsSync(absolute)) {
-				unlinkSync(absolute);
-			}
+			await removeCheckoutPath(cwd, path);
 		}
 		reverted.push(path);
 	}

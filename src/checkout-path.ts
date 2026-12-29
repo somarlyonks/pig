@@ -1,5 +1,35 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isSafeRepositoryPath } from "./diff.ts";
+
+export class CheckoutPathError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "CheckoutPathError";
+	}
+}
+
+export function isCheckoutPathError(error: unknown): boolean {
+	if (error instanceof CheckoutPathError) {
+		return true;
+	}
+	if (typeof error === "object" && error !== null) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code === "ELOOP" || code === "ENOTDIR";
+	}
+	return false;
+}
+
+function rootPrefixFor(realRoot: string): string {
+	return realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+}
+
+function assertWithinRoot(candidate: string, rootPrefix: string, originalPath: string): void {
+	if (!candidate.startsWith(rootPrefix)) {
+		throw new CheckoutPathError(`Workspace path escapes the checkout: ${originalPath}`);
+	}
+}
 
 const MAX_SYMLINK_HOPS = 40;
 
@@ -210,4 +240,98 @@ export function isSafeReviewWriteTarget(rootDir: string, rawPath: string): boole
 	}
 
 	return true;
+}
+
+export interface SafeCheckoutParent {
+	realRoot: string;
+	rootPrefix: string;
+	parentDir: string;
+	targetName: string;
+}
+
+/**
+ * Validates that a repository-relative `path` is safe and that every existing
+ * parent directory inside `repoDir` is a real directory contained within
+ * `realpathSync(repoDir)` (never a symbolic link or checkout escape). Returns
+ * `null` if `repoDir` or any parent segment does not exist on disk.
+ */
+export function assertSafeCheckoutParents(
+	repoDir: string,
+	path: string,
+): SafeCheckoutParent | null {
+	if (!isSafeRepositoryPath(path)) {
+		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
+	}
+	let realRoot: string;
+	try {
+		realRoot = realpathSync(repoDir);
+	} catch (error) {
+		if (isMissingPathError(error)) return null;
+		throw error;
+	}
+	const rootPrefix = rootPrefixFor(realRoot);
+	const segments = path.split("/");
+	const parentSegments = segments.slice(0, -1);
+
+	let current = realRoot;
+	for (const segment of parentSegments) {
+		current = resolve(current, segment);
+		assertWithinRoot(current, rootPrefix, path);
+
+		let stat;
+		try {
+			stat = lstatSync(current);
+		} catch (error) {
+			if (isMissingPathError(error)) return null;
+			throw error;
+		}
+
+		if (stat.isSymbolicLink()) {
+			throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
+		}
+		assertWithinRoot(realpathSync(current), rootPrefix, path);
+	}
+
+	return {
+		realRoot,
+		rootPrefix,
+		parentDir: current,
+		targetName: segments[segments.length - 1]!,
+	};
+}
+
+/**
+ * Safely removes a path inside `repoDir`. Rejects any symlinked parent
+ * directories or checkout escapes so deletion cannot reach outside `repoDir`,
+ * while allowing a final-component symbolic link to be unlinked without
+ * touching its target.
+ */
+export async function removeCheckoutPath(repoDir: string, path: string): Promise<void> {
+	const parent = assertSafeCheckoutParents(repoDir, path);
+	if (!parent) return;
+
+	const target = resolve(parent.parentDir, parent.targetName);
+	assertWithinRoot(target, parent.rootPrefix, path);
+
+	let targetStat;
+	try {
+		targetStat = lstatSync(target);
+	} catch (error) {
+		if (isMissingPathError(error)) return;
+		throw error;
+	}
+
+	if (targetStat.isSymbolicLink()) {
+		try {
+			unlinkSync(target);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				throw error;
+			}
+		}
+		return;
+	}
+
+	assertWithinRoot(realpathSync(target), parent.rootPrefix, path);
+	await rm(target, { recursive: true, force: true });
 }

@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { CheckoutPathError } from "../src/checkout-path.ts";
 import {
 	assertSafeGitRef,
 	branchSlug,
@@ -222,6 +223,139 @@ test("reverts and removes workflow file changes", async () => {
 		assert.deepEqual(await listChangedPaths(directory), ["app.txt"]);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("revertWorkflowChanges rejects symlinked .github/workflows without deleting external files", async () => {
+	const root = temporaryDirectory();
+	try {
+		const repoDir = join(root, "repo");
+		const outsideDir = join(root, "outside");
+		const canaryPath = join(outsideDir, "canary.txt");
+		mkdirSync(repoDir, { recursive: true });
+		mkdirSync(outsideDir, { recursive: true });
+		writeFileSync(canaryPath, "keep-me\n");
+
+		await runGit(["init", "-q"], { cwd: repoDir });
+		await runGit(["config", "user.email", "test@example.com"], { cwd: repoDir });
+		await runGit(["config", "user.name", "Test"], { cwd: repoDir });
+		writeFileSync(join(repoDir, "README.md"), "hello\n");
+		await runGit(["add", "README.md"], { cwd: repoDir });
+		await runGit(["commit", "-q", "-m", "initial"], { cwd: repoDir });
+
+		const emptyBlob = (
+			await runGit(["hash-object", "-w", "/dev/null"], { cwd: repoDir })
+		).stdout.trim();
+		await runGit(
+			["update-index", "--add", "--cacheinfo", `100644,${emptyBlob},.github/workflows/canary.txt`],
+			{ cwd: repoDir },
+		);
+		await runGit(["update-index", "--assume-unchanged", ".github/workflows/canary.txt"], {
+			cwd: repoDir,
+		});
+		mkdirSync(join(repoDir, ".github"), { recursive: true });
+		symlinkSync(outsideDir, join(repoDir, ".github", "workflows"));
+
+		const changed = await listChangedPaths(repoDir);
+		await assert.rejects(
+			() => revertWorkflowChanges(repoDir, changed),
+			(error: unknown) =>
+				error instanceof CheckoutPathError && /symbolic link/.test(error.message),
+		);
+		assert.equal(existsSync(canaryPath), true);
+		assert.equal(readFileSync(canaryPath, "utf8"), "keep-me\n");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("revertWorkflowChanges rejects symlinked .github without deleting external files", async () => {
+	const root = temporaryDirectory();
+	try {
+		const repoDir = join(root, "repo");
+		const outsideDir = join(root, "outside");
+		const canaryPath = join(outsideDir, "workflows", "canary.txt");
+		mkdirSync(repoDir, { recursive: true });
+		mkdirSync(join(outsideDir, "workflows"), { recursive: true });
+		writeFileSync(canaryPath, "keep-nested\n");
+
+		await runGit(["init", "-q"], { cwd: repoDir });
+		await runGit(["config", "user.email", "test@example.com"], { cwd: repoDir });
+		await runGit(["config", "user.name", "Test"], { cwd: repoDir });
+		writeFileSync(join(repoDir, "README.md"), "hello\n");
+		await runGit(["add", "README.md"], { cwd: repoDir });
+		await runGit(["commit", "-q", "-m", "initial"], { cwd: repoDir });
+
+		const emptyBlob = (
+			await runGit(["hash-object", "-w", "/dev/null"], { cwd: repoDir })
+		).stdout.trim();
+		await runGit(
+			["update-index", "--add", "--cacheinfo", `100644,${emptyBlob},.github/workflows/canary.txt`],
+			{ cwd: repoDir },
+		);
+		await runGit(["update-index", "--assume-unchanged", ".github/workflows/canary.txt"], {
+			cwd: repoDir,
+		});
+		symlinkSync(outsideDir, join(repoDir, ".github"));
+
+		const changed = await listChangedPaths(repoDir);
+		await assert.rejects(
+			() => revertWorkflowChanges(repoDir, changed),
+			(error: unknown) =>
+				error instanceof CheckoutPathError && /symbolic link/.test(error.message),
+		);
+		assert.equal(existsSync(canaryPath), true);
+		assert.equal(readFileSync(canaryPath, "utf8"), "keep-nested\n");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("revertWorkflowChanges unlinks final-component workflow symlinks without touching targets and tolerates missing files", async () => {
+	const root = temporaryDirectory();
+	try {
+		const repoDir = join(root, "repo");
+		const externalCanary = join(root, "external.yml");
+		mkdirSync(join(repoDir, ".github", "workflows"), { recursive: true });
+		writeFileSync(externalCanary, "name: External\n");
+
+		await runGit(["init", "-q"], { cwd: repoDir });
+		await runGit(["config", "user.email", "test@example.com"], { cwd: repoDir });
+		await runGit(["config", "user.name", "Test"], { cwd: repoDir });
+		writeFileSync(join(repoDir, "README.md"), "hello\n");
+		await runGit(["add", "README.md"], { cwd: repoDir });
+		await runGit(["commit", "-q", "-m", "initial"], { cwd: repoDir });
+
+		const workflowLink = join(repoDir, ".github", "workflows", "link.yml");
+		symlinkSync(externalCanary, workflowLink);
+
+		const emptyBlob = (
+			await runGit(["hash-object", "-w", "/dev/null"], { cwd: repoDir })
+		).stdout.trim();
+		await runGit(
+			[
+				"update-index",
+				"--add",
+				"--cacheinfo",
+				`100644,${emptyBlob},.github/workflows/missing.yml`,
+			],
+			{ cwd: repoDir },
+		);
+		await runGit(["update-index", "--assume-unchanged", ".github/workflows/missing.yml"], {
+			cwd: repoDir,
+		});
+
+		const changed = await listChangedPaths(repoDir);
+		const guard = await revertWorkflowChanges(repoDir, changed);
+		assert.deepEqual(guard.reverted.sort(), [
+			".github/workflows/link.yml",
+			".github/workflows/missing.yml",
+		]);
+		assert.throws(() => lstatSync(workflowLink), { code: "ENOENT" });
+		assert.equal(readFileSync(externalCanary, "utf8"), "name: External\n");
+		assert.deepEqual(await listChangedPaths(repoDir), []);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
 	}
 });
 
