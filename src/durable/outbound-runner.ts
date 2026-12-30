@@ -40,7 +40,7 @@ export const RunnerCallQueueDoc = defineDoc<RunnerCallQueueDocValue>({
 	initial: () => ({
 		calls: {},
 	}),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 50,
 });
 
 export function takeNextCallForDispatch(

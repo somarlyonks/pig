@@ -96,19 +96,19 @@ const REVIEW_WRAPUP_MAX_TURNS = 3;
 const REVIEW_WRAPUP_MIN_TIMEOUT_MS = 60_000;
 const BRIEF_RETENTION_MS = 24 * 60 * 60_000;
 
-interface RunnerBriefIndexDocValue {
+export interface RunnerBriefIndexDocValue {
 	[key: string]: JsonValue;
 	entries: Record<string, number>;
 }
 
-const RunnerBriefIndexDoc = defineDoc<RunnerBriefIndexDocValue>({
+export const RunnerBriefIndexDoc = defineDoc<RunnerBriefIndexDocValue>({
 	kind: "pig.runner-brief-index",
 	version: 1,
 	scope: "session",
 	initial: () => ({
 		entries: {},
 	}),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 50,
 });
 
 interface RunnerReviewGitDocValue {
