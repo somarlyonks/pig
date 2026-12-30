@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "../../github/app.ts";
 import {
 	extractJsonObject,
 	parseReviewContent,
@@ -56,7 +56,7 @@ interface NormalizedFindings {
 }
 
 async function fetchChangedFiles(
-	octokit: Octokit,
+	octokit: GitHubClient,
 	owner: string,
 	repo: string,
 	pullNumber: number,

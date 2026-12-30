@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient as Octokit } from "../src/github/app.ts";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import type { AppConfig } from "../src/config.ts";

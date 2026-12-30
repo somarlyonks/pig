@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "./app.ts";
 import type { Logger } from "../logger.ts";
 import {
 	defaultRepoConfig,
@@ -22,7 +22,7 @@ export class RepoConfigLoader {
 		this.ttlMs = ttlMs;
 	}
 
-	async get(octokit: Octokit, repo: RepositoryInfo, now = Date.now()): Promise<RepoConfig> {
+	async get(octokit: GitHubClient, repo: RepositoryInfo, now = Date.now()): Promise<RepoConfig> {
 		const cached = this.cache.get(repo.fullName);
 		if (cached && cached.expiresAt > now) {
 			return cached.config;

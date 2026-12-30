@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "../github/app.ts";
 import type { RepositoryInfo } from "../github/repo.ts";
 import type { Logger } from "../logger.ts";
 import type { RepoConfig } from "../repo-config.ts";
@@ -9,7 +9,7 @@ export type CollaboratorPermissionLookup = Promise<
 >;
 
 export function lookupCollaboratorPermission(
-	octokit: Octokit,
+	octokit: GitHubClient,
 	repo: { owner: string; name: string },
 	actor: string,
 ): CollaboratorPermissionLookup {
@@ -31,7 +31,7 @@ export function lookupCollaboratorPermission(
 }
 
 export async function assertAuthorized(
-	octokit: Octokit,
+	octokit: GitHubClient,
 	repoInfo: RepositoryInfo,
 	actor: string,
 	config: RepoConfig,

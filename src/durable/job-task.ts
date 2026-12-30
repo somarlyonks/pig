@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "../github/app.ts";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai/models";
@@ -198,7 +198,7 @@ function jobInstructions(kind: "work" | "review", hasWebTools: boolean): string 
 }
 
 interface PreparedJob {
-	octokit: Octokit;
+	octokit: GitHubClient;
 	repoInfo: RepositoryInfo;
 	repoConfig: RepoConfig;
 	settings: AgentSettings;
