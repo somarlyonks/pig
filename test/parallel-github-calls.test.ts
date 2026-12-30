@@ -22,6 +22,7 @@ import { createJobTask, type JobTaskInput, type JobTaskResult } from "../src/dur
 import { WorkTools, ReviewTools } from "../src/durable/tools.ts";
 import type { BriefRunner, ReviewPreparationInput } from "../src/jobs/brief.ts";
 import type { CodingJobContext } from "../src/jobs/context.ts";
+import { PermanentJobError } from "../src/jobs/errors.ts";
 import type { JobRequest, ReviewJobRequest, WorkJobRequest } from "../src/jobs/types.ts";
 import { runWorkJob } from "../src/jobs/handlers/work.ts";
 import { runReviewJob } from "../src/jobs/handlers/review.ts";
@@ -221,6 +222,24 @@ function makeCodingContext(options: {
 		brief: options.brief,
 	};
 	return context;
+}
+
+function issueWorkRequest(): WorkJobRequest {
+	return {
+		kind: "work",
+		target: "new",
+		origin: "github",
+		instructions: "Implement the requested fix",
+		actor: "alice",
+		source: { type: "issue", number: 42, title: "Fix edge case" },
+		trigger: {
+			commentId: 3002,
+			commentBody: "@pig please fix this",
+			commentAuthor: "alice",
+			reviewComment: null,
+		},
+		receivedAt: Date.now(),
+	};
 }
 
 function prWorkRequest(): WorkJobRequest {
@@ -1211,5 +1230,300 @@ test("simulated latency: manual review job overlaps permission check and changed
 	assert.ok(
 		savedRoundTrips >= 2,
 		`Expected at least 2 fewer serial round trips on manual review, got ${savedRoundTrips} (${tracker.totalCalls} calls across ${tracker.serialWaves} waves)`,
+	);
+});
+
+test("runWorkJob overlaps issue context, comments, bot author, and git token in 1 pre-brief wave", async () => {
+	const barrier = createBarrier(4);
+	const tracker = createWaveTracker(20);
+	let capturedPrompt = "";
+	let capturedAuthor: { name: string; email: string } | null = null;
+	let capturedToken = "";
+
+	const octokit = {
+		issues: {
+			get: () =>
+				tracker.run("issues.get", async () => {
+					await barrier.arrive("issues.get");
+					return {
+						data: {
+							number: 42,
+							title: "Fix edge case",
+							body: "Issue description",
+							state: "open",
+							user: { login: "alice" },
+						},
+					};
+				}),
+			listComments: () =>
+				tracker.run("issues.listComments", async () => {
+					await barrier.arrive("issues.listComments");
+					return {
+						data: [
+							{ id: 3000, user: { login: "pig[bot]" }, body: "bot comment filtered" },
+							{ id: 3001, user: { login: "bob" }, body: "Reproduced on main" },
+							{ id: 3002, user: { login: "alice" }, body: "@pig please fix this" },
+						],
+					};
+				}),
+		},
+		users: {
+			getByUsername: () =>
+				tracker.run("users.getByUsername", async () => {
+					await barrier.arrive("users.getByUsername");
+					return { data: { id: 12345 } };
+				}),
+		},
+	} as unknown as Octokit;
+
+	const brief: BriefRunner = {
+		remoteUrl: "https://github.com/acme/app.git",
+		model: TEST_MODEL_SPEC,
+		reviewInstructions: "review",
+		workInstructions: "work",
+		reviewDiff: "git-diff-tool",
+		getGitToken: () =>
+			tracker.run("brief.getGitToken", async () => {
+				await barrier.arrive("brief.getGitToken");
+				return "git-tok";
+			}),
+		cancelBrief: async () => {},
+		runReviewBrief: async () => {
+			throw new Error("not used");
+		},
+		runWorkBrief: async (workBrief) => {
+			capturedPrompt = workBrief.prompt;
+			capturedAuthor = workBrief.commitAuthor;
+			capturedToken = workBrief.gitToken;
+			return {
+				...workBriefResult(workBrief.briefId, "base-sha"),
+				finalText: "No changes needed.",
+			};
+		},
+	};
+
+	const context = makeCodingContext({
+		octokit,
+		request: issueWorkRequest(),
+		brief,
+	});
+	const outcome = await runWorkJob(context);
+	assert.equal((outcome.result as { noChanges?: boolean }).noChanges, true);
+	assert.deepEqual(
+		new Set(barrier.arrived),
+		new Set(["issues.get", "issues.listComments", "users.getByUsername", "brief.getGitToken"]),
+	);
+	assert.equal(tracker.totalCalls, 4);
+	assert.equal(tracker.serialWaves, 1);
+	assert.equal(tracker.maxConcurrent, 4);
+	assert.deepEqual(capturedAuthor, {
+		name: "pig[bot]",
+		email: "12345+pig[bot]@users.noreply.github.com",
+	});
+	assert.equal(capturedToken, "git-tok");
+	assert.match(capturedPrompt, /<issue_description>\nIssue description\n<\/issue_description>/);
+	assert.match(capturedPrompt, /<conversation>\n@bob: Reproduced on main\n<\/conversation>/);
+	assert.doesNotMatch(capturedPrompt, /bot comment filtered/);
+});
+
+test("runWorkJob preserves PermanentJobError precedence on closed or PR issue targets when concurrent calls fail", async () => {
+	for (const scenario of [
+		{
+			name: "closed issue",
+			issue: { number: 42, title: "Closed", body: "", state: "closed", user: { login: "alice" } },
+			expected: /This issue is closed/,
+		},
+		{
+			name: "pull request target",
+			issue: {
+				number: 42,
+				title: "Actually a PR",
+				body: "",
+				state: "open",
+				pull_request: { url: "https://api.github.com/repos/acme/app/pulls/42" },
+				user: { login: "alice" },
+			},
+			expected: /pull request, not an issue/,
+		},
+	]) {
+		const octokit = {
+			issues: {
+				get: async () => ({ data: scenario.issue }),
+				listComments: async () => {
+					throw new Error("comments failed");
+				},
+			},
+			users: {
+				getByUsername: async () => ({ data: { id: 12345 } }),
+			},
+		} as unknown as Octokit;
+
+		const brief: BriefRunner = {
+			remoteUrl: "https://github.com/acme/app.git",
+			model: TEST_MODEL_SPEC,
+			reviewInstructions: "review",
+			workInstructions: "work",
+			reviewDiff: "git-diff-tool",
+			getGitToken: async () => {
+				throw new Error("token failed");
+			},
+			cancelBrief: async () => {},
+			runReviewBrief: async () => {
+				throw new Error("not used");
+			},
+			runWorkBrief: async () => {
+				throw new Error("runWorkBrief should not be called");
+			},
+		};
+
+		const context = makeCodingContext({
+			octokit,
+			request: issueWorkRequest(),
+			brief,
+		});
+		await assert.rejects(
+			() => runWorkJob(context),
+			(error: unknown) =>
+				error instanceof PermanentJobError && scenario.expected.test(error.message),
+			`Expected PermanentJobError for ${scenario.name}`,
+		);
+	}
+});
+
+test("runWorkJob overlaps PR setup in 2 pre-brief waves and skips the redundant pre-brief pulls.get", async () => {
+	const wave1Barrier = createBarrier(3);
+	const tracker = createWaveTracker(20);
+	let pullsGetCount = 0;
+	let pullsGetBeforeBrief = 0;
+	let preBriefWaves = 0;
+
+	const octokit = {
+		pulls: {
+			get: () =>
+				tracker.run("pulls.get", async () => {
+					pullsGetCount += 1;
+					if (pullsGetCount === 1) {
+						await wave1Barrier.arrive("pulls.get");
+					}
+					return {
+						data: {
+							number: 5,
+							title: "Add feature",
+							body: "PR body",
+							state: "open",
+							merged: false,
+							user: { login: "alice" },
+							head: { sha: "head-sha", ref: "feature", repo: { full_name: "acme/app" } },
+							base: { ref: "main", sha: "base-sha" },
+						},
+					};
+				}),
+			listReviews: () => tracker.run("pulls.listReviews", () => ({ data: [] })),
+			listReviewComments: () => tracker.run("pulls.listReviewComments", () => ({ data: [] })),
+		},
+		issues: {
+			listComments: () => tracker.run("issues.listComments", () => ({ data: [] })),
+		},
+		users: {
+			getByUsername: () =>
+				tracker.run("users.getByUsername", async () => {
+					await wave1Barrier.arrive("users.getByUsername");
+					return { data: { id: 12345 } };
+				}),
+		},
+	} as unknown as Octokit;
+
+	const brief: BriefRunner = {
+		remoteUrl: "https://github.com/acme/app.git",
+		model: TEST_MODEL_SPEC,
+		reviewInstructions: "review",
+		workInstructions: "work",
+		reviewDiff: "git-diff-tool",
+		getGitToken: () =>
+			tracker.run("brief.getGitToken", async () => {
+				await wave1Barrier.arrive("brief.getGitToken");
+				return "git-tok";
+			}),
+		cancelBrief: async () => {},
+		runReviewBrief: async () => {
+			throw new Error("not used");
+		},
+		runWorkBrief: async (workBrief) => {
+			pullsGetBeforeBrief = pullsGetCount;
+			preBriefWaves = tracker.serialWaves;
+			return {
+				...workBriefResult(workBrief.briefId, "head-sha"),
+				finalText: "No changes needed.",
+			};
+		},
+	};
+
+	const context = makeCodingContext({
+		octokit,
+		request: prWorkRequest(),
+		brief,
+	});
+	const outcome = await runWorkJob(context);
+	assert.equal((outcome.result as { noChanges?: boolean }).noChanges, true);
+	assert.deepEqual(
+		new Set(wave1Barrier.arrived),
+		new Set(["pulls.get", "users.getByUsername", "brief.getGitToken"]),
+	);
+	assert.equal(pullsGetBeforeBrief, 1, "should only call pulls.get once before runWorkBrief");
+	assert.equal(preBriefWaves, 2, "pre-brief PR setup should complete in 2 waves");
+	assert.equal(pullsGetCount, 2, "should still run post-brief assertPullRequestStillAtHead");
+	assert.equal(tracker.totalCalls, 7);
+	assert.equal(tracker.serialWaves, 3);
+	assert.equal(tracker.maxConcurrent, 3);
+});
+
+test("runWorkJob preserves PermanentJobError on closed PR when brief.getGitToken rejects concurrently", async () => {
+	const octokit = {
+		pulls: {
+			get: async () => ({
+				data: {
+					number: 5,
+					title: "Closed PR",
+					body: "",
+					state: "closed",
+					merged: false,
+					user: { login: "alice" },
+					head: { sha: "head-sha", ref: "feature", repo: { full_name: "acme/app" } },
+					base: { ref: "main", sha: "base-sha" },
+				},
+			}),
+		},
+		users: {
+			getByUsername: async () => ({ data: { id: 12345 } }),
+		},
+	} as unknown as Octokit;
+
+	const brief: BriefRunner = {
+		remoteUrl: "https://github.com/acme/app.git",
+		model: TEST_MODEL_SPEC,
+		reviewInstructions: "review",
+		workInstructions: "work",
+		reviewDiff: "git-diff-tool",
+		getGitToken: async () => {
+			throw new Error("token failed");
+		},
+		cancelBrief: async () => {},
+		runReviewBrief: async () => {
+			throw new Error("not used");
+		},
+		runWorkBrief: async () => {
+			throw new Error("runWorkBrief should not be called");
+		},
+	};
+
+	const context = makeCodingContext({
+		octokit,
+		request: prWorkRequest(),
+		brief,
+	});
+	await assert.rejects(
+		() => runWorkJob(context),
+		(error: unknown) =>
+			error instanceof PermanentJobError && /closed or merged/.test(error.message),
 	);
 });

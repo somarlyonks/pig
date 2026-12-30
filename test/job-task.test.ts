@@ -1427,3 +1427,134 @@ test("resolveBotCommitAuthor uses bot user id and falls back to appId on lookup 
 		email: "5709075+yangs-pig[bot]@users.noreply.github.com",
 	});
 });
+
+test("resolveBotCommitAuthor caches bot user id per octokit client, shares in-flight lookups, isolates clients, and retries after failures", async () => {
+	// 1. Shares in-flight lookup and reuses cached result on the same client.
+	let clientACalls = 0;
+	let releaseClientA!: () => void;
+	const clientAGate = new Promise<void>((resolve) => {
+		releaseClientA = resolve;
+	});
+	const clientA = {
+		users: {
+			getByUsername: async ({ username }: { username: string }) => {
+				clientACalls += 1;
+				assert.equal(username, "yangs-pig[bot]");
+				await clientAGate;
+				return { data: { id: 355239046 } };
+			},
+		},
+	} as unknown as Octokit;
+
+	const pending1 = resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: clientA,
+	});
+	const pending2 = resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: clientA,
+	});
+	assert.equal(clientACalls, 1, "concurrent calls on same client should share one in-flight lookup");
+	releaseClientA();
+	const [first, second] = await Promise.all([pending1, pending2]);
+	assert.deepEqual(first, {
+		name: "yangs-pig[bot]",
+		email: "355239046+yangs-pig[bot]@users.noreply.github.com",
+	});
+	assert.deepEqual(second, first);
+
+	const third = await resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: clientA,
+	});
+	assert.deepEqual(third, first);
+	assert.equal(clientACalls, 1, "subsequent call on same client should hit the cache");
+
+	// 2. Isolates distinct octokit clients even for the same appSlug.
+	let clientBCalls = 0;
+	const clientB = {
+		users: {
+			getByUsername: async () => {
+				clientBCalls += 1;
+				return { data: { id: 999888777 } };
+			},
+		},
+	} as unknown as Octokit;
+
+	const fromClientB = await resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: clientB,
+	});
+	assert.equal(clientBCalls, 1);
+	assert.deepEqual(fromClientB, {
+		name: "yangs-pig[bot]",
+		email: "999888777+yangs-pig[bot]@users.noreply.github.com",
+	});
+
+	// 3. Evicts failed and invalid lookups so transient errors are not cached.
+	let flakyCalls = 0;
+	const flakyClient = {
+		users: {
+			getByUsername: async () => {
+				flakyCalls += 1;
+				if (flakyCalls === 1) {
+					throw new Error("rate limited");
+				}
+				if (flakyCalls === 2) {
+					return { data: { id: 0 } };
+				}
+				return { data: { id: 444555666 } };
+			},
+		},
+	} as unknown as Octokit;
+
+	const afterError = await resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: flakyClient,
+	});
+	assert.deepEqual(afterError, {
+		name: "yangs-pig[bot]",
+		email: "5709075+yangs-pig[bot]@users.noreply.github.com",
+	});
+
+	const afterInvalidId = await resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: flakyClient,
+	});
+	assert.deepEqual(afterInvalidId, {
+		name: "yangs-pig[bot]",
+		email: "5709075+yangs-pig[bot]@users.noreply.github.com",
+	});
+
+	const recovered = await resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: flakyClient,
+	});
+	assert.deepEqual(recovered, {
+		name: "yangs-pig[bot]",
+		email: "444555666+yangs-pig[bot]@users.noreply.github.com",
+	});
+
+	const cachedAfterRecovery = await resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: flakyClient,
+	});
+	assert.deepEqual(cachedAfterRecovery, recovered);
+	assert.equal(flakyCalls, 3, "should retry after error and invalid id, then cache recovered id");
+});
