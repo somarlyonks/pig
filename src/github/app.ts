@@ -1,71 +1,87 @@
-import { Octokit } from "@octokit/rest";
-import { createAppAuth } from "@octokit/auth-app";
 import type { AppConfig } from "../config.ts";
 import type { Logger } from "../logger.ts";
+import {
+	createAppJwtSigner,
+	createInstallationTokenProvider,
+	type InstallationTokenResponse,
+} from "./auth.ts";
+import {
+	createGitHubClient,
+	GitHubRequestError,
+	type GitHubClient,
+	type GitHubResponse,
+} from "./client.ts";
+
+export { GitHubRequestError, type GitHubClient, type GitHubResponse };
 
 export const DEFAULT_MAX_INSTALLATION_CLIENTS = 256;
 
 export interface GitHubClients {
-	app: Octokit;
-	installation(installationId: number): Octokit;
+	app: GitHubClient;
+	installation(installationId: number): GitHubClient;
 	pruneInstallations?(activeInstallationIds: ReadonlySet<number>): void;
 }
 
-function octokitLogger(logger: Logger | undefined) {
-	if (!logger) return undefined;
-	// Octokit logs every non-2xx response, including the 404 for an absent
-	// .pig.yml. PiG reports the failures that matter with job context, so the
-	// request-level noise belongs at debug.
-	return {
-		debug: (message: string) => logger.debug(message),
-		info: (message: string) => logger.debug(message),
-		warn: (message: string) => logger.debug(message),
-		error: (message: string) => logger.debug(message),
-	};
+export interface CreateGitHubClientsOptions {
+	baseUrl?: string | undefined;
+	fetch?: typeof globalThis.fetch | undefined;
+	now?: (() => number) | undefined;
 }
 
 export function createGitHubClients(
 	config: Pick<AppConfig, "appId" | "privateKey">,
 	logger?: Logger,
+	options?: CreateGitHubClientsOptions,
 ): GitHubClients {
-	const log = octokitLogger(logger);
-	const app = new Octokit({
-		authStrategy: createAppAuth,
-		auth: {
-			appId: config.appId,
-			privateKey: config.privateKey,
-		},
-		...(log ? { log } : {}),
+	const getAppJwt = createAppJwtSigner({
+		appId: config.appId,
+		privateKey: config.privateKey,
+		...(options?.now ? { now: options.now } : {}),
 	});
 
-	const installationCache = new Map<number, Octokit>();
+	const app = createGitHubClient({
+		getToken: getAppJwt,
+		logger,
+		baseUrl: options?.baseUrl,
+		fetch: options?.fetch,
+	});
+
+	const installationCache = new Map<number, GitHubClient>();
 
 	return {
 		app,
-		installation(installationId: number): Octokit {
+		installation(installationId: number): GitHubClient {
 			const cached = installationCache.get(installationId);
 			if (cached) {
 				installationCache.delete(installationId);
 				installationCache.set(installationId, cached);
 				return cached;
 			}
-			const octokit = new Octokit({
-				authStrategy: createAppAuth,
-				auth: {
-					appId: config.appId,
-					privateKey: config.privateKey,
-					installationId,
+			const getInstallationToken = createInstallationTokenProvider({
+				installationId,
+				exchangeToken: async (id) => {
+					const response = await app.request<InstallationTokenResponse>(
+						"POST /app/installations/{installation_id}/access_tokens",
+						{ installation_id: id },
+					);
+					return response.data;
 				},
-				...(log ? { log } : {}),
+				...(options?.now ? { now: options.now } : {}),
 			});
-			installationCache.set(installationId, octokit);
+			const client = createGitHubClient({
+				getToken: getInstallationToken,
+				logger,
+				baseUrl: options?.baseUrl,
+				fetch: options?.fetch,
+			});
+			installationCache.set(installationId, client);
 			if (installationCache.size > DEFAULT_MAX_INSTALLATION_CLIENTS) {
 				const oldest = installationCache.keys().next().value;
 				if (oldest !== undefined) {
 					installationCache.delete(oldest);
 				}
 			}
-			return octokit;
+			return client;
 		},
 		pruneInstallations(activeInstallationIds: ReadonlySet<number>): void {
 			for (const installationId of installationCache.keys()) {

@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "../github/app.ts";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import type { JobCrashHooks } from "../durable/crash-hooks.ts";
 import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
@@ -88,7 +88,7 @@ export interface OrchestrationContext {
 	request: JobRequest;
 	repoInfo: RepositoryInfo;
 	config: RepoConfig;
-	octokit: Octokit;
+	octokit: GitHubClient;
 	appSlug: string;
 	appId: number;
 	logger: Logger;

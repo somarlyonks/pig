@@ -35,6 +35,28 @@ export interface CommitAuthorIdentity {
 	email: string;
 }
 
+const botUserIdCache = new WeakMap<CodingJobContext["octokit"], Map<string, number>>();
+
+async function lookupBotUserId(
+	context: Pick<CodingJobContext, "octokit" | "logger">,
+	botLogin: string,
+): Promise<number | null> {
+	try {
+		const { data } = await context.octokit.users.getByUsername({
+			username: botLogin,
+		});
+		if (typeof data?.id === "number" && Number.isInteger(data.id) && data.id > 0) {
+			return data.id;
+		}
+	} catch (error) {
+		context.logger.warn("Could not resolve bot user id for commit author", {
+			botLogin,
+			error: errorMessage(error),
+		});
+	}
+	return null;
+}
+
 /**
  * Resolves the GitHub App bot user's numeric ID so GitHub links the commit
  * author/committer to the `[bot]` account and renders its avatar. The noreply
@@ -46,18 +68,21 @@ export async function resolveBotCommitAuthor(
 	const botLogin = `${context.appSlug}[bot]`;
 	let botUserId: number | null = null;
 	if (typeof context.octokit.users?.getByUsername === "function") {
-		try {
-			const { data } = await context.octokit.users.getByUsername({
-				username: botLogin,
-			});
-			if (typeof data.id === "number" && Number.isInteger(data.id) && data.id > 0) {
-				botUserId = data.id;
+		const cached = botUserIdCache.get(context.octokit)?.get(botLogin);
+		if (cached !== undefined) {
+			botUserId = cached;
+		} else {
+			// Cache only settled plain numbers (never an in-flight Promise) so reused
+			// clients on Cloudflare Workers never share an I/O promise across requests.
+			botUserId = await lookupBotUserId(context, botLogin);
+			if (botUserId !== null) {
+				let clientCache = botUserIdCache.get(context.octokit);
+				if (!clientCache) {
+					clientCache = new Map<string, number>();
+					botUserIdCache.set(context.octokit, clientCache);
+				}
+				clientCache.set(botLogin, botUserId);
 			}
-		} catch (error) {
-			context.logger.warn("Could not resolve bot user id for commit author", {
-				botLogin,
-				error: errorMessage(error),
-			});
 		}
 	}
 	return {
@@ -132,7 +157,6 @@ interface WorkSourceContext {
 	author: string;
 	baseRef: string;
 	headRef: string;
-	headSha?: string | undefined;
 	conversation: string;
 	reviewThread: string;
 	branch: string;
@@ -221,24 +245,35 @@ async function fetchIssueContext(
 	number: number,
 ): Promise<WorkSourceContext> {
 	const { owner, name: repo, defaultBranch } = context.repoInfo;
-	const { data: issue } = await context.octokit.issues.get({
-		owner,
-		repo,
-		issue_number: number,
-	});
+	const [issueResult, commentsResult] = await Promise.allSettled([
+		(async () =>
+			context.octokit.issues.get({
+				owner,
+				repo,
+				issue_number: number,
+			}))(),
+		(async () =>
+			context.octokit.issues.listComments({
+				owner,
+				repo,
+				issue_number: number,
+				per_page: 50,
+			}))(),
+	]);
+	if (issueResult.status === "rejected") {
+		throw issueResult.reason;
+	}
+	const issue = issueResult.value.data;
 	if (issue.pull_request) {
 		throw new PermanentJobError("This comment is on a pull request, not an issue.");
 	}
 	if (issue.state !== "open") {
 		throw new PermanentJobError("This issue is closed.");
 	}
-
-	const { data: comments } = await context.octokit.issues.listComments({
-		owner,
-		repo,
-		issue_number: number,
-		per_page: 50,
-	});
+	if (commentsResult.status === "rejected") {
+		throw commentsResult.reason;
+	}
+	const comments = commentsResult.value.data;
 	const botLogin = `${context.appSlug}[bot]`.toLowerCase();
 	const conversation = formatComments(
 		comments
@@ -338,7 +373,6 @@ async function fetchPullRequestContext(
 		author: pullRequest.user?.login ?? "unknown",
 		baseRef: pullRequest.base.ref,
 		headRef: pullRequest.head.ref,
-		headSha: pullRequest.head.sha,
 		conversation,
 		reviewThread,
 		branch: pullRequest.head.ref,
@@ -610,13 +644,33 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 	}
 
 	const target = request.target;
-	const anchor = await resolveAnchor(context, request);
-	const source =
-		anchor.type === "pull_request"
-			? await fetchPullRequestContext(context, anchor.number, {
-					allowFork: target === "patch",
-				})
-			: await fetchIssueContext(context, anchor.number);
+	const brief = context.brief;
+	const [contextResult, authorResult, tokenResult] = await Promise.allSettled([
+		(async () => {
+			const anchor = await resolveAnchor(context, request);
+			const source =
+				anchor.type === "pull_request"
+					? await fetchPullRequestContext(context, anchor.number, {
+							allowFork: target === "patch",
+						})
+					: await fetchIssueContext(context, anchor.number);
+			return { anchor, source };
+		})(),
+		resolveBotCommitAuthor(context),
+		(async () => (brief.getGitToken ? await brief.getGitToken() : ""))(),
+	]);
+	if (contextResult.status === "rejected") {
+		throw contextResult.reason;
+	}
+	if (authorResult.status === "rejected") {
+		throw authorResult.reason;
+	}
+	if (tokenResult.status === "rejected") {
+		throw tokenResult.reason;
+	}
+	const { anchor, source } = contextResult.value;
+	const commitAuthor = authorResult.value;
+	const gitToken = tokenResult.value;
 	const branch = workBranch(context, anchor.number, source, target);
 	source.branch = branch;
 
@@ -627,12 +681,7 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 				? `refs/pull/${anchor.number}/head`
 				: source.headRef;
 
-	const brief = context.brief;
 	const prompt = buildWorkPrompt({ context, request, source, target });
-	const [commitAuthor, gitToken] = await Promise.all([
-		resolveBotCommitAuthor(context),
-		brief.getGitToken ? brief.getGitToken() : Promise.resolve(""),
-	]);
 
 	// Keyed by the admitted repository string (`job.repo`), the same one the
 	// cancellation path uses: `repoInfo.fullName` is GitHub's casing, which need
@@ -661,13 +710,6 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 		prompt,
 	};
 
-	// Last cheap guard before an irreversible push: the brief commits and pushes on
-	// its own, so a pull request that closed, merged, or moved while this job was
-	// preparing must be caught here rather than after the commit lands.
-	if (target !== "new" && anchor.type === "pull_request") {
-		await assertPullRequestStillAtHead(context, anchor.number, source.headSha ?? null);
-	}
-
 	await context.addEvent("info", "Starting Pi work");
 	// Cancellation is the transport's job: `runWorkBrief` cancels the brief when
 	// this signal aborts, and `abortPhase` covers a restarted Durable Object.
@@ -680,6 +722,9 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 
 	const result = briefResult.workResult;
 
+	// The pre-brief head check is omitted in favor of parallel setup + the non-force
+	// push guard; this post-brief check catches PRs that closed, merged, or moved
+	// before finalizing.
 	if (target !== "new" && anchor.type === "pull_request") {
 		await assertPullRequestStillAtHead(
 			context,

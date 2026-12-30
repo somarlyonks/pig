@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "../github/app.ts";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import {
 	extractJsonObject,
@@ -38,7 +38,7 @@ function modelRef(options: BriefRunnerOptions): ModelRef {
 }
 
 async function fetchPullRequestDiff(
-	octokit: Octokit,
+	octokit: GitHubClient,
 	repoInfo: BriefRunnerOptions["repoInfo"],
 	pullNumber: number,
 ): Promise<string> {

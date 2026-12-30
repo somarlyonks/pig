@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "../../github/app.ts";
 import {
 	extractJsonObject,
 	parseReviewContent,
@@ -96,7 +96,7 @@ function mapChangedFile(file: {
 }
 
 async function fetchChangedFiles(
-	octokit: Octokit,
+	octokit: GitHubClient,
 	owner: string,
 	repo: string,
 	pullNumber: number,
@@ -104,8 +104,7 @@ async function fetchChangedFiles(
 ): Promise<ChangedFile[]> {
 	const maxPages = Math.ceil(MAX_FILES / 100);
 	if (expectedCount !== undefined && Number.isInteger(expectedCount) && expectedCount >= 0) {
-		if (expectedCount === 0) return [];
-		const pageCount = Math.min(maxPages, Math.ceil(expectedCount / 100));
+		const pageCount = Math.max(1, Math.min(maxPages, Math.ceil(expectedCount / 100)));
 		const pages = await Promise.all(
 			Array.from({ length: pageCount }, (_, index) =>
 				octokit.pulls.listFiles({
@@ -122,6 +121,22 @@ async function fetchChangedFiles(
 			for (const file of data) {
 				files.push(mapChangedFile(file));
 			}
+		}
+		// Self-correct if `changed_files` from `pulls.get` was stale or a push landed
+		// before `pulls.listFiles`: a full last page means more files may follow.
+		let lastPageLength = pages[pages.length - 1]?.data.length ?? 0;
+		for (let page = pageCount + 1; lastPageLength === 100 && page <= maxPages; page += 1) {
+			const { data } = await octokit.pulls.listFiles({
+				owner,
+				repo,
+				pull_number: pullNumber,
+				per_page: 100,
+				page,
+			});
+			for (const file of data) {
+				files.push(mapChangedFile(file));
+			}
+			lastPageLength = data.length;
 		}
 		return files.slice(0, MAX_FILES);
 	}
@@ -491,9 +506,12 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 		? Promise.resolve(null)
 		: findExistingReview(context, pullRequest.number, pullRequest.head.sha);
 
-	// Overlap read-only setup calls with the duplicate-review check. Wrapping in
-	// `settleCall` prevents unhandled rejections if `existingReview` short-circuits
-	// or throws before `executeReview` unwraps them.
+	// Overlap read-only setup calls with the duplicate-review check. Deliberate
+	// tradeoff: on the duplicate-review short-circuit path, remote mode discards
+	// up to 3 `pulls.listFiles` pages (and a cached `getGitToken` call) in
+	// exchange for saving a full serial round trip on every non-duplicate review.
+	// Wrapping in `settleCall` prevents unhandled rejections if `existingReview`
+	// short-circuits or throws before `executeReview` unwraps them.
 	const prefetched: PrefetchedReviewSetup = {
 		gitToken: settleCall(() =>
 			context.brief.getGitToken ? context.brief.getGitToken() : Promise.resolve(""),

@@ -1,4 +1,4 @@
-import type { Octokit } from "@octokit/rest";
+import type { GitHubClient } from "../github/app.ts";
 import {
 	admitDispatch,
 	type AdmissionDeps,
@@ -9,7 +9,7 @@ import { servesRepo } from "../repositories.ts";
 import { dispatchRepository, type DispatchPlanInput } from "./plan.ts";
 
 export async function resolveInstallationId(
-	app: Octokit,
+	app: GitHubClient,
 	repo: string,
 ): Promise<number | null> {
 	const slash = repo.indexOf("/");
@@ -29,7 +29,7 @@ export async function resolveInstallationId(
 
 export async function dispatchCommand<S extends { phase: string }, R>(options: {
 	deps: AdmissionDeps<S, R>;
-	app: Octokit;
+	app: GitHubClient;
 	input: DispatchPlanInput;
 }): Promise<WebhookResult> {
 	const allowed = options.deps.allowedActors ?? [];
