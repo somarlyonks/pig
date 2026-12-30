@@ -1428,53 +1428,39 @@ test("resolveBotCommitAuthor uses bot user id and falls back to appId on lookup 
 	});
 });
 
-test("resolveBotCommitAuthor caches bot user id per octokit client, shares in-flight lookups, isolates clients, and retries after failures", async () => {
-	// 1. Shares in-flight lookup and reuses cached result on the same client.
+test("resolveBotCommitAuthor caches settled bot user id per octokit client, isolates clients, and retries after failures", async () => {
+	// 1. Reuses settled bot user ID on subsequent calls on the same client.
 	let clientACalls = 0;
-	let releaseClientA!: () => void;
-	const clientAGate = new Promise<void>((resolve) => {
-		releaseClientA = resolve;
-	});
 	const clientA = {
 		users: {
 			getByUsername: async ({ username }: { username: string }) => {
 				clientACalls += 1;
 				assert.equal(username, "yangs-pig[bot]");
-				await clientAGate;
 				return { data: { id: 355239046 } };
 			},
 		},
 	} as unknown as Octokit;
 
-	const pending1 = resolveBotCommitAuthor({
+	const first = await resolveBotCommitAuthor({
 		appId: 5709075,
 		appSlug: "yangs-pig",
 		logger: silentLogger(),
 		octokit: clientA,
 	});
-	const pending2 = resolveBotCommitAuthor({
-		appId: 5709075,
-		appSlug: "yangs-pig",
-		logger: silentLogger(),
-		octokit: clientA,
-	});
-	assert.equal(clientACalls, 1, "concurrent calls on same client should share one in-flight lookup");
-	releaseClientA();
-	const [first, second] = await Promise.all([pending1, pending2]);
 	assert.deepEqual(first, {
 		name: "yangs-pig[bot]",
 		email: "355239046+yangs-pig[bot]@users.noreply.github.com",
 	});
-	assert.deepEqual(second, first);
+	assert.equal(clientACalls, 1);
 
-	const third = await resolveBotCommitAuthor({
+	const second = await resolveBotCommitAuthor({
 		appId: 5709075,
 		appSlug: "yangs-pig",
 		logger: silentLogger(),
 		octokit: clientA,
 	});
-	assert.deepEqual(third, first);
-	assert.equal(clientACalls, 1, "subsequent call on same client should hit the cache");
+	assert.deepEqual(second, first);
+	assert.equal(clientACalls, 1, "subsequent call on same client should hit the settled cache");
 
 	// 2. Isolates distinct octokit clients even for the same appSlug.
 	let clientBCalls = 0;
@@ -1499,7 +1485,7 @@ test("resolveBotCommitAuthor caches bot user id per octokit client, shares in-fl
 		email: "999888777+yangs-pig[bot]@users.noreply.github.com",
 	});
 
-	// 3. Evicts failed and invalid lookups so transient errors are not cached.
+	// 3. Does not cache failed or invalid lookups so transient errors are retried.
 	let flakyCalls = 0;
 	const flakyClient = {
 		users: {
@@ -1510,6 +1496,9 @@ test("resolveBotCommitAuthor caches bot user id per octokit client, shares in-fl
 				}
 				if (flakyCalls === 2) {
 					return { data: { id: 0 } };
+				}
+				if (flakyCalls === 3) {
+					return { data: { id: 1.5 } };
 				}
 				return { data: { id: 444555666 } };
 			},
@@ -1527,13 +1516,24 @@ test("resolveBotCommitAuthor caches bot user id per octokit client, shares in-fl
 		email: "5709075+yangs-pig[bot]@users.noreply.github.com",
 	});
 
-	const afterInvalidId = await resolveBotCommitAuthor({
+	const afterZeroId = await resolveBotCommitAuthor({
 		appId: 5709075,
 		appSlug: "yangs-pig",
 		logger: silentLogger(),
 		octokit: flakyClient,
 	});
-	assert.deepEqual(afterInvalidId, {
+	assert.deepEqual(afterZeroId, {
+		name: "yangs-pig[bot]",
+		email: "5709075+yangs-pig[bot]@users.noreply.github.com",
+	});
+
+	const afterNonIntegerId = await resolveBotCommitAuthor({
+		appId: 5709075,
+		appSlug: "yangs-pig",
+		logger: silentLogger(),
+		octokit: flakyClient,
+	});
+	assert.deepEqual(afterNonIntegerId, {
 		name: "yangs-pig[bot]",
 		email: "5709075+yangs-pig[bot]@users.noreply.github.com",
 	});
@@ -1556,5 +1556,5 @@ test("resolveBotCommitAuthor caches bot user id per octokit client, shares in-fl
 		octokit: flakyClient,
 	});
 	assert.deepEqual(cachedAfterRecovery, recovered);
-	assert.equal(flakyCalls, 3, "should retry after error and invalid id, then cache recovered id");
+	assert.equal(flakyCalls, 4, "should retry after error and invalid ids, then cache recovered id");
 });

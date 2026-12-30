@@ -35,10 +35,7 @@ export interface CommitAuthorIdentity {
 	email: string;
 }
 
-const botUserIdCache = new WeakMap<
-	CodingJobContext["octokit"],
-	Map<string, Promise<number | null>>
->();
+const botUserIdCache = new WeakMap<CodingJobContext["octokit"], Map<string, number>>();
 
 async function lookupBotUserId(
 	context: Pick<CodingJobContext, "octokit" | "logger">,
@@ -71,23 +68,22 @@ export async function resolveBotCommitAuthor(
 	const botLogin = `${context.appSlug}[bot]`;
 	let botUserId: number | null = null;
 	if (typeof context.octokit.users?.getByUsername === "function") {
-		let clientCache = botUserIdCache.get(context.octokit);
-		if (!clientCache) {
-			clientCache = new Map<string, Promise<number | null>>();
-			botUserIdCache.set(context.octokit, clientCache);
-		}
-		let lookup = clientCache.get(botLogin);
-		if (!lookup) {
-			const created = lookupBotUserId(context, botLogin);
-			clientCache.set(botLogin, created);
-			void created.then((id) => {
-				if (id === null && clientCache.get(botLogin) === created) {
-					clientCache.delete(botLogin);
+		const cached = botUserIdCache.get(context.octokit)?.get(botLogin);
+		if (cached !== undefined) {
+			botUserId = cached;
+		} else {
+			// Cache only settled plain numbers (never an in-flight Promise) so reused
+			// clients on Cloudflare Workers never share an I/O promise across requests.
+			botUserId = await lookupBotUserId(context, botLogin);
+			if (botUserId !== null) {
+				let clientCache = botUserIdCache.get(context.octokit);
+				if (!clientCache) {
+					clientCache = new Map<string, number>();
+					botUserIdCache.set(context.octokit, clientCache);
 				}
-			});
-			lookup = created;
+				clientCache.set(botLogin, botUserId);
+			}
 		}
-		botUserId = await lookup;
 	}
 	return {
 		name: botLogin,
@@ -161,7 +157,6 @@ interface WorkSourceContext {
 	author: string;
 	baseRef: string;
 	headRef: string;
-	headSha?: string | undefined;
 	conversation: string;
 	reviewThread: string;
 	branch: string;
@@ -378,7 +373,6 @@ async function fetchPullRequestContext(
 		author: pullRequest.user?.login ?? "unknown",
 		baseRef: pullRequest.base.ref,
 		headRef: pullRequest.head.ref,
-		headSha: pullRequest.head.sha,
 		conversation,
 		reviewThread,
 		branch: pullRequest.head.ref,
@@ -728,6 +722,9 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 
 	const result = briefResult.workResult;
 
+	// The pre-brief head check is omitted in favor of parallel setup + the non-force
+	// push guard; this post-brief check catches PRs that closed, merged, or moved
+	// before finalizing.
 	if (target !== "new" && anchor.type === "pull_request") {
 		await assertPullRequestStillAtHead(
 			context,
