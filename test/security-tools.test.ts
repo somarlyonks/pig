@@ -30,7 +30,12 @@ import {
 	SecretMasker,
 	collectSecretsFromEnv,
 } from "../src/secrets.ts";
-import { buildFdArgs, findRepositoryFiles, grepRepository } from "../src/search.ts";
+import {
+	buildFdArgs,
+	compileGlobMatcher,
+	findRepositoryFiles,
+	grepRepository,
+} from "../src/search.ts";
 import { runGit } from "../src/git.ts";
 import { generateIntentReply, resolveIntent } from "../src/agent/intent.ts";
 import {
@@ -1198,5 +1203,152 @@ test("fallback search yields to the event loop across a multi-hundred-file direc
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("compileGlobMatcher matches globs consistently across repeated calls and edge cases", () => {
+	const cases: Array<{ glob: string; matches: string[]; nonMatches: string[] }> = [
+		{
+			glob: "*.ts",
+			matches: ["a.ts", "src/a.ts", "a/b/c.ts", "src\\nested\\a.ts"],
+			nonMatches: ["a.tsx", "src/a.ts.bak", "src/ts"],
+		},
+		{
+			glob: "src/*.ts",
+			matches: ["src/a.ts", "src\\a.ts"],
+			nonMatches: ["a.ts", "src/sub/a.ts", "other/src/a.ts"],
+		},
+		{
+			glob: "packages/**/src/**/*.tsx",
+			matches: [
+				"packages/ui/src/Button.tsx",
+				"packages/a/b/src/c/d/App.tsx",
+				"packages\\ui\\src\\components\\Button.tsx",
+			],
+			nonMatches: [
+				"packages/ui/lib/Button.tsx",
+				"packages/ui/src/Button.ts",
+				"apps/packages/ui/src/Button.tsx",
+			],
+		},
+		{
+			glob: "src/file-?.ts",
+			matches: ["src/file-1.ts", "src/file-a.ts", "src\\file-z.ts"],
+			nonMatches: ["src/file-12.ts", "src/file-.ts", "src/file-/.ts"],
+		},
+		{
+			glob: "src/v1.0+(test)[a]{1}$^|.ts",
+			matches: ["src/v1.0+(test)[a]{1}$^|.ts", "src\\v1.0+(test)[a]{1}$^|.ts"],
+			nonMatches: ["src/v1X0+(test)[a]{1}$^|.ts", "src/v1.0testa.ts"],
+		},
+	];
+
+	for (const { glob, matches, nonMatches } of cases) {
+		const matcher = compileGlobMatcher(glob);
+		const allPaths = [...matches, ...nonMatches];
+		// Run two passes over the same compiled matcher to confirm statelessness.
+		for (let pass = 0; pass < 2; pass += 1) {
+			for (const relPath of allPaths) {
+				const expected = matches.includes(relPath);
+				assert.equal(matcher(relPath), expected, `pass ${pass}: ${glob} vs ${relPath}`);
+				assert.equal(
+					matcher(relPath),
+					compileGlobMatcher(glob)(relPath),
+					`single-call equivalence: ${glob} vs ${relPath}`,
+				);
+			}
+		}
+	}
+});
+
+test("fallback search glob filtering matches across pure-Node and git ls-files paths", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pig-search-glob-fallback-"));
+	const gitOnlyBin = mkdtempSync(join(tmpdir(), "pig-search-glob-git-bin-"));
+	try {
+		const gitBin = findHostBinary("git");
+		if (gitBin) {
+			await runGit(["init", "-b", "main"], { cwd: dir });
+		}
+		mkdirSync(join(dir, "src", "nested"), { recursive: true });
+		mkdirSync(join(dir, "packages", "ui", "src", "components"), { recursive: true });
+		mkdirSync(join(dir, "packages", "ui", "lib"), { recursive: true });
+
+		const files = [
+			"root.ts",
+			"src/a.ts",
+			"src/b.tsx",
+			"src/file-1.ts",
+			"src/file-12.ts",
+			"src/nested/deep.ts",
+			"src/v1.0+(spec)[a].ts",
+			"packages/ui/src/components/Button.tsx",
+			"packages/ui/lib/Button.tsx",
+		];
+		for (const rel of files) {
+			writeFileSync(join(dir, rel), `needle in ${rel}\n`, "utf8");
+		}
+
+		const expectedByPattern: Array<{ pattern: string; expected: string[] }> = [
+			{
+				pattern: "*.ts",
+				expected: [
+					"root.ts",
+					"src/a.ts",
+					"src/file-1.ts",
+					"src/file-12.ts",
+					"src/nested/deep.ts",
+					"src/v1.0+(spec)[a].ts",
+				],
+			},
+			{
+				pattern: "src/*.ts",
+				expected: ["src/a.ts", "src/file-1.ts", "src/file-12.ts", "src/v1.0+(spec)[a].ts"],
+			},
+			{
+				pattern: "packages/**/src/**/*.tsx",
+				expected: ["packages/ui/src/components/Button.tsx"],
+			},
+			{
+				pattern: "src/file-?.ts",
+				expected: ["src/file-1.ts"],
+			},
+			{
+				pattern: "src/v1.0+(spec)[a].ts",
+				expected: ["src/v1.0+(spec)[a].ts"],
+			},
+			{
+				pattern: "",
+				expected: [...files].sort((a, b) => new Intl.Collator().compare(a, b)),
+			},
+		];
+
+		await withEnvPath("", async () => {
+			for (const { pattern, expected } of expectedByPattern) {
+				const found = await findRepositoryFiles(dir, { pattern, limit: 50 });
+				assert.deepEqual(found.files, expected, `pure-Node find pattern=${JSON.stringify(pattern)}`);
+				assert.equal(found.truncated, false);
+
+				const grepped = await grepRepository(dir, { pattern: "needle", glob: pattern, limit: 50 });
+				assert.equal(grepped.matches, expected.length, `pure-Node grep glob=${JSON.stringify(pattern)}`);
+				assert.deepEqual(
+					grepped.output.split("\n").map((line) => line.split(":")[0]),
+					expected,
+				);
+			}
+		});
+
+		if (gitBin) {
+			symlinkSync(gitBin, join(gitOnlyBin, "git"));
+			await withEnvPath(gitOnlyBin, async () => {
+				for (const { pattern, expected } of expectedByPattern) {
+					const found = await findRepositoryFiles(dir, { pattern, limit: 50 });
+					assert.deepEqual(found.files, expected, `git ls-files find pattern=${JSON.stringify(pattern)}`);
+					assert.equal(found.truncated, false);
+				}
+			});
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(gitOnlyBin, { recursive: true, force: true });
 	}
 });
