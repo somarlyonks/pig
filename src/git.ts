@@ -569,7 +569,7 @@ export async function revertWorkflowChanges(
 		if (!path.startsWith(".github/workflows/")) {
 			continue;
 		}
-		assertSafeCheckoutParents(cwd, path);
+		await assertSafeCheckoutParents(cwd, path);
 		const existsAtHead = await runGit(["cat-file", "-e", `HEAD:${path}`], {
 			cwd,
 			signal,
