@@ -319,8 +319,7 @@ export async function cancelJobsForRepo(
 ): Promise<{ cancelled: number; running: number }> {
 	const inspection = await harness.inspect(BACKGROUND_CONTEXT);
 	const key = repoKey(repo);
-	let cancelled = 0;
-	let running = 0;
+	const targets: Array<{ id: TaskId; wasRunning: boolean }> = [];
 	for (const item of inspection.tasks) {
 		const record = item.record;
 		if (record.kind !== taskName) continue;
@@ -329,12 +328,40 @@ export async function cancelJobsForRepo(
 		if (record.state.status === "terminal" || record.state.status === "completing") {
 			continue;
 		}
-		const wasRunning = record.state.status === "running";
-		const result = await harness.abortTask(record.id, BACKGROUND_CONTEXT);
-		if (result === "marked") {
-			cancelled += 1;
-			if (wasRunning) running += 1;
+		targets.push({
+			id: record.id,
+			wasRunning: record.state.status === "running",
+		});
+	}
+	if (targets.length === 0) {
+		return { cancelled: 0, running: 0 };
+	}
+
+	const results = await Promise.allSettled(
+		targets.map((target) => harness.abortTask(target.id, BACKGROUND_CONTEXT)),
+	);
+	let firstError: unknown;
+	let hasError = false;
+	let cancelled = 0;
+	let running = 0;
+	for (let i = 0; i < results.length; i++) {
+		const settled = results[i];
+		const target = targets[i];
+		if (!settled || !target) continue;
+		if (settled.status === "rejected") {
+			if (!hasError) {
+				firstError = settled.reason;
+				hasError = true;
+			}
+			continue;
 		}
+		if (settled.value === "marked") {
+			cancelled += 1;
+			if (target.wasRunning) running += 1;
+		}
+	}
+	if (hasError) {
+		throw firstError;
 	}
 	return { cancelled, running };
 }

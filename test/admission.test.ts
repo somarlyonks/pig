@@ -552,3 +552,280 @@ test("a plan carrying another spelling still creates one canonical chain", async
 		await app.harness.close(BACKGROUND_CONTEXT);
 	}
 });
+
+function deferred<T = void>(): {
+	promise: Promise<T>;
+	resolve: (value: T | PromiseLike<T>) => void;
+	reject: (reason?: unknown) => void;
+} {
+	let resolve!: (value: T | PromiseLike<T>) => void;
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
+function makeJobInput(repo: string, idempotencyKey: string): JobTaskInput {
+	const createdAt = Date.now();
+	return {
+		repo,
+		installationId: 42,
+		idempotencyKey,
+		maxAttempts: 1,
+		previousTaskId: null,
+		createdAt,
+		request: {
+			kind: "control",
+			action: "help",
+			message: null,
+			origin: "github",
+			actor: "alice",
+			receivedAt: createdAt,
+			source: { type: "issue", number: 7, title: null },
+			trigger: {
+				commentId: 1001,
+				commentBody: "@pig help",
+				commentAuthor: "alice",
+				reviewComment: null,
+			},
+		},
+	};
+}
+
+test("cancelJobsForRepo aborts running jobs concurrently and counts active targets accurately", async () => {
+	const startedIds = new Set<TaskId>();
+	const abortedIds: TaskId[] = [];
+	let teardownsFinished = 0;
+	const allStarted = deferred();
+	const allTargetsAborted = deferred();
+	const releaseTeardown = deferred();
+	const expectedRunningIds = new Set<TaskId>();
+	const targetRunningIds = new Set<TaskId>();
+
+	const ConcurrentProbe = defineTask<JobTaskInput, { phase: "run" }, { summary: string }>({
+		name: "concurrent.job",
+		version: 1,
+		initial: () => ({ phase: "run" }),
+		phases: {
+			run: async (task, runtime, context) => {
+				if (task.input.idempotencyKey === "terminal-job") {
+					await runtime.commit(
+						() => ({
+							status: "terminal",
+							outcome: { status: "completed", result: { summary: "done" } },
+						}),
+						context,
+					);
+					return;
+				}
+				if (task.input.idempotencyKey.startsWith("waiting-")) {
+					await runtime.commit(
+						() => ({ status: "sleeping", checkpoint: { phase: "run" }, until: Date.now() + 60_000 }),
+						context,
+					);
+					return;
+				}
+				startedIds.add(task.id);
+				if (expectedRunningIds.size > 0 && [...expectedRunningIds].every((id) => startedIds.has(id))) {
+					allStarted.resolve();
+				}
+				const signal = context.abortSignal;
+				await new Promise<void>((resolve) => {
+					if (signal?.aborted) {
+						resolve();
+						return;
+					}
+					signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				abortedIds.push(task.id);
+				if (
+					targetRunningIds.size > 0 &&
+					[...targetRunningIds].every((id) => abortedIds.includes(id))
+				) {
+					allTargetsAborted.resolve();
+				}
+				await releaseTeardown.promise;
+				teardownsFinished += 1;
+			},
+		},
+		abort: async (_task, runtime, context) =>
+			runtime.commit(
+				() => ({ status: "terminal", outcome: { status: "aborted" } }),
+				context,
+			),
+	});
+
+	const registry = createRegistry();
+	registry.install({ name: "concurrent", tasks: [ConcurrentProbe] });
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{ models: createModels(), registry },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		const createJob = (repo: string, key: string) =>
+			harness.commit(
+				(tx) =>
+					tx.createTask(ConcurrentProbe, makeJobInput(repo, key), {
+						ownership: { kind: "conversation" },
+						conversationId: root.id,
+					}),
+				BACKGROUND_CONTEXT,
+			);
+
+		const terminalId = await createJob("acme/app", "terminal-job");
+		await harness.waitForTask(terminalId, BACKGROUND_CONTEXT);
+
+		const running1 = await createJob("acme/app", "running-1");
+		const running2 = await createJob("acme/app", "running-2");
+		const running3 = await createJob("acme/app", "running-3");
+		const excludedId = await createJob("acme/app", "excluded-running");
+		const otherRepoId = await createJob("acme/other", "other-repo-running");
+		for (const id of [running1, running2, running3]) {
+			targetRunningIds.add(id);
+			expectedRunningIds.add(id);
+		}
+		expectedRunningIds.add(excludedId);
+		expectedRunningIds.add(otherRepoId);
+		if ([...expectedRunningIds].every((id) => startedIds.has(id))) {
+			allStarted.resolve();
+		}
+		await allStarted.promise;
+
+		const waiting1 = await createJob("acme/app", "waiting-1");
+		const waiting2 = await createJob("acme/app", "waiting-2");
+		for (const id of [waiting1, waiting2]) {
+			for (let attempt = 0; attempt < 50; attempt += 1) {
+				const record = await harness.getTask(id, BACKGROUND_CONTEXT);
+				if (record?.state.status === "sleeping") break;
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			}
+		}
+
+		const cancelPromise = cancelJobsForRepo(harness, "concurrent.job", "acme/app", excludedId);
+
+		// If aborts were awaited serially, job 2 and job 3 would never receive abort
+		// signals while job 1 is blocked on releaseTeardown.
+		let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				allTargetsAborted.promise,
+				new Promise<never>((_, reject) => {
+					timeoutHandle = setTimeout(() => {
+						reject(
+							new Error(
+								`expected all 3 running jobs to receive abort signals concurrently before first teardown finished (received ${abortedIds.length})`,
+							),
+						);
+					}, 1_000);
+				}),
+			]);
+		} finally {
+			if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+		}
+
+		assert.equal(teardownsFinished, 0);
+		assert.deepEqual(
+			[...abortedIds].sort((a, b) => a - b),
+			[running1, running2, running3].sort((a, b) => a - b),
+		);
+
+		releaseTeardown.resolve();
+		const counts = await cancelPromise;
+		assert.deepEqual(counts, { cancelled: 5, running: 3 });
+
+		// Excluded and other-repo jobs must not have been signalled.
+		assert.ok(!abortedIds.includes(excludedId));
+		assert.ok(!abortedIds.includes(otherRepoId));
+		assert.equal((await harness.getTask(excludedId, BACKGROUND_CONTEXT))?.state.status, "running");
+		assert.equal((await harness.getTask(otherRepoId, BACKGROUND_CONTEXT))?.state.status, "running");
+	} finally {
+		releaseTeardown.resolve();
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("cancelJobsForRepo returns zero counts on empty match and waits for settled aborts before rethrowing", async () => {
+	const app = await setup();
+	try {
+		const empty = await cancelJobsForRepo(app.harness, "probe.job", "acme/none", 0 as TaskId);
+		assert.deepEqual(empty, { cancelled: 0, running: 0 });
+
+		const firstId = await app.harness.commit(
+			(tx) =>
+				tx.createTask(Probe, makeJobInput("acme/app", "err-1"), {
+					ownership: { kind: "conversation" },
+					conversationId: app.rootId as never,
+				}),
+			BACKGROUND_CONTEXT,
+		);
+		const secondId = await app.harness.commit(
+			(tx) =>
+				tx.createTask(Probe, makeJobInput("acme/app", "err-2"), {
+					ownership: { kind: "conversation" },
+					conversationId: app.rootId as never,
+				}),
+			BACKGROUND_CONTEXT,
+		);
+
+		const releaseSecond = deferred();
+		let secondSettled = false;
+		const boom = new Error("abort failed");
+		const fakeHarness = {
+			inspect: async () => ({
+				tasks: [
+					{
+						record: {
+							id: firstId,
+							kind: "probe.job",
+							input: makeJobInput("acme/app", "err-1"),
+							state: { status: "pending" },
+						},
+					},
+					{
+						record: {
+							id: secondId,
+							kind: "probe.job",
+							input: makeJobInput("acme/app", "err-2"),
+							state: { status: "running" },
+						},
+					},
+				],
+			}),
+			abortTask: async (id: TaskId) => {
+				if (id === firstId) {
+					throw boom;
+				}
+				await releaseSecond.promise;
+				secondSettled = true;
+				return "marked" as const;
+			},
+		} as unknown as Harness;
+
+		let settledEarly = false;
+		const cancelPromise = cancelJobsForRepo(fakeHarness, "probe.job", "acme/app", 0 as TaskId).then(
+			() => {
+				settledEarly = true;
+			},
+			(error) => {
+				settledEarly = true;
+				throw error;
+			},
+		);
+
+		for (let i = 0; i < 5; i += 1) {
+			await Promise.resolve();
+		}
+		assert.equal(settledEarly, false);
+		assert.equal(secondSettled, false);
+
+		releaseSecond.resolve();
+		await assert.rejects(cancelPromise, (error) => error === boom);
+		assert.equal(secondSettled, true);
+	} finally {
+		await app.harness.close(BACKGROUND_CONTEXT);
+	}
+});
