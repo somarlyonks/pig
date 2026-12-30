@@ -1,5 +1,8 @@
+import { readBoundedRequestBody } from "../bounded-body.ts";
 import { parseModelGateway } from "../durable/model-gateway.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
+
+const MAX_MODEL_PROXY_BODY_BYTES = 20 * 1024 * 1024;
 
 export interface ModelProxyEnv {
 	PIG_RUNNER_TOKEN?: string | undefined;
@@ -208,10 +211,19 @@ export async function handleRunnerModelProxy(
 	const upstreamUrl = `${target.baseUrl}/${normalizedSubpath}${url.search}`;
 	const headers = buildForwardHeaders(request, target);
 	const hasBody = request.method !== "GET" && request.method !== "HEAD" && request.body !== null;
-	const init: RequestInit & { duplex?: "half" } = {
+	let bodyBuffer: ArrayBuffer | undefined;
+	if (hasBody) {
+		const bodyResult = await readBoundedRequestBody(request, MAX_MODEL_PROXY_BODY_BYTES);
+		if (!bodyResult.ok) {
+			return Response.json({ error: "payload too large" }, { status: 413 });
+		}
+		bodyBuffer = bodyResult.buffer;
+		headers.set("content-length", String(bodyBuffer.byteLength));
+	}
+	const init: RequestInit = {
 		method: request.method,
 		headers,
-		...(hasBody ? { body: request.body, duplex: "half" } : {}),
+		...(bodyBuffer !== undefined ? { body: bodyBuffer } : {}),
 	};
 
 	const upstream = await fetchImpl(upstreamUrl, init);
