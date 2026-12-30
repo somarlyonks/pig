@@ -72,6 +72,7 @@ import {
 export { isPathInsideCheckout } from "../checkout-path.ts";
 import {
 	checkoutFromMirror,
+	DiffTooLargeError,
 	diffRange,
 	diffScoped,
 	headCommit,
@@ -349,7 +350,9 @@ function createGitDiffTool(): ReturnType<typeof defineTool> {
 					return { output: [{ type: "text" as const, text: "(no diff)" }] };
 				}
 				const footer = result.truncated
-					? `\n…(truncated; showing ${result.returnedLines} of ${result.totalLines} lines. Pass offset/limit or a narrower path.)`
+					? result.totalLines !== undefined
+						? `\n…(truncated; showing ${result.returnedLines} of ${result.totalLines} lines. Pass offset/limit or a narrower path.)`
+						: `\n…(truncated; showing ${result.returnedLines} lines. Pass offset/limit or a narrower path.)`
 					: "";
 				return { output: [{ type: "text" as const, text: `${result.output}${footer}` }] };
 			} catch (error) {
@@ -1185,24 +1188,30 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 
 			await removeCheckoutPath(repoDir, ".pig/review.json");
 
-			const diffText = await diffRange({
-				cwd: mirrorDir,
-				base: brief.baseSha,
-				head: brief.headSha,
-				signal: control.controller.signal,
-			});
+			let diffText: string;
+			try {
+				diffText = await diffRange({
+					cwd: mirrorDir,
+					base: brief.baseSha,
+					head: brief.headSha,
+					maxBytes: MAX_DIFF_PARSE_BYTES,
+					signal: control.controller.signal,
+				});
+			} catch (error) {
+				if (error instanceof DiffTooLargeError) {
+					return {
+						...reviewBriefResult(brief.briefId),
+						diffTooLarge: true,
+					};
+				}
+				throw error;
+			}
 			if (!diffText.trim()) {
 				return {
 					...reviewBriefResult(brief.briefId),
 					status: "failed",
 					error: "Local git diff was empty for this pull request.",
 					retryable: true,
-				};
-			}
-			if (Buffer.byteLength(diffText, "utf8") > MAX_DIFF_PARSE_BYTES) {
-				return {
-					...reviewBriefResult(brief.briefId),
-					diffTooLarge: true,
 				};
 			}
 
