@@ -1,6 +1,7 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { access, lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { delimiter, join, relative, resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { isSafeRepositoryPath } from "./diff.ts";
 import { errorMessage } from "./error-text.ts";
@@ -15,6 +16,8 @@ const MAX_OUTPUT_BYTES = 48 * 1024;
 const MAX_FALLBACK_FILE_BYTES = 512 * 1024;
 const MAX_LINE_CHARS = 500;
 const SEARCH_TIMEOUT_MS = 15_000;
+const RG_STDERR_MAX_BYTES = 4 * 1024;
+const RG_SIGKILL_GRACE_MS = 500;
 const FS_BATCH_CONCURRENCY = 32;
 const GREP_READ_CONCURRENCY = 8;
 const PATH_COLLATOR = new Intl.Collator();
@@ -203,12 +206,16 @@ function clampLimit(raw: number | undefined, fallback: number): number {
 	return Math.max(1, Math.min(MAX_RESULTS_LIMIT, Math.trunc(raw)));
 }
 
+function truncateOutputLine(raw: string): string {
+	return raw.length > MAX_LINE_CHARS ? `${raw.slice(0, MAX_LINE_CHARS)}…` : raw;
+}
+
 function capOutputLines(lines: string[], limit: number): { output: string; count: number; truncated: boolean } {
 	const kept: string[] = [];
 	let bytes = 0;
 	let truncated = lines.length > limit;
 	for (const raw of lines.slice(0, limit)) {
-		const line = raw.length > MAX_LINE_CHARS ? `${raw.slice(0, MAX_LINE_CHARS)}…` : raw;
+		const line = truncateOutputLine(raw);
 		const lineBytes = Buffer.byteLength(line, "utf8") + 1;
 		if (bytes + lineBytes > MAX_OUTPUT_BYTES) {
 			truncated = true;
@@ -218,6 +225,187 @@ function capOutputLines(lines: string[], limit: number): { output: string; count
 		bytes += lineBytes;
 	}
 	return { output: kept.join("\n"), count: kept.length, truncated };
+}
+
+type RipgrepStreamOutcome =
+	| { kind: "ok"; result: GrepResult }
+	| { kind: "error"; message: string }
+	| { kind: "fallback" };
+
+function runRipgrepStream(
+	rg: string,
+	args: string[],
+	cwd: string,
+	limit: number,
+	timeoutMs = SEARCH_TIMEOUT_MS,
+): Promise<RipgrepStreamOutcome> {
+	return new Promise((resolveOutcome) => {
+		const child = spawn(rg, args, {
+			cwd,
+			env: buildShellEnvironment(),
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		const decoder = new StringDecoder("utf8");
+		const kept: string[] = [];
+		let outputBytes = 0;
+		let truncated = false;
+		let pendingLine = "";
+		let stoppedEarly = false;
+		let timedOut = false;
+		let settled = false;
+
+		const stderrChunks: Buffer[] = [];
+		let stderrBytes = 0;
+
+		let timeoutTimer: NodeJS.Timeout | undefined;
+		let killTimer: NodeJS.Timeout | undefined;
+
+		const clearTimers = () => {
+			if (timeoutTimer) {
+				clearTimeout(timeoutTimer);
+				timeoutTimer = undefined;
+			}
+			if (killTimer) {
+				clearTimeout(killTimer);
+				killTimer = undefined;
+			}
+		};
+
+		const settle = (outcome: RipgrepStreamOutcome) => {
+			if (settled) return;
+			settled = true;
+			clearTimers();
+			resolveOutcome(outcome);
+		};
+
+		const terminateChild = () => {
+			if (child.exitCode !== null || child.signalCode !== null) return;
+			try {
+				child.kill("SIGTERM");
+			} catch {
+				// Process may have already exited.
+			}
+			if (!killTimer) {
+				killTimer = setTimeout(() => {
+					if (child.exitCode === null && child.signalCode === null) {
+						try {
+							child.kill("SIGKILL");
+						} catch {
+							// Process may have already exited.
+						}
+					}
+				}, RG_SIGKILL_GRACE_MS);
+				killTimer.unref();
+			}
+		};
+
+		const stopEarly = () => {
+			if (stoppedEarly) return;
+			stoppedEarly = true;
+			truncated = true;
+			if (timeoutTimer) {
+				clearTimeout(timeoutTimer);
+				timeoutTimer = undefined;
+			}
+			child.stdout.destroy();
+			terminateChild();
+		};
+
+		const processLine = (raw: string) => {
+			if (stoppedEarly || raw === "") return;
+			if (kept.length >= limit) {
+				stopEarly();
+				return;
+			}
+			const line = truncateOutputLine(raw);
+			const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+			if (outputBytes + lineBytes > MAX_OUTPUT_BYTES) {
+				stopEarly();
+				return;
+			}
+			kept.push(line);
+			outputBytes += lineBytes;
+		};
+
+		timeoutTimer = setTimeout(() => {
+			if (stoppedEarly || settled) return;
+			timedOut = true;
+			child.stdout.destroy();
+			terminateChild();
+		}, timeoutMs);
+		timeoutTimer.unref();
+
+		child.stdout.on("error", () => {});
+		child.stderr.on("error", () => {});
+
+		child.stdout.on("data", (chunk: Buffer) => {
+			if (stoppedEarly || timedOut) return;
+			pendingLine += decoder.write(chunk);
+			let start = 0;
+			while (!stoppedEarly) {
+				const nl = pendingLine.indexOf("\n", start);
+				if (nl === -1) break;
+				const raw =
+					nl > start && pendingLine[nl - 1] === "\r"
+						? pendingLine.slice(start, nl - 1)
+						: pendingLine.slice(start, nl);
+				start = nl + 1;
+				processLine(raw);
+			}
+			pendingLine = stoppedEarly ? "" : pendingLine.slice(start);
+		});
+
+		child.stderr.on("data", (chunk: Buffer) => {
+			if (stderrBytes >= RG_STDERR_MAX_BYTES) return;
+			const remaining = RG_STDERR_MAX_BYTES - stderrBytes;
+			const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+			stderrChunks.push(slice);
+			stderrBytes += slice.length;
+		});
+
+		child.on("error", () => {
+			settle({ kind: "fallback" });
+		});
+
+		child.on("close", (code) => {
+			if (stoppedEarly) {
+				settle({
+					kind: "ok",
+					result: { output: kept.join("\n"), matches: kept.length, truncated: true },
+				});
+				return;
+			}
+			if (timedOut) {
+				settle({ kind: "fallback" });
+				return;
+			}
+			if (code === 0) {
+				pendingLine += decoder.end();
+				if (pendingLine !== "") {
+					const raw = pendingLine.endsWith("\r") ? pendingLine.slice(0, -1) : pendingLine;
+					processLine(raw);
+					pendingLine = "";
+				}
+				settle({
+					kind: "ok",
+					result: { output: kept.join("\n"), matches: kept.length, truncated },
+				});
+				return;
+			}
+			if (code === 1) {
+				settle({ kind: "ok", result: { output: "", matches: 0, truncated: false } });
+				return;
+			}
+			// Exit code 2 means invalid regex or search error; surface cleanly.
+			const stderrText = Buffer.concat(stderrChunks, stderrBytes).toString("utf8").trim();
+			if (code === 2 && stderrText !== "") {
+				settle({ kind: "error", message: stderrText.slice(0, 500) });
+				return;
+			}
+			settle({ kind: "fallback" });
+		});
+	});
 }
 
 /**
@@ -240,35 +428,15 @@ export async function grepRepository(repoDir: string, options: GrepOptions): Pro
 			"--color=never",
 			"--glob=!.git/**",
 			"--max-filesize=512K",
-			`--max-count=${limit}`,
+			`--max-count=${limit + 1}`,
 		];
 		if (options.ignoreCase) args.push("--ignore-case");
 		if (options.literal) args.push("--fixed-strings");
 		if (options.glob) args.push("--glob", options.glob);
 		args.push("--", pattern, relative(rootReal, target) || ".");
-		try {
-			const { stdout } = await execFileAsync(rg, args, {
-				cwd: rootReal,
-				env: buildShellEnvironment(),
-				timeout: SEARCH_TIMEOUT_MS,
-				maxBuffer: 2 * 1024 * 1024,
-			});
-			const lines = stdout
-				.split(/\r?\n/)
-				.filter((line) => line !== "");
-			const capped = capOutputLines(lines, limit);
-			return { output: capped.output, matches: capped.count, truncated: capped.truncated };
-		} catch (error) {
-			const exitCode = (error as { code?: unknown }).code;
-			if (exitCode === 1) {
-				return { output: "", matches: 0, truncated: false };
-			}
-			// Exit code 2 means invalid regex or search error; surface cleanly.
-			const stderr = (error as { stderr?: unknown }).stderr;
-			if (exitCode === 2 && typeof stderr === "string" && stderr.trim() !== "") {
-				throw new Error(stderr.trim().slice(0, 500));
-			}
-		}
+		const outcome = await runRipgrepStream(rg, args, rootReal, limit);
+		if (outcome.kind === "ok") return outcome.result;
+		if (outcome.kind === "error") throw new Error(outcome.message);
 	}
 
 	// Pure-Node fallback when `rg` is not installed.
