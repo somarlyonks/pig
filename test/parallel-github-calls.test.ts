@@ -19,6 +19,8 @@ import type { GitHubClients } from "../src/github/app.ts";
 import { RepoConfigLoader } from "../src/github/repo-config.ts";
 import { defaultRepoConfig } from "../src/repo-config.ts";
 import { createJobTask, type JobTaskInput, type JobTaskResult } from "../src/durable/job-task.ts";
+import { LocalBriefRunner } from "../src/durable/local-brief.ts";
+import type { JobWorkspace } from "../src/durable/workspace.ts";
 import { WorkTools, ReviewTools } from "../src/durable/tools.ts";
 import type { BriefRunner, ReviewPreparationInput } from "../src/jobs/brief.ts";
 import type { CodingJobContext } from "../src/jobs/context.ts";
@@ -1212,4 +1214,810 @@ test("simulated latency: manual review job overlaps permission check and changed
 		savedRoundTrips >= 2,
 		`Expected at least 2 fewer serial round trips on manual review, got ${savedRoundTrips} (${tracker.totalCalls} calls across ${tracker.serialWaves} waves)`,
 	);
+});
+
+function makeChangedFilesPage(page: number, count: number) {
+	return Array.from({ length: count }, (_, idx) => ({
+		filename: `src/file-${(page - 1) * 100 + idx + 1}.ts`,
+		status: "modified",
+		additions: 1,
+		deletions: 0,
+	}));
+}
+
+function makeLocalBriefRunnerForTest(options: {
+	octokit: Octokit;
+	workspace: JobWorkspace;
+}): LocalBriefRunner {
+	const faux = fauxProvider({ models: [{ id: "faux-local" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const model = models.getModel(faux.provider.id, "faux-local")!;
+	return new LocalBriefRunner({
+		logger: silentLogger(),
+		harness: {} as never,
+		octokit: options.octokit,
+		repoInfo: {
+			owner: "acme",
+			name: "app",
+			fullName: "acme/app",
+			defaultBranch: "main",
+			archived: false,
+		},
+		jobId: "job-local-parallel",
+		taskId: 1 as never,
+		attempt: 1,
+		model,
+		thinking: null,
+		instructions: { work: "Work", review: "Review" },
+		toolExtensions: { work: {} as never, review: {} as never },
+		workspace: options.workspace,
+		context: {} as never,
+		remoteUrl: "https://github.com/acme/app.git",
+		getGitToken: async () => "",
+		addEvent: async () => {},
+		recordCacheMetrics: async () => {},
+	});
+}
+
+const SAMPLE_DIFF = [
+	"diff --git a/src/app.ts b/src/app.ts",
+	"index 1111111..2222222 100644",
+	"--- a/src/app.ts",
+	"+++ b/src/app.ts",
+	"@@ -1,2 +1,3 @@",
+	" export const a = 1;",
+	"-export const oldVal = 2;",
+	"+export const newVal = 2;",
+	"+export const extraVal = 3;",
+	"",
+].join("\n");
+
+const SAMPLE_PREP_INPUT: ReviewPreparationInput = {
+	prNumber: 5,
+	baseRef: "main",
+	baseSha: "base-sha",
+	headRef: "feature",
+	headSha: "head-sha-1234567890",
+	title: "Add feature",
+	body: "PR body",
+	author: "alice",
+	focus: null,
+	inlineContext: null,
+	maxFiles: 300,
+};
+
+test("runReviewJob overlaps findExistingReview with pulls.listFiles and brief.getGitToken in remote mode", async () => {
+	const barrier = createBarrier(3);
+	let reactionCreatedAfterReviews = false;
+	let listReviewsResolved = false;
+
+	const octokit = {
+		pulls: {
+			get: async () => ({
+				data: {
+					number: 5,
+					title: "Add feature",
+					body: "PR body",
+					state: "open",
+					merged: false,
+					draft: false,
+					changed_files: 1,
+					user: { login: "alice" },
+					head: { sha: "head-sha-1234567890", ref: "feature" },
+					base: { ref: "main", sha: "base-sha" },
+				},
+			}),
+			listReviews: async () => {
+				await barrier.arrive("pulls.listReviews");
+				listReviewsResolved = true;
+				return { data: [] };
+			},
+			listFiles: async () => {
+				await barrier.arrive("pulls.listFiles");
+				return {
+					data: [{ filename: "src/app.ts", status: "modified", additions: 3, deletions: 1 }],
+				};
+			},
+			createReview: async () => ({
+				data: { html_url: "https://github.com/acme/app/pull/5#review" },
+			}),
+		},
+		reactions: {
+			createForIssue: async () => {
+				reactionCreatedAfterReviews = listReviewsResolved;
+				return { data: { id: 77 } };
+			},
+			deleteForIssue: async () => ({ data: {} }),
+		},
+	} as unknown as Octokit;
+
+	const brief: BriefRunner = {
+		remoteUrl: "https://github.com/acme/app.git",
+		model: TEST_MODEL_SPEC,
+		reviewInstructions: "review",
+		workInstructions: "work",
+		reviewDiff: "git-diff-tool",
+		getGitToken: async () => {
+			await barrier.arrive("brief.getGitToken");
+			return "git-tok";
+		},
+		cancelBrief: async () => {},
+		runWorkBrief: async () => {
+			throw new Error("not used");
+		},
+		runReviewBrief: async (reviewBrief) => ({
+			...reviewBriefResult(reviewBrief.briefId),
+			finalText: "LGTM",
+			review: { summary: "LGTM", verdict: "approve", findings: [] },
+			diffIndex: { files: [], additions: 0, deletions: 0, truncated: false },
+		}),
+	};
+
+	const context = makeCodingContext({
+		octokit,
+		request: autoReviewRequest(),
+		brief,
+	});
+	await runReviewJob(context);
+	assert.deepEqual(
+		new Set(barrier.arrived),
+		new Set(["pulls.listReviews", "pulls.listFiles", "brief.getGitToken"]),
+	);
+	assert.equal(reactionCreatedAfterReviews, true);
+});
+
+test("fetchChangedFiles runs multi-page pulls.listFiles concurrently when changed_files is set and avoids extra empty pages on exact 100-file multiples", async () => {
+	// 1. 250 files -> 3 concurrent pages in page order.
+	{
+		const barrier = createBarrier(3);
+		const requestedPages: number[] = [];
+		let capturedFilenames: string[] = [];
+
+		const octokit = {
+			pulls: {
+				get: async () => ({
+					data: {
+						number: 5,
+						title: "Large PR",
+						body: "Body",
+						state: "open",
+						merged: false,
+						draft: false,
+						changed_files: 250,
+						user: { login: "alice" },
+						head: { sha: "head-sha-1234567890", ref: "feature" },
+						base: { ref: "main", sha: "base-sha" },
+					},
+				}),
+				listReviews: async () => ({ data: [] }),
+				listFiles: async ({ page }: { page: number }) => {
+					requestedPages.push(page);
+					await barrier.arrive(`page-${page}`);
+					return { data: makeChangedFilesPage(page, page === 3 ? 50 : 100) };
+				},
+				createReview: async () => ({
+					data: { html_url: "https://github.com/acme/app/pull/5#review" },
+				}),
+			},
+		} as unknown as Octokit;
+
+		const brief: BriefRunner = {
+			remoteUrl: "https://github.com/acme/app.git",
+			model: TEST_MODEL_SPEC,
+			reviewInstructions: "review",
+			workInstructions: "work",
+			reviewDiff: "git-diff-tool",
+			getGitToken: async () => "tok",
+			cancelBrief: async () => {},
+			runWorkBrief: async () => {
+				throw new Error("not used");
+			},
+			runReviewBrief: async (reviewBrief) => {
+				capturedFilenames = reviewBrief.changedFiles.map((file) => file.filename);
+				return {
+					...reviewBriefResult(reviewBrief.briefId),
+					finalText: "LGTM",
+					review: { summary: "LGTM", verdict: "approve", findings: [] },
+					diffIndex: { files: [], additions: 0, deletions: 0, truncated: false },
+				};
+			},
+		};
+
+		await runReviewJob(makeCodingContext({ octokit, request: manualReviewRequest(), brief }));
+		assert.deepEqual(new Set(barrier.arrived), new Set(["page-1", "page-2", "page-3"]));
+		assert.deepEqual(requestedPages.sort((a, b) => a - b), [1, 2, 3]);
+		assert.equal(capturedFilenames.length, 250);
+		assert.equal(capturedFilenames[0], "src/file-1.ts");
+		assert.equal(capturedFilenames[100], "src/file-101.ts");
+		assert.equal(capturedFilenames[249], "src/file-250.ts");
+	}
+
+	// 2. Exact 100-file PR -> 1 page fetch; 0-file PR -> 0 page fetches.
+	for (const expectedCount of [100, 0]) {
+		const requestedPages: number[] = [];
+		let capturedCount = -1;
+
+		const octokit = {
+			pulls: {
+				get: async () => ({
+					data: {
+						number: 5,
+						title: `PR with ${expectedCount} files`,
+						body: "Body",
+						state: "open",
+						merged: false,
+						draft: false,
+						changed_files: expectedCount,
+						user: { login: "alice" },
+						head: { sha: "head-sha-1234567890", ref: "feature" },
+						base: { ref: "main", sha: "base-sha" },
+					},
+				}),
+				listReviews: async () => ({ data: [] }),
+				listFiles: async ({ page }: { page: number }) => {
+					requestedPages.push(page);
+					return { data: makeChangedFilesPage(page, expectedCount) };
+				},
+				createReview: async () => ({
+					data: { html_url: "https://github.com/acme/app/pull/5#review" },
+				}),
+			},
+		} as unknown as Octokit;
+
+		const brief: BriefRunner = {
+			remoteUrl: "https://github.com/acme/app.git",
+			model: TEST_MODEL_SPEC,
+			reviewInstructions: "review",
+			workInstructions: "work",
+			reviewDiff: "git-diff-tool",
+			getGitToken: async () => "tok",
+			cancelBrief: async () => {},
+			runWorkBrief: async () => {
+				throw new Error("not used");
+			},
+			runReviewBrief: async (reviewBrief) => {
+				capturedCount = reviewBrief.changedFiles.length;
+				return {
+					...reviewBriefResult(reviewBrief.briefId),
+					finalText: "LGTM",
+					review: { summary: "LGTM", verdict: "approve", findings: [] },
+					diffIndex: { files: [], additions: 0, deletions: 0, truncated: false },
+				};
+			},
+		};
+
+		await runReviewJob(makeCodingContext({ octokit, request: manualReviewRequest(), brief }));
+		assert.deepEqual(requestedPages, expectedCount === 0 ? [] : [1]);
+		assert.equal(capturedCount, expectedCount);
+	}
+});
+
+test("fetchChangedFiles falls back to sequential pagination when changed_files is omitted", async () => {
+	let inFlight = 0;
+	let maxConcurrent = 0;
+	const requestedPages: number[] = [];
+	let capturedCount = 0;
+
+	const octokit = {
+		pulls: {
+			get: async () => ({
+				data: {
+					number: 5,
+					title: "Omitted changed_files",
+					body: "Body",
+					state: "open",
+					merged: false,
+					draft: false,
+					user: { login: "alice" },
+					head: { sha: "head-sha-1234567890", ref: "feature" },
+					base: { ref: "main", sha: "base-sha" },
+				},
+			}),
+			listReviews: async () => ({ data: [] }),
+			listFiles: async ({ page }: { page: number }) => {
+				inFlight += 1;
+				maxConcurrent = Math.max(maxConcurrent, inFlight);
+				requestedPages.push(page);
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				inFlight -= 1;
+				return { data: makeChangedFilesPage(page, page === 1 ? 100 : 25) };
+			},
+			createReview: async () => ({
+				data: { html_url: "https://github.com/acme/app/pull/5#review" },
+			}),
+		},
+	} as unknown as Octokit;
+
+	const brief: BriefRunner = {
+		remoteUrl: "https://github.com/acme/app.git",
+		model: TEST_MODEL_SPEC,
+		reviewInstructions: "review",
+		workInstructions: "work",
+		reviewDiff: "git-diff-tool",
+		getGitToken: async () => "tok",
+		cancelBrief: async () => {},
+		runWorkBrief: async () => {
+			throw new Error("not used");
+		},
+		runReviewBrief: async (reviewBrief) => {
+			capturedCount = reviewBrief.changedFiles.length;
+			return {
+				...reviewBriefResult(reviewBrief.briefId),
+				finalText: "LGTM",
+				review: { summary: "LGTM", verdict: "approve", findings: [] },
+				diffIndex: { files: [], additions: 0, deletions: 0, truncated: false },
+			};
+		},
+	};
+
+	await runReviewJob(makeCodingContext({ octokit, request: manualReviewRequest(), brief }));
+	assert.equal(maxConcurrent, 1);
+	assert.deepEqual(requestedPages, [1, 2]);
+	assert.equal(capturedCount, 125);
+});
+
+test("runReviewJob suppresses unhandled rejections, eyes reactions, and prepareReview when findExistingReview finds a duplicate or throws", async () => {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		// 1. Remote mode duplicate: speculative listFiles and getGitToken reject, no eyes reaction, no unhandled rejection.
+		{
+			let reactionCreated = false;
+			const octokit = {
+				pulls: {
+					get: async () => ({
+						data: {
+							number: 5,
+							title: "Duplicate PR",
+							body: "Body",
+							state: "open",
+							merged: false,
+							draft: false,
+							changed_files: 1,
+							user: { login: "alice" },
+							head: { sha: "head-sha-1234567890", ref: "feature" },
+							base: { ref: "main", sha: "base-sha" },
+						},
+					}),
+					listReviews: async () => {
+						await new Promise((resolve) => setTimeout(resolve, 10));
+						return {
+							data: [
+								{
+									user: { login: "pig[bot]" },
+									commit_id: "head-sha-1234567890",
+									state: "COMMENTED",
+									html_url: "https://github.com/acme/app/pull/5#review-1",
+								},
+							],
+						};
+					},
+					listFiles: async () => {
+						throw new Error("speculative listFiles error");
+					},
+				},
+				reactions: {
+					createForIssue: async () => {
+						reactionCreated = true;
+						return { data: { id: 1 } };
+					},
+					deleteForIssue: async () => ({ data: {} }),
+				},
+			} as unknown as Octokit;
+
+			const brief: BriefRunner = {
+				remoteUrl: "https://github.com/acme/app.git",
+				model: TEST_MODEL_SPEC,
+				reviewInstructions: "review",
+				workInstructions: "work",
+				reviewDiff: "git-diff-tool",
+				getGitToken: async () => {
+					throw new Error("speculative getGitToken error");
+				},
+				cancelBrief: async () => {},
+				runWorkBrief: async () => {
+					throw new Error("not used");
+				},
+				runReviewBrief: async () => {
+					throw new Error("must not run brief on duplicate");
+				},
+			};
+
+			const outcome = await runReviewJob(
+				makeCodingContext({ octokit, request: autoReviewRequest(), brief }),
+			);
+			assert.equal(outcome.result?.duplicate, true);
+			assert.equal(reactionCreated, false);
+		}
+
+		// 2. Local mode duplicate: prepareReview must not run, speculative getGitToken rejection is swallowed.
+		{
+			let prepareCalled = false;
+			let reactionCreated = false;
+			const octokit = {
+				pulls: {
+					get: async () => ({
+						data: {
+							number: 5,
+							title: "Duplicate local PR",
+							body: "Body",
+							state: "open",
+							merged: false,
+							draft: false,
+							changed_files: 1,
+							user: { login: "alice" },
+							head: { sha: "head-sha-1234567890", ref: "feature" },
+							base: { ref: "main", sha: "base-sha" },
+						},
+					}),
+					listReviews: async () => ({
+						data: [
+							{
+								user: { login: "pig[bot]" },
+								commit_id: "head-sha-1234567890",
+								state: "APPROVED",
+								html_url: "https://github.com/acme/app/pull/5#review-2",
+							},
+						],
+					}),
+				},
+				reactions: {
+					createForIssue: async () => {
+						reactionCreated = true;
+						return { data: { id: 1 } };
+					},
+					deleteForIssue: async () => ({ data: {} }),
+				},
+			} as unknown as Octokit;
+
+			const brief: BriefRunner = {
+				remoteUrl: "https://github.com/acme/app.git",
+				model: TEST_MODEL_SPEC,
+				reviewInstructions: "review",
+				workInstructions: "work",
+				reviewDiff: "checkout-file",
+				getGitToken: async () => {
+					throw new Error("speculative local token error");
+				},
+				prepareReview: async () => {
+					prepareCalled = true;
+					return { status: "ready", diffTruncated: false };
+				},
+				cancelBrief: async () => {},
+				runWorkBrief: async () => {
+					throw new Error("not used");
+				},
+				runReviewBrief: async () => {
+					throw new Error("must not run brief on duplicate");
+				},
+			};
+
+			const outcome = await runReviewJob(
+				makeCodingContext({ octokit, request: autoReviewRequest(), brief }),
+			);
+			assert.equal(outcome.result?.duplicate, true);
+			assert.equal(prepareCalled, false);
+			assert.equal(reactionCreated, false);
+		}
+
+		// 3. findExistingReview rejects while speculative calls also reject -> no unhandled rejections.
+		{
+			const octokit = {
+				pulls: {
+					get: async () => ({
+						data: {
+							number: 5,
+							title: "Failing listReviews",
+							body: "Body",
+							state: "open",
+							merged: false,
+							draft: false,
+							changed_files: 1,
+							user: { login: "alice" },
+							head: { sha: "head-sha-1234567890", ref: "feature" },
+							base: { ref: "main", sha: "base-sha" },
+						},
+					}),
+					listReviews: async () => {
+						await new Promise((resolve) => setTimeout(resolve, 10));
+						throw new Error("listReviews boom");
+					},
+					listFiles: async () => {
+						throw new Error("speculative listFiles boom");
+					},
+				},
+			} as unknown as Octokit;
+
+			const brief: BriefRunner = {
+				remoteUrl: "https://github.com/acme/app.git",
+				model: TEST_MODEL_SPEC,
+				reviewInstructions: "review",
+				workInstructions: "work",
+				reviewDiff: "git-diff-tool",
+				getGitToken: async () => {
+					throw new Error("speculative token boom");
+				},
+				cancelBrief: async () => {},
+				runWorkBrief: async () => {
+					throw new Error("not used");
+				},
+				runReviewBrief: async () => {
+					throw new Error("not used");
+				},
+			};
+
+			await assert.rejects(
+				() => runReviewJob(makeCodingContext({ octokit, request: autoReviewRequest(), brief })),
+				/listReviews boom/,
+			);
+		}
+
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+});
+
+test("LocalBriefRunner.prepareReview overlaps fetchPullRequestDiff with workspace.prepareCheckout", async () => {
+	const barrier = createBarrier(2);
+	const written = new Map<string, string>();
+	const workspace = {
+		prepareCheckout: async () => {
+			await barrier.arrive("workspace.prepareCheckout");
+			return { repoDir: "/tmp/fake-repo", baseSha: "base-sha" };
+		},
+		removePath: async () => {},
+		writeFile: async (path: string, content: string) => {
+			written.set(path, content);
+		},
+		readTextFile: async (path: string) => written.get(path) ?? null,
+	} as unknown as JobWorkspace;
+
+	const octokit = {
+		request: async () => {
+			await barrier.arrive("fetchPullRequestDiff");
+			return { data: SAMPLE_DIFF };
+		},
+	} as unknown as Octokit;
+
+	const runner = makeLocalBriefRunnerForTest({ octokit, workspace });
+	const prep = await runner.prepareReview(SAMPLE_PREP_INPUT);
+
+	assert.deepEqual(
+		new Set(barrier.arrived),
+		new Set(["fetchPullRequestDiff", "workspace.prepareCheckout"]),
+	);
+	assert.equal(prep.status, "ready");
+	assert.equal(prep.changedFiles?.length, 1);
+	assert.ok(written.has(".pig/context/pr.diff"));
+	assert.ok(written.has(".pig/context/pr.json"));
+});
+
+test("LocalBriefRunner.prepareReview handles diff errors, diff_too_large, and checkout errors cleanly after both settle", async () => {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		// 1. Diff fetch rejects while checkout settles later (and even rejects): rethrows diff error after checkout settles.
+		{
+			let checkoutSettled = false;
+			let wroteFiles = false;
+			const workspace = {
+				prepareCheckout: async () => {
+					await new Promise((resolve) => setTimeout(resolve, 15));
+					checkoutSettled = true;
+					throw new Error("checkout secondary error");
+				},
+				removePath: async () => {},
+				writeFile: async () => {
+					wroteFiles = true;
+				},
+			} as unknown as JobWorkspace;
+
+			const octokit = {
+				request: async () => {
+					throw new Error("diff fetch boom");
+				},
+			} as unknown as Octokit;
+
+			const runner = makeLocalBriefRunnerForTest({ octokit, workspace });
+			await assert.rejects(() => runner.prepareReview(SAMPLE_PREP_INPUT), /diff fetch boom/);
+			assert.equal(checkoutSettled, true);
+			assert.equal(wroteFiles, false);
+		}
+
+		// 2. Oversized diff (> 5 MiB): waits for checkout to settle, returns diff_too_large, writes no context files.
+		{
+			let checkoutSettled = false;
+			let wroteFiles = false;
+			const workspace = {
+				prepareCheckout: async () => {
+					await new Promise((resolve) => setTimeout(resolve, 15));
+					checkoutSettled = true;
+					return { repoDir: "/tmp/fake-repo", baseSha: "base-sha" };
+				},
+				removePath: async () => {},
+				writeFile: async () => {
+					wroteFiles = true;
+				},
+			} as unknown as JobWorkspace;
+
+			const oversizedDiff = "a".repeat(5 * 1024 * 1024 + 1);
+			const octokit = {
+				request: async () => ({ data: oversizedDiff }),
+			} as unknown as Octokit;
+
+			const runner = makeLocalBriefRunnerForTest({ octokit, workspace });
+			const prep = await runner.prepareReview(SAMPLE_PREP_INPUT);
+			assert.deepEqual(prep, { status: "diff_too_large" });
+			assert.equal(checkoutSettled, true);
+			assert.equal(wroteFiles, false);
+		}
+
+		// 3. Diff succeeds, checkout fails: rethrows checkout error.
+		{
+			const workspace = {
+				prepareCheckout: async () => {
+					throw new Error("git checkout failed");
+				},
+				removePath: async () => {},
+				writeFile: async () => {},
+			} as unknown as JobWorkspace;
+
+			const octokit = {
+				request: async () => ({ data: SAMPLE_DIFF }),
+			} as unknown as Octokit;
+
+			const runner = makeLocalBriefRunnerForTest({ octokit, workspace });
+			await assert.rejects(() => runner.prepareReview(SAMPLE_PREP_INPUT), /git checkout failed/);
+		}
+
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+});
+
+test("simulated waves: remote review setup uses 2 waves for 10-file and 100-file PRs, 3 waves for 250-file/150-review PR, and 1 wave in local prepareReview", async () => {
+	// Helper for remote runReviewJob pre-brief wave measurement.
+	async function measureRemoteReviewWaves(options: {
+		changedFiles: number;
+		reviewCount: number;
+	}) {
+		const tracker = createWaveTracker(15);
+		const listFilePages: number[] = [];
+		const octokit = {
+			pulls: {
+				get: () =>
+					tracker.run("pulls.get", () => ({
+						data: {
+							number: 5,
+							title: "PR",
+							body: "Body",
+							state: "open",
+							merged: false,
+							draft: false,
+							changed_files: options.changedFiles,
+							user: { login: "alice" },
+							head: { sha: "head-sha-1234567890", ref: "feature" },
+							base: { ref: "main", sha: "base-sha" },
+						},
+					})),
+				listReviews: ({ page }: { page: number }) =>
+					tracker.run(`pulls.listReviews:p${page}`, () => {
+						const remaining = Math.max(0, options.reviewCount - (page - 1) * 100);
+						const count = Math.min(100, remaining);
+						return {
+							data: Array.from({ length: count }, (_, idx) => ({
+								user: { login: "reviewer" },
+								commit_id: `other-sha-${idx}`,
+								state: "COMMENTED",
+								html_url: "https://github.com/acme/app/pull/5#review",
+							})),
+						};
+					}),
+				listFiles: ({ page }: { page: number }) =>
+					tracker.run(`pulls.listFiles:p${page}`, () => {
+						listFilePages.push(page);
+						const remaining = Math.max(0, options.changedFiles - (page - 1) * 100);
+						return { data: makeChangedFilesPage(page, Math.min(100, remaining)) };
+					}),
+				createReview: async () => ({
+					data: { html_url: "https://github.com/acme/app/pull/5#review" },
+				}),
+			},
+		} as unknown as Octokit;
+
+		let preBriefWaves = 0;
+		let preBriefMaxConcurrent = 0;
+		const brief: BriefRunner = {
+			remoteUrl: "https://github.com/acme/app.git",
+			model: TEST_MODEL_SPEC,
+			reviewInstructions: "review",
+			workInstructions: "work",
+			reviewDiff: "git-diff-tool",
+			getGitToken: () => tracker.run("brief.getGitToken", () => "git-tok"),
+			cancelBrief: async () => {},
+			runWorkBrief: async () => {
+				throw new Error("not used");
+			},
+			runReviewBrief: async (reviewBrief) => {
+				preBriefWaves = tracker.serialWaves;
+				preBriefMaxConcurrent = tracker.maxConcurrent;
+				return {
+					...reviewBriefResult(reviewBrief.briefId),
+					finalText: "LGTM",
+					review: { summary: "LGTM", verdict: "approve", findings: [] },
+					diffIndex: { files: [], additions: 0, deletions: 0, truncated: false },
+				};
+			},
+		};
+
+		await runReviewJob(makeCodingContext({ octokit, request: manualReviewRequest(), brief }));
+		return { preBriefWaves, preBriefMaxConcurrent, listFilePages };
+	}
+
+	// 1. 10-file PR: 2 waves (pulls.get -> listReviews + listFiles + getGitToken).
+	const small = await measureRemoteReviewWaves({ changedFiles: 10, reviewCount: 0 });
+	assert.equal(
+		small.preBriefWaves,
+		2,
+		`Expected 2 pre-brief waves for 10-file PR, got ${small.preBriefWaves}`,
+	);
+	assert.ok(small.preBriefMaxConcurrent >= 3);
+
+	// 2. 100-file PR: 2 waves and exactly 1 listFiles call (no empty page 2).
+	const exact100 = await measureRemoteReviewWaves({ changedFiles: 100, reviewCount: 0 });
+	assert.equal(
+		exact100.preBriefWaves,
+		2,
+		`Expected 2 pre-brief waves for 100-file PR, got ${exact100.preBriefWaves}`,
+	);
+	assert.deepEqual(exact100.listFilePages, [1]);
+
+	// 3. 250-file & 150-review PR: at most 3 waves (vs 6 sequentially):
+	// pulls.get -> (listReviews p1 + listFiles p1..p3 + getGitToken) -> listReviews p2.
+	const large = await measureRemoteReviewWaves({ changedFiles: 250, reviewCount: 150 });
+	assert.ok(
+		large.preBriefWaves <= 3,
+		`Expected at most 3 pre-brief waves for 250-file/150-review PR, got ${large.preBriefWaves}`,
+	);
+	assert.deepEqual(large.listFilePages.sort((a, b) => a - b), [1, 2, 3]);
+	assert.ok(
+		large.preBriefMaxConcurrent >= 5,
+		`Expected at least 5 concurrent calls (listReviews p1 + 3 listFiles pages + getGitToken), got ${large.preBriefMaxConcurrent}`,
+	);
+
+	// 4. LocalBriefRunner.prepareReview: 1 wave (diff download + prepareCheckout overlap).
+	const localTracker = createWaveTracker(15);
+	const workspace = {
+		prepareCheckout: () =>
+			localTracker.run("workspace.prepareCheckout", () => ({
+				repoDir: "/tmp/fake-repo",
+				baseSha: "base-sha",
+			})),
+		removePath: async () => {},
+		writeFile: async () => {},
+	} as unknown as JobWorkspace;
+	const localOctokit = {
+		request: () => localTracker.run("fetchPullRequestDiff", () => ({ data: SAMPLE_DIFF })),
+	} as unknown as Octokit;
+
+	const runner = makeLocalBriefRunnerForTest({ octokit: localOctokit, workspace });
+	const prep = await runner.prepareReview(SAMPLE_PREP_INPUT);
+	assert.equal(prep.status, "ready");
+	assert.equal(
+		localTracker.serialWaves,
+		1,
+		`Expected 1 wave for LocalBriefRunner.prepareReview, got ${localTracker.serialWaves}`,
+	);
+	assert.equal(localTracker.maxConcurrent, 2);
 });
