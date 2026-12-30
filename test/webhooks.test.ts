@@ -311,6 +311,68 @@ test("ignores automatic reviews for authors outside the allowlist", () => {
 	);
 });
 
+test("allows automatic PR reviews only for external bots explicitly listed in allowedActors, while blocking bot comments and own PRs", () => {
+	const stitchPr = pullRequestPayload({ login: "google-labs-stitch[bot]", type: "Bot" });
+	const otherBotPr = pullRequestPayload({ login: "dependabot[bot]", type: "Bot" });
+	const ownBotPr = pullRequestPayload({ login: "pig[bot]", type: "Bot" });
+
+	// Empty allowlist never admits bot-authored PRs (including `[bot]` logins without user.type).
+	assert.deepEqual(
+		planWebhook("pull_request", stitchPr, "pig", Date.now(), []),
+		{ kind: "ignore", reason: "bot author" },
+	);
+	const stitchWithoutType = pullRequestPayload({ login: "google-labs-stitch[bot]", type: "" });
+	assert.deepEqual(
+		planWebhook("pull_request", stitchWithoutType, "pig", Date.now(), []),
+		{ kind: "ignore", reason: "bot author" },
+	);
+
+	// Non-listed bot is ignored even when allowlist is configured.
+	assert.deepEqual(
+		planWebhook("pull_request", otherBotPr, "pig", Date.now(), [
+			"alice",
+			"google-labs-stitch[bot]",
+		]),
+		{ kind: "ignore", reason: "bot author" },
+	);
+
+	// Explicitly listed external bot triggers automatic review (case-insensitive).
+	const admitted = admission(
+		planWebhook("pull_request", stitchPr, "pig", Date.now(), [
+			"alice",
+			"Google-Labs-Stitch[bot]",
+		]),
+	);
+	assert.equal(admitted.jobKind, "review");
+	assert.equal(admitted.request.kind, "review");
+	if (admitted.request.kind === "review") {
+		assert.equal(admitted.request.auto, true);
+		assert.equal(admitted.request.actor, "google-labs-stitch[bot]");
+	}
+
+	// PiG's own PR is always ignored even if explicitly listed.
+	assert.deepEqual(
+		planWebhook("pull_request", ownBotPr, "pig", Date.now(), ["alice", "pig[bot]"]),
+		{ kind: "ignore", reason: "own pull request" },
+	);
+
+	// Comments from an allowlisted external bot are still ignored to prevent bot command loops.
+	assert.deepEqual(
+		planWebhook(
+			"issue_comment",
+			issueCommentPayload({
+				login: "google-labs-stitch[bot]",
+				type: "Bot",
+				body: "@pig fix the tests",
+			}),
+			"pig",
+			Date.now(),
+			["alice", "google-labs-stitch[bot]"],
+		),
+		{ kind: "ignore", reason: "bot author" },
+	);
+});
+
 test("admits a repository under its canonical key whatever the payload spells", () => {
 	// A webhook carries GitHub's canonical `full_name`, but the same repository can
 	// also be claimed by a console or a runner with a different spelling; one

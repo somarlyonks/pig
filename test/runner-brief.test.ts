@@ -172,9 +172,12 @@ test("Worker model proxy authenticates runner token, blocks traversal, injects g
 	);
 	assert.equal(missingProvider.status, 404);
 
-	// Valid gateway proxy strips runner token + cf-* headers, deduplicates /v1, injects upstream key, streams body.
+	// Valid gateway proxy strips runner token + cf-* headers, deduplicates /v1, injects upstream key,
+	// and buffers the request body with an explicit Content-Length.
+	const requestBody = JSON.stringify({ model: "deepseek-v4", messages: [] });
 	let capturedUrl = "";
 	let capturedHeaders = new Headers();
+	let capturedBody: RequestInit["body"] | undefined;
 	const proxied = await handleRunnerModelProxy(
 		new Request("https://pig.example/api/runner/model-proxy/gateway/v1/chat/completions?stream=1", {
 			method: "POST",
@@ -184,13 +187,14 @@ test("Worker model proxy authenticates runner token, blocks traversal, injects g
 				"accept-encoding": "gzip, deflate",
 				"cf-connecting-ip": "1.2.3.4",
 			},
-			body: JSON.stringify({ model: "deepseek-v4", messages: [] }),
+			body: requestBody,
 		}),
 		env,
 		new URL("https://pig.example/api/runner/model-proxy/gateway/v1/chat/completions?stream=1"),
 		async (input, init) => {
 			capturedUrl = String(input);
 			capturedHeaders = new Headers(init?.headers);
+			capturedBody = init?.body;
 			return new Response("data: {\"ok\":true}\n\n", {
 				status: 200,
 				headers: {
@@ -209,7 +213,25 @@ test("Worker model proxy authenticates runner token, blocks traversal, injects g
 	assert.equal(capturedHeaders.get("authorization"), "Bearer upstream-gateway-secret");
 	assert.equal(capturedHeaders.get("accept-encoding"), null);
 	assert.equal(capturedHeaders.get("cf-connecting-ip"), null);
+	assert.equal(capturedHeaders.get("content-length"), String(Buffer.byteLength(requestBody)));
+	assert.ok(capturedBody instanceof ArrayBuffer);
+	assert.equal(new TextDecoder().decode(capturedBody), requestBody);
 	assert.equal(await proxied.text(), "data: {\"ok\":true}\n\n");
+
+	// Oversized request body is rejected with 413 before forwarding upstream.
+	const oversized = await handleRunnerModelProxy(
+		new Request("https://pig.example/api/runner/model-proxy/gateway/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-length": String(25 * 1024 * 1024),
+			},
+			body: "{}",
+		}),
+		env,
+		new URL("https://pig.example/api/runner/model-proxy/gateway/v1/chat/completions"),
+	);
+	assert.equal(oversized.status, 413);
 
 	// Anthropic x-api-key auth forwarding + case-insensitive Bearer + trailing slash support.
 	let anthropicKey = "";

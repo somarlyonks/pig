@@ -118,22 +118,22 @@ export PIG_MODEL=gateway/ark/deepseek-v4.1-flash
 
 The gateway registers as provider `gateway`, so each model is selectable as `gateway/<model id>`. A model entry is a bare id string or an object whose `id` is the name the endpoint serves.
 
-`alias` names a `<provider>/<model>` entry in Pi's catalog whose specification this model inherits: name, reasoning support, thinking levels, input modalities, cost, context window, and output limit. Use it for a model the endpoint reports under a different name than Pi knows it by. Explicit entry fields win over the alias, and both win over the fallbacks (128k context, 16k output, no cost, text-only, no reasoning).
+`alias` names a `<provider>/<model>` entry in Pi's catalog whose specification this model inherits: name, reasoning support, thinking levels, input modalities, cost, context window, and output limit. Use it for a model the endpoint reports under a different name than Pi knows it by. Explicit entry fields (`name`, `reasoning`, `input`, `cost`, `contextWindow`, `maxTokens`, `compat`, `thinkingLevelMap`) win over the alias, and both win over the fallbacks (128k context, 16k output, no cost, text-only, no reasoning).
 
-Only a catalog entry that speaks OpenAI chat completions contributes request-level details (`compat` and thinking-level mapping); an alias to an Anthropic, Google, or Bedrock catalog entry contributes its metadata but never its wire protocol, because the request leaves as OpenAI chat completions. That is why a reasoning model behind the endpoint needs `reasoning: true` or an alias to a model Pi knows.
+Only a catalog entry that speaks OpenAI chat completions contributes request-level details (`compat` and `thinkingLevelMap`); an alias to an Anthropic, Google, or Bedrock catalog entry contributes its metadata but never its wire protocol, because the request leaves as OpenAI chat completions. That is why a reasoning model behind the endpoint needs `reasoning: true` (or explicit `compat`/`thinkingLevelMap`) or an alias to a model Pi knows.
 
 The declared list is authoritative: PiG never asks the endpoint for its model list, so a model missing from `models` is not selectable. A malformed declaration fails startup with the offending field. The `apiKey` stays in the process that calls models; it never reaches agent shells or the runner.
 
-On the Cloudflare host the endpoint must be reachable from Cloudflare, so a tailnet-only gateway is not enough — publish it over HTTPS first. `scripts/deploy-model-gateway.sh` does the switch:
+On the Cloudflare host the endpoint must be reachable from Cloudflare, so a tailnet-only gateway is not enough — publish it over HTTPS first. Use a local gitignored `.model-gateway.json` with `npm run cf:gateway` (`scripts/deploy-model-gateway.sh`):
 
 ```bash
-PIG_MODEL_GATEWAY_BASE_URL=https://gateway.example/v1 \
-PIG_MODEL_GATEWAY_API_KEY=... \
-PIG_MODEL=gateway/deepseek/deepseek-flash \
-scripts/deploy-model-gateway.sh --dry-run    # then drop --dry-run to apply
+cp .model-gateway.example.json .model-gateway.json
+# Edit .model-gateway.json with your baseUrl, apiKey, and models
+npm run cf:gateway -- --dry-run    # validate only, touch nothing
+npm run cf:gateway                 # hydrate aliases, update secret + PIG_MODEL, and deploy
 ```
 
-It probes `GET <base>/models` and the declared ids, validates the declaration with PiG's own parser, uploads `PIG_MODEL_GATEWAY` as a secret, sets the `PIG_MODEL` var in `wrangler.jsonc`, and deploys. `PIG_MODEL_GATEWAY_MODELS` declares several ids as a JSON array; `PIG_MODEL_GATEWAY_API_KEY_FILE` reads the key from a file; `--no-probe` skips the reachability check for a gateway without a model list; `--rollback` restores a direct provider model.
+It probes `GET <base>/models` and the declared ids, hydrates `alias` metadata so catalog-free Cloudflare Workers receive full model metadata and OpenAI `compat`/`thinkingLevelMap` settings, validates the declaration with PiG's own parser, uploads `PIG_MODEL_GATEWAY` as a secret, updates `PIG_MODEL` in `wrangler.jsonc`, and deploys. Useful flags: `--file PATH` for an alternate config file; `--secret-only` to update `PIG_MODEL_GATEWAY` without redeploying when `PIG_MODEL` is unchanged; `--no-probe` for gateways without a `/models` endpoint; `--rollback` to restore a direct provider model. The older `PIG_MODEL_GATEWAY_BASE_URL` / `PIG_MODEL_GATEWAY_API_KEY` / `PIG_MODEL_GATEWAY_MODELS` env-var flow also still works.
 
 > **One process owns one storage file.** `pi-durable` has no cross-process locking. Run one PiG instance per `PIG_DATABASE_PATH`; put it behind a supervisor or container restart policy. Do not share the SQLite file over a network filesystem.
 

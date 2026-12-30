@@ -286,6 +286,12 @@ function unbundledProviderMessage(
 			if (matched) {
 				return `Could not find model "${spec}". Provider "${matched.providerId}" is not bundled in this Cloudflare Worker profile (${matched.envKey} is set). Enable "${matched.subpath}" in CLOUDFLARE_DIRECT_PROVIDERS or configure PIG_MODEL_GATEWAY.`;
 			}
+			if (target.getProvider(requestedProvider)) {
+				return null;
+			}
+		}
+		if (available.length > 0) {
+			return null;
 		}
 		return `Could not find model "${spec}". ${formatUnbundledHints(hints)}`;
 	}
