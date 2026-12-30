@@ -1048,6 +1048,8 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 	addLocalExclude(resolvedDir);
 }
 
+const DEFAULT_DIFF_RANGE_MAX_BYTES = 32 * 1024 * 1024;
+
 export async function diffRange(options: {
 	cwd: string;
 	base: string;
@@ -1058,6 +1060,7 @@ export async function diffRange(options: {
 }): Promise<string> {
 	assertSafeGitRef(options.base);
 	assertSafeGitRef(options.head);
+	const maxBytes = options.maxBytes ?? DEFAULT_DIFF_RANGE_MAX_BYTES;
 
 	const runDiff = async (
 		args: string[],
@@ -1072,8 +1075,8 @@ export async function diffRange(options: {
 			allowFailure,
 			onStdoutChunk: (chunk) => {
 				totalBytes += chunk.length;
-				if (options.maxBytes !== undefined && totalBytes > options.maxBytes) {
-					throw new DiffTooLargeError(options.maxBytes, totalBytes);
+				if (totalBytes > maxBytes) {
+					throw new DiffTooLargeError(maxBytes, totalBytes);
 				}
 				chunks.push(chunk);
 			},

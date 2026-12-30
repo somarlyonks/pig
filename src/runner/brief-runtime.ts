@@ -352,7 +352,7 @@ function createGitDiffTool(): ReturnType<typeof defineTool> {
 				const footer = result.truncated
 					? result.totalLines !== undefined
 						? `\n…(truncated; showing ${result.returnedLines} of ${result.totalLines} lines. Pass offset/limit or a narrower path.)`
-						: `\n…(truncated; showing ${result.returnedLines} lines (truncated). Pass offset/limit or a narrower path.)`
+						: `\n…(truncated; showing ${result.returnedLines} lines. Pass offset/limit or a narrower path.)`
 					: "";
 				return { output: [{ type: "text" as const, text: `${result.output}${footer}` }] };
 			} catch (error) {

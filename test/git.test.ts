@@ -1540,6 +1540,52 @@ exec '${process.execPath}' '${emitterPath}' "$@"
 		const calls = readFileSync(callLog, "utf8").trim().split("\n").filter(Boolean);
 		assert.equal(calls.length, 1, "expected only the three-dot diff call without two-dot fallback");
 		assert.match(calls[0] ?? "", /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\.\.\.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/);
+
+		// Omitting maxBytes preserves the default 32 MiB safety ceiling.
+		const defaultCapLog = join(rootDir, "default-cap-calls.log");
+		const hugeEmitterPath = join(rootDir, "emit-over-32mib.mjs");
+		writeFileSync(
+			hugeEmitterPath,
+			[
+				`import { appendFileSync } from "node:fs";`,
+				`appendFileSync(${JSON.stringify(defaultCapLog)}, process.argv.slice(2).join(" ") + "\\n");`,
+				`process.stdout.on("error", () => process.exit(0));`,
+				`const chunk = Buffer.alloc(65_536, 0x61);`,
+				`for (let i = 0; i < 600; i++) {`,
+				`  if (!process.stdout.write(chunk)) {`,
+				`    await new Promise((r) => process.stdout.once("drain", r));`,
+				`  }`,
+				`}`,
+			].join("\n"),
+		);
+
+		const defaultMaxBytes = 32 * 1024 * 1024;
+		await withGitShim(
+			() => `#!/bin/sh
+exec '${process.execPath}' '${hugeEmitterPath}' "$@"
+`,
+			async () => {
+				await assert.rejects(
+					() =>
+						diffRange({
+							cwd: rootDir,
+							base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+							head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+						}),
+					(error: unknown) =>
+						error instanceof DiffTooLargeError &&
+						error.maxBytes === defaultMaxBytes &&
+						error.receivedBytes > defaultMaxBytes,
+				);
+			},
+		);
+
+		const defaultCapCalls = readFileSync(defaultCapLog, "utf8").trim().split("\n").filter(Boolean);
+		assert.equal(
+			defaultCapCalls.length,
+			1,
+			"expected only the three-dot diff call when default 32 MiB cap is exceeded",
+		);
 	} finally {
 		rmSync(rootDir, { recursive: true, force: true });
 	}

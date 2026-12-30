@@ -3557,7 +3557,10 @@ test("RunnerBriefRuntime git_diff tool formats early-stopped truncation footer w
 
 		assert.equal(res.kind, "review");
 		assert.equal(res.status, "done");
-		assert.match(capturedToolText, /showing 2 lines \(truncated\)/);
+		assert.match(
+			capturedToolText,
+			/…\(truncated; showing 2 lines\. Pass offset\/limit or a narrower path\.\)/,
+		);
 		assert.doesNotMatch(capturedToolText, /undefined/);
 	} finally {
 		await runtime.close();
