@@ -291,32 +291,93 @@ process.exit(2);
 	}
 });
 
+function hasSystemBinary(name: string): boolean {
+	for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+		if (!dir) continue;
+		if (existsSync(join(dir, name))) return true;
+	}
+	return false;
+}
+
+async function withPath<T>(pathEnv: string, fn: () => Promise<T>): Promise<T> {
+	const previousPath = process.env.PATH;
+	process.env.PATH = pathEnv;
+	try {
+		return await fn();
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+	}
+}
+
 test("grepRepository streams >2 MiB of ripgrep matches without overflowing or leaking .gitignore files", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pig-search-rg-stream-"));
+	const repoDir = join(root, "repo");
+	const shimDir = join(root, "bin");
 	try {
-		await execFileAsync("git", ["init", "-q"], { cwd: root });
-		writeFileSync(join(root, ".gitignore"), "build/\n", "utf8");
-		mkdirSync(join(root, "build"), { recursive: true });
-		mkdirSync(join(root, "src"), { recursive: true });
+		mkdirSync(join(repoDir, "build"), { recursive: true });
+		mkdirSync(join(repoDir, "src"), { recursive: true });
+		mkdirSync(shimDir, { recursive: true });
 
+		writeFileSync(join(repoDir, ".gitignore"), "build/\n", "utf8");
 		// build/ sorts before src/ so a fallback to walkFiles would immediately leak build/leaked.ts.
 		const ignoredLine = `export const matchToken = "ignored-build-${"x".repeat(360)}";\n`;
-		writeFileSync(join(root, "build", "leaked.ts"), ignoredLine.repeat(60), "utf8");
+		writeFileSync(join(repoDir, "build", "leaked.ts"), ignoredLine.repeat(60), "utf8");
 
-		// 130 files * 50 lines * ~420 bytes = ~2.73 MiB (> 2 MiB maxBuffer if buffered).
-		const sourceLine = `export const matchToken = "source-payload-${"a".repeat(360)}";\n`;
-		const sourceBody = sourceLine.repeat(60);
-		for (let i = 0; i < 130; i += 1) {
-			writeFileSync(join(root, "src", `file_${String(i).padStart(3, "0")}.ts`), sourceBody, "utf8");
+		// Deterministic rg shim emitting > 2.7 MiB of stdout so this regression test runs
+		// even on CI runners without ripgrep pre-installed.
+		const rgShim = join(shimDir, "rg");
+		writeFileSync(
+			rgShim,
+			`#!${process.execPath}
+process.stdout.on("error", () => process.exit(0));
+const payload = "a".repeat(360);
+let fileIdx = 0;
+function writeBatch() {
+	while (fileIdx < 130) {
+		let chunk = "";
+		for (let line = 1; line <= 51; line += 1) {
+			chunk += \`src/file_\${String(fileIdx).padStart(3, "0")}.ts:\${line}:export const matchToken = "source-payload-\${payload}";\\n\`;
 		}
+		fileIdx += 1;
+		if (!process.stdout.write(chunk)) {
+			process.stdout.once("drain", writeBatch);
+			return;
+		}
+	}
+	process.stdout.end();
+}
+writeBatch();
+`,
+			"utf8",
+		);
+		chmodSync(rgShim, 0o755);
 
 		const limit = 50;
-		const result = await grepRepository(root, { pattern: "matchToken", limit });
-		assert.equal(result.matches, limit);
-		assert.equal(result.truncated, true);
-		assert.equal(result.output.split("\n").length, limit);
-		assert.ok(!result.output.includes("build/"), "expected .gitignore rules to exclude build/");
-		assert.ok(result.output.includes("src/file_"), "expected matches from src/ files");
+		const shimResult = await withPath(shimDir, () =>
+			grepRepository(repoDir, { pattern: "matchToken", limit }),
+		);
+		assert.equal(shimResult.matches, limit);
+		assert.equal(shimResult.truncated, true);
+		assert.equal(shimResult.output.split("\n").length, limit);
+		assert.ok(!shimResult.output.includes("build/"), "expected .gitignore rules to exclude build/");
+		assert.ok(shimResult.output.includes("src/file_"), "expected matches from src/ files");
+
+		if (hasSystemBinary("rg")) {
+			await execFileAsync("git", ["init", "-q"], { cwd: repoDir });
+			// 130 files * 50 lines * ~420 bytes = ~2.73 MiB (> 2 MiB maxBuffer if buffered).
+			const sourceLine = `export const matchToken = "source-payload-${"a".repeat(360)}";\n`;
+			const sourceBody = sourceLine.repeat(60);
+			for (let i = 0; i < 130; i += 1) {
+				writeFileSync(join(repoDir, "src", `file_${String(i).padStart(3, "0")}.ts`), sourceBody, "utf8");
+			}
+			const realResult = await grepRepository(repoDir, { pattern: "matchToken", limit });
+			assert.equal(realResult.matches, limit);
+			assert.equal(realResult.truncated, true);
+			assert.equal(realResult.output.split("\n").length, limit);
+			assert.ok(!realResult.output.includes("build/"), "expected .gitignore rules to exclude build/");
+			assert.ok(realResult.output.includes("src/file_"), "expected matches from src/ files");
+		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -324,35 +385,74 @@ test("grepRepository streams >2 MiB of ripgrep matches without overflowing or le
 
 test("grepRepository handles ripgrep exit code 1, exit code 2 invalid regex, and MAX_OUTPUT_BYTES truncation", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pig-search-rg-codes-"));
+	const repoDir = join(root, "repo");
+	const shimDir = join(root, "bin");
 	try {
-		await execFileAsync("git", ["init", "-q"], { cwd: root });
-		mkdirSync(join(root, "src"), { recursive: true });
+		mkdirSync(join(repoDir, "src"), { recursive: true });
+		mkdirSync(shimDir, { recursive: true });
+
 		// 150 lines of ~600 chars each: each kept line caps at 500 chars + "…" + newline (~504 bytes),
 		// so 150 lines (~75 KiB) exceeds the 48 KiB MAX_OUTPUT_BYTES cap before hitting limit=200.
 		const longLine = `export const longToken = "${"z".repeat(600)}";\n`;
-		writeFileSync(join(root, "src", "long.ts"), longLine.repeat(150), "utf8");
+		writeFileSync(join(repoDir, "src", "long.ts"), longLine.repeat(150), "utf8");
 
-		// Exit code 1: no matches.
-		const empty = await grepRepository(root, { pattern: "pattern-that-does-not-exist-anywhere" });
-		assert.deepEqual(empty, { output: "", matches: 0, truncated: false });
-
-		// Exit code 2: invalid regex surfaces ripgrep's stderr error cleanly.
-		await assert.rejects(
-			() => grepRepository(root, { pattern: "[unclosed" }),
-			/regex parse error|unclosed character class/i,
+		const rgShim = join(shimDir, "rg");
+		writeFileSync(
+			rgShim,
+			`#!${process.execPath}
+process.stdout.on("error", () => process.exit(0));
+const sepIdx = process.argv.indexOf("--");
+const pattern = sepIdx >= 0 ? process.argv[sepIdx + 1] : "";
+if (pattern === "pattern-that-does-not-exist-anywhere") {
+	process.exit(1);
+}
+if (pattern === "[unclosed") {
+	process.stderr.write("regex parse error:\\n    [unclosed\\n    ^\\nerror: unclosed character class\\n");
+	process.exit(2);
+}
+if (pattern === "longToken") {
+	const payload = "z".repeat(600);
+	for (let i = 1; i <= 150; i += 1) {
+		process.stdout.write(\`src/long.ts:\${i}:export const longToken = "\${payload}";\\n\`);
+	}
+	process.exit(0);
+}
+process.exit(1);
+`,
+			"utf8",
 		);
+		chmodSync(rgShim, 0o755);
 
-		// MAX_OUTPUT_BYTES (48 KiB) & MAX_LINE_CHARS (500) truncation.
-		const capped = await grepRepository(root, { pattern: "longToken", limit: 200 });
-		assert.equal(capped.truncated, true);
-		assert.ok(capped.matches > 0 && capped.matches < 200, `expected byte-capped matches < 200, got ${capped.matches}`);
-		assert.ok(
-			Buffer.byteLength(capped.output, "utf8") <= 48 * 1024,
-			`expected output <= 48 KiB, got ${Buffer.byteLength(capped.output, "utf8")} bytes`,
-		);
-		const firstLine = capped.output.split("\n")[0] ?? "";
-		assert.ok(firstLine.endsWith("…"), "expected long line to be truncated with ellipsis");
-		assert.equal(firstLine.length, 501);
+		const verifyCodesAndTruncation = async () => {
+			// Exit code 1: no matches.
+			const empty = await grepRepository(repoDir, { pattern: "pattern-that-does-not-exist-anywhere" });
+			assert.deepEqual(empty, { output: "", matches: 0, truncated: false });
+
+			// Exit code 2: invalid regex surfaces ripgrep's stderr error cleanly.
+			await assert.rejects(
+				() => grepRepository(repoDir, { pattern: "[unclosed" }),
+				/regex parse error|unclosed character class/i,
+			);
+
+			// MAX_OUTPUT_BYTES (48 KiB) & MAX_LINE_CHARS (500) truncation.
+			const capped = await grepRepository(repoDir, { pattern: "longToken", limit: 200 });
+			assert.equal(capped.truncated, true);
+			assert.ok(capped.matches > 0 && capped.matches < 200, `expected byte-capped matches < 200, got ${capped.matches}`);
+			assert.ok(
+				Buffer.byteLength(capped.output, "utf8") <= 48 * 1024,
+				`expected output <= 48 KiB, got ${Buffer.byteLength(capped.output, "utf8")} bytes`,
+			);
+			const firstLine = capped.output.split("\n")[0] ?? "";
+			assert.ok(firstLine.endsWith("…"), "expected long line to be truncated with ellipsis");
+			assert.equal(firstLine.length, 501);
+		};
+
+		await withPath(shimDir, verifyCodesAndTruncation);
+
+		if (hasSystemBinary("rg")) {
+			await execFileAsync("git", ["init", "-q"], { cwd: repoDir });
+			await verifyCodesAndTruncation();
+		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
