@@ -600,6 +600,7 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 
 	let firstError: unknown;
 	let hasFirstError = false;
+	let internalAbort = false;
 	const recordFailure = (error: unknown): void => {
 		if (!hasFirstError) {
 			hasFirstError = true;
@@ -612,6 +613,7 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 		(value) => ({ status: "fulfilled" as const, value }),
 		(error: unknown) => {
 			if (error instanceof DiffTooLargeError) {
+				internalAbort = true;
 				setupController.abort();
 				return { status: "diff_too_large" as const };
 			}
@@ -623,7 +625,9 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 	const settledCheckout = invokeAsync(() => runCheckout(setupSignal)).then(
 		() => ({ status: "fulfilled" as const }),
 		(error: unknown) => {
-			recordFailure(error);
+			if (!internalAbort) {
+				recordFailure(error);
+			}
 			return { status: "rejected" as const, reason: error };
 		},
 	);
@@ -634,6 +638,9 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 		if (signal.aborted) {
 			return { status: "aborted" };
 		}
+		if (hasFirstError) {
+			throw firstError;
+		}
 		return { status: "diff_too_large" };
 	}
 	if (diffOutcome.status === "rejected") {
@@ -643,19 +650,27 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 
 	const diffText = diffOutcome.value;
 	if (!diffText.trim()) {
+		internalAbort = true;
 		setupController.abort();
 		await settledCheckout;
 		if (signal.aborted) {
 			return { status: "aborted" };
 		}
+		if (hasFirstError) {
+			throw firstError;
+		}
 		return { status: "empty_diff" };
 	}
 
 	if (Buffer.byteLength(diffText, "utf8") > maxDiffBytes) {
+		internalAbort = true;
 		setupController.abort();
 		await settledCheckout;
 		if (signal.aborted) {
 			return { status: "aborted" };
+		}
+		if (hasFirstError) {
+			throw firstError;
 		}
 		return { status: "diff_too_large" };
 	}
@@ -670,7 +685,7 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 	}
 
 	const sandboxPromise: Promise<BriefSandbox | null> = startSandbox
-		? invokeAsync(() => startSandbox(signal)).then((started) => {
+		? invokeAsync(() => startSandbox(setupSignal)).then((started) => {
 				onSandboxStarted?.(started);
 				return started;
 			})
@@ -680,6 +695,7 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 	try {
 		diffIndex = parseDiffFn(diffText);
 	} catch (error) {
+		setupController.abort(error);
 		await sandboxPromise.catch(() => undefined);
 		throw error;
 	}

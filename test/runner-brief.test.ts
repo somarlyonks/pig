@@ -3645,6 +3645,7 @@ test("prepareReviewSetup aborts sibling on branch errors and closes sandbox if p
 	// 3. parseDiff throws while sandboxProvider.start is in flight.
 	{
 		const controller = new AbortController();
+		let sandboxSignal!: AbortSignal;
 		let releaseSandbox!: (sandbox: BriefSandbox) => void;
 		const assigned: BriefSandbox[] = [];
 		const parseError = new Error("parseDiff exploded");
@@ -3661,10 +3662,12 @@ test("prepareReviewSetup aborts sibling on branch errors and closes sandbox if p
 			signal: controller.signal,
 			runDiff: async () => "diff --git a/a.ts b/a.ts\n",
 			runCheckout: async () => {},
-			startSandbox: () =>
-				new Promise<BriefSandbox>((resolve) => {
+			startSandbox: (signal) => {
+				sandboxSignal = signal;
+				return new Promise<BriefSandbox>((resolve) => {
 					releaseSandbox = resolve;
-				}),
+				});
+			},
 			onSandboxStarted: (sandbox) => {
 				assigned.push(sandbox);
 			},
@@ -3686,12 +3689,111 @@ test("prepareReviewSetup aborts sibling on branch errors and closes sandbox if p
 		);
 
 		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(sandboxSignal.aborted, true);
+		assert.equal(sandboxSignal.reason, parseError);
+		assert.equal(controller.signal.aborted, false);
 		assert.equal(settled, false);
 
 		releaseSandbox(startedSandbox);
 		const caught = await outcomePromise;
 		assert.equal(caught, parseError);
 		assert.deepEqual(assigned, [startedSandbox]);
+	}
+});
+
+test("prepareReviewSetup preserves pre-abort CheckoutPathError on empty and oversized diff early-exit paths", async () => {
+	const scenarios: Array<{
+		name: string;
+		runDiff: () => Promise<string>;
+	}> = [
+		{
+			name: "empty_diff",
+			runDiff: async () => {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				return "   \n";
+			},
+		},
+		{
+			name: "oversized_diff_bytes",
+			runDiff: async () => {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				return "x".repeat(64);
+			},
+		},
+		{
+			name: "DiffTooLargeError",
+			runDiff: async () => {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				throw new DiffTooLargeError(32, 64);
+			},
+		},
+	];
+
+	for (const scenario of scenarios) {
+		const controller = new AbortController();
+		const symlinkError = new CheckoutPathError(
+			`Refusing to traverse symbolic link .pig (${scenario.name})`,
+		);
+		let sandboxStartCount = 0;
+
+		await assert.rejects(
+			() =>
+				prepareReviewSetup({
+					signal: controller.signal,
+					maxDiffBytes: 32,
+					runDiff: scenario.runDiff,
+					runCheckout: async () => {
+						throw symlinkError;
+					},
+					startSandbox: async () => {
+						sandboxStartCount += 1;
+						throw new Error("sandbox should not start");
+					},
+				}),
+			(error: unknown) => error === symlinkError,
+			`${scenario.name}: should rethrow pre-abort CheckoutPathError`,
+		);
+		assert.equal(sandboxStartCount, 0);
+		assert.equal(controller.signal.aborted, false);
+	}
+
+	// Post-abort checkout rejections caused by internal early-exit aborts must still return the early-exit status.
+	for (const scenario of [
+		{
+			name: "empty_diff",
+			expectedStatus: "empty_diff" as const,
+			runDiff: async () => "   \n",
+		},
+		{
+			name: "oversized_diff_bytes",
+			expectedStatus: "diff_too_large" as const,
+			runDiff: async () => "x".repeat(64),
+		},
+		{
+			name: "DiffTooLargeError",
+			expectedStatus: "diff_too_large" as const,
+			runDiff: async () => {
+				throw new DiffTooLargeError(32, 64);
+			},
+		},
+	]) {
+		const controller = new AbortController();
+		const result = await prepareReviewSetup({
+			signal: controller.signal,
+			maxDiffBytes: 32,
+			runDiff: scenario.runDiff,
+			runCheckout: (setupSignal) =>
+				new Promise<void>((_resolve, reject) => {
+					const fail = () => reject(new Error("checkout aborted"));
+					if (setupSignal.aborted) {
+						fail();
+						return;
+					}
+					setupSignal.addEventListener("abort", fail, { once: true });
+				}),
+		});
+		assert.equal(result.status, scenario.expectedStatus, `${scenario.name}: post-abort rejection should be ignored`);
+		assert.equal(controller.signal.aborted, false);
 	}
 });
 
