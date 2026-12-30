@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
-import { findRepositoryFiles } from "../src/search.ts";
+import { findRepositoryFiles, grepRepository } from "../src/search.ts";
 import { createFindTool } from "../src/durable/tools.ts";
 
 const execFileAsync = promisify(execFile);
@@ -286,6 +286,147 @@ process.exit(2);
 		const parsed = JSON.parse(stdout) as { files: string[]; truncated: boolean };
 		assert.deepEqual(parsed.files, ["src/env-config.ts"]);
 		assert.equal(parsed.truncated, false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("grepRepository streams >2 MiB of ripgrep matches without overflowing or leaking .gitignore files", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-search-rg-stream-"));
+	try {
+		await execFileAsync("git", ["init", "-q"], { cwd: root });
+		writeFileSync(join(root, ".gitignore"), "build/\n", "utf8");
+		mkdirSync(join(root, "build"), { recursive: true });
+		mkdirSync(join(root, "src"), { recursive: true });
+
+		// build/ sorts before src/ so a fallback to walkFiles would immediately leak build/leaked.ts.
+		const ignoredLine = `export const matchToken = "ignored-build-${"x".repeat(360)}";\n`;
+		writeFileSync(join(root, "build", "leaked.ts"), ignoredLine.repeat(60), "utf8");
+
+		// 130 files * 50 lines * ~420 bytes = ~2.73 MiB (> 2 MiB maxBuffer if buffered).
+		const sourceLine = `export const matchToken = "source-payload-${"a".repeat(360)}";\n`;
+		const sourceBody = sourceLine.repeat(60);
+		for (let i = 0; i < 130; i += 1) {
+			writeFileSync(join(root, "src", `file_${String(i).padStart(3, "0")}.ts`), sourceBody, "utf8");
+		}
+
+		const limit = 50;
+		const result = await grepRepository(root, { pattern: "matchToken", limit });
+		assert.equal(result.matches, limit);
+		assert.equal(result.truncated, true);
+		assert.equal(result.output.split("\n").length, limit);
+		assert.ok(!result.output.includes("build/"), "expected .gitignore rules to exclude build/");
+		assert.ok(result.output.includes("src/file_"), "expected matches from src/ files");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("grepRepository handles ripgrep exit code 1, exit code 2 invalid regex, and MAX_OUTPUT_BYTES truncation", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-search-rg-codes-"));
+	try {
+		await execFileAsync("git", ["init", "-q"], { cwd: root });
+		mkdirSync(join(root, "src"), { recursive: true });
+		// 150 lines of ~600 chars each: each kept line caps at 500 chars + "…" + newline (~504 bytes),
+		// so 150 lines (~75 KiB) exceeds the 48 KiB MAX_OUTPUT_BYTES cap before hitting limit=200.
+		const longLine = `export const longToken = "${"z".repeat(600)}";\n`;
+		writeFileSync(join(root, "src", "long.ts"), longLine.repeat(150), "utf8");
+
+		// Exit code 1: no matches.
+		const empty = await grepRepository(root, { pattern: "pattern-that-does-not-exist-anywhere" });
+		assert.deepEqual(empty, { output: "", matches: 0, truncated: false });
+
+		// Exit code 2: invalid regex surfaces ripgrep's stderr error cleanly.
+		await assert.rejects(
+			() => grepRepository(root, { pattern: "[unclosed" }),
+			/regex parse error|unclosed character class/i,
+		);
+
+		// MAX_OUTPUT_BYTES (48 KiB) & MAX_LINE_CHARS (500) truncation.
+		const capped = await grepRepository(root, { pattern: "longToken", limit: 200 });
+		assert.equal(capped.truncated, true);
+		assert.ok(capped.matches > 0 && capped.matches < 200, `expected byte-capped matches < 200, got ${capped.matches}`);
+		assert.ok(
+			Buffer.byteLength(capped.output, "utf8") <= 48 * 1024,
+			`expected output <= 48 KiB, got ${Buffer.byteLength(capped.output, "utf8")} bytes`,
+		);
+		const firstLine = capped.output.split("\n")[0] ?? "";
+		assert.ok(firstLine.endsWith("…"), "expected long line to be truncated with ellipsis");
+		assert.equal(firstLine.length, 501);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("grepRepository falls back to pure-Node walker on rg ENOENT and decodes split UTF-8 chunks", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-search-rg-edge-"));
+	const repoDir = join(root, "repo");
+	const enoentBin = join(root, "bin-enoent");
+	const utf8Bin = join(root, "bin-utf8");
+	try {
+		mkdirSync(join(repoDir, "src"), { recursive: true });
+		mkdirSync(enoentBin, { recursive: true });
+		mkdirSync(utf8Bin, { recursive: true });
+		writeFileSync(join(repoDir, "src", "alpha.ts"), "export const fallbackNeedle = 42;\n", "utf8");
+
+		// A shim with a nonexistent interpreter passes access() in rgPath() but fails spawn() with ENOENT.
+		const brokenRg = join(enoentBin, "rg");
+		writeFileSync(brokenRg, "#!/nonexistent/pig-missing-interpreter\n", "utf8");
+		chmodSync(brokenRg, 0o755);
+
+		const fallbackScript = `
+			import { grepRepository } from "./src/search.ts";
+			const res = await grepRepository(${JSON.stringify(repoDir)}, { pattern: "fallbackNeedle" });
+			process.stdout.write(JSON.stringify(res));
+		`;
+		const { stdout: fallbackOut } = await execFileAsync(
+			process.execPath,
+			["--input-type=module", "-e", fallbackScript],
+			{
+				cwd: process.cwd(),
+				env: { ...process.env, PATH: enoentBin },
+			},
+		);
+		const fallbackRes = JSON.parse(fallbackOut) as { output: string; matches: number; truncated: boolean };
+		assert.equal(fallbackRes.matches, 1);
+		assert.equal(fallbackRes.truncated, false);
+		assert.equal(fallbackRes.output, "src/alpha.ts:1:export const fallbackNeedle = 42;");
+
+		// A shim that splits a 4-byte UTF-8 character across two stdout chunks and ignores SIGTERM briefly.
+		const utf8Rg = join(utf8Bin, "rg");
+		writeFileSync(
+			utf8Rg,
+			`#!${process.execPath}
+const line1 = Buffer.from("src/alpha.ts:1:emoji=🚀\\n", "utf8");
+const splitAt = line1.indexOf(0xf0) + 2;
+process.stdout.write(line1.subarray(0, splitAt));
+setTimeout(() => {
+	process.stdout.write(line1.subarray(splitAt));
+	process.stdout.write("src/alpha.ts:2:second\\n");
+	process.stdout.write("src/alpha.ts:3:third\\n");
+}, 10);
+`,
+			"utf8",
+		);
+		chmodSync(utf8Rg, 0o755);
+
+		const utf8Script = `
+			import { grepRepository } from "./src/search.ts";
+			const res = await grepRepository(${JSON.stringify(repoDir)}, { pattern: "emoji", limit: 2 });
+			process.stdout.write(JSON.stringify(res));
+		`;
+		const { stdout: utf8Out } = await execFileAsync(
+			process.execPath,
+			["--input-type=module", "-e", utf8Script],
+			{
+				cwd: process.cwd(),
+				env: { ...process.env, PATH: utf8Bin },
+			},
+		);
+		const utf8Res = JSON.parse(utf8Out) as { output: string; matches: number; truncated: boolean };
+		assert.equal(utf8Res.matches, 2);
+		assert.equal(utf8Res.truncated, true);
+		assert.equal(utf8Res.output, "src/alpha.ts:1:emoji=🚀\nsrc/alpha.ts:2:second");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
