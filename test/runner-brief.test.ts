@@ -39,7 +39,7 @@ import {
 } from "../src/durable/runner-brief.ts";
 import type { JobWorkspace } from "../src/durable/workspace.ts";
 import { parseDiff, type DiffIndex } from "../src/diff.ts";
-import { runGit } from "../src/git.ts";
+import { DiffTooLargeError, runGit } from "../src/git.ts";
 import type { CodingJobContext } from "../src/jobs/context.ts";
 import { runReviewJob } from "../src/jobs/handlers/review.ts";
 import { runWorkJob } from "../src/jobs/handlers/work.ts";
@@ -3844,3 +3844,211 @@ test("RunnerBriefRuntime rejects empty and oversized diffs without starting sand
 	}
 });
 
+test("prepareReviewSetup aborts checkout and returns diff_too_large when runDiff throws DiffTooLargeError", async () => {
+	const controller = new AbortController();
+	let checkoutAborted = false;
+	let checkoutSettled = false;
+	let sandboxStarted = false;
+
+	const result = await prepareReviewSetup({
+		signal: controller.signal,
+		runDiff: async () => {
+			throw new DiffTooLargeError(5 * 1024 * 1024, 6 * 1024 * 1024);
+		},
+		runCheckout: (setupSignal) =>
+			new Promise<void>((resolve) => {
+				const finish = () => {
+					checkoutAborted = true;
+					setTimeout(() => {
+						checkoutSettled = true;
+						resolve();
+					}, 10);
+				};
+				if (setupSignal.aborted) {
+					finish();
+					return;
+				}
+				setupSignal.addEventListener("abort", finish, { once: true });
+			}),
+		startSandbox: async () => {
+			sandboxStarted = true;
+			throw new Error("should not start sandbox");
+		},
+	});
+
+	assert.deepEqual(result, { status: "diff_too_large" });
+	assert.equal(checkoutAborted, true);
+	assert.equal(checkoutSettled, true);
+	assert.equal(sandboxStarted, false);
+	assert.equal(controller.signal.aborted, false);
+});
+
+test("RunnerBriefRuntime returns diffTooLarge: true without retryable failure when PR diff exceeds 5 MiB", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-diff-too-large-"));
+	const bare = join(root, "origin.git");
+	const work = join(root, "work");
+	const wsRoot = join(root, "ws");
+	mkdirSync(bare, { recursive: true });
+	mkdirSync(work, { recursive: true });
+
+	await runGit(["init", "--bare", "-q"], { cwd: bare });
+	await runGit(["init", "-q", "-b", "main"], { cwd: work });
+	await runGit(["config", "user.email", "test@example.com"], { cwd: work });
+	await runGit(["config", "user.name", "Test"], { cwd: work });
+	await runGit(["remote", "add", "origin", bare], { cwd: work });
+
+	writeFileSync(join(work, "base.txt"), "initial\n");
+	await runGit(["add", "base.txt"], { cwd: work });
+	await runGit(["commit", "-q", "-m", "base"], { cwd: work });
+	const baseSha = (await runGit(["rev-parse", "HEAD"], { cwd: work })).stdout.trim();
+	await runGit(["push", "-q", "origin", "HEAD:refs/heads/main"], { cwd: work });
+
+	// Create a ~5.5 MiB diff exceeding MAX_DIFF_PARSE_BYTES (5 MiB).
+	const largeLine = `${"x".repeat(99)}\n`;
+	writeFileSync(join(work, "huge.txt"), largeLine.repeat(58_000));
+	await runGit(["add", "huge.txt"], { cwd: work });
+	await runGit(["commit", "-q", "-m", "huge change"], { cwd: work });
+	const headSha = (await runGit(["rev-parse", "HEAD"], { cwd: work })).stdout.trim();
+	await runGit(["push", "-q", "origin", "HEAD:refs/pull/99/head"], { cwd: work });
+
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const fauxModel = models.getModel(faux.provider.id, "faux-1")!;
+	const modelSpec = serializeBriefModel(fauxModel, null);
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+	});
+
+	try {
+		const res = await runtime.runBrief({
+			kind: "review",
+			briefId: "job-large:a1",
+			jobId: "job-large",
+			repo: "acme/app",
+			attempt: 1,
+			remoteUrl: bare,
+			gitToken: "fake-token",
+			prNumber: 99,
+			baseRef: "main",
+			baseSha,
+			headRef: "feat/huge",
+			headSha,
+			title: "Huge PR",
+			body: "Exceeds 5 MiB diff limit",
+			author: "alice",
+			focus: null,
+			inlineContext: null,
+			changedFiles: [{ filename: "huge.txt", status: "added", additions: 58_000, deletions: 0 }],
+			maxFindings: 10,
+			maxTurns: 5,
+			timeoutMs: 30_000,
+			model: modelSpec,
+			instructions: "Review the diff.",
+			prompt: "Review huge PR",
+		});
+
+		assert.equal(res.kind, "review");
+		assert.equal(res.status, "done");
+		assert.equal(res.diffTooLarge, true);
+		assert.equal(res.retryable, false);
+		assert.equal(res.review, null);
+	} finally {
+		await runtime.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("RunnerBriefRuntime git_diff tool formats early-stopped truncation footer without totalLines", async () => {
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-git-diff-footer-"));
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const fauxModel = models.getModel(faux.provider.id, "faux-1")!;
+	const modelSpec = serializeBriefModel(fauxModel, null);
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+	});
+
+	try {
+		let capturedToolText = "";
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("git_diff", { path: "a.ts", offset: 1, limit: 2 }),
+				{ stopReason: "toolUse" },
+			),
+			(context) => {
+				for (const msg of context.messages) {
+					if (msg.role === "toolResult" && msg.toolName === "git_diff") {
+						const textPart = msg.content.find((c) => c.type === "text");
+						if (textPart && textPart.type === "text") {
+							capturedToolText = textPart.text;
+						}
+					}
+				}
+				return fauxAssistantMessage(
+					fauxToolCall("write", {
+						path: ".pig/review.json",
+						content: JSON.stringify({
+							summary: "Checked truncated diff.",
+							verdict: "approve",
+							findings: [],
+						}),
+					}),
+					{ stopReason: "toolUse" },
+				);
+			},
+			fauxAssistantMessage("Done."),
+		]);
+
+		const res = await runtime.runBrief({
+			kind: "review",
+			briefId: "job-footer:a1",
+			jobId: "job-footer",
+			repo: "acme/app",
+			attempt: 1,
+			remoteUrl: repo.bare,
+			gitToken: "fake-token",
+			prNumber: 42,
+			baseRef: "main",
+			baseSha: repo.baseSha,
+			headRef: "feat/two-commits",
+			headSha: repo.commit2Sha,
+			title: "Truncated git_diff footer test",
+			body: "Tests early stop footer",
+			author: "alice",
+			focus: null,
+			inlineContext: null,
+			changedFiles: [{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 }],
+			maxFindings: 10,
+			maxTurns: 10,
+			timeoutMs: 30_000,
+			model: modelSpec,
+			instructions: "Review the diff.",
+			prompt: "Inspect a.ts with limit 2",
+		});
+
+		assert.equal(res.kind, "review");
+		assert.equal(res.status, "done");
+		assert.match(
+			capturedToolText,
+			/…\(truncated; showing 2 lines\. Pass offset\/limit or a narrower path\.\)/,
+		);
+		assert.doesNotMatch(capturedToolText, /undefined/);
+	} finally {
+		await runtime.close();
+		rmSync(wsRoot, { recursive: true, force: true });
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});

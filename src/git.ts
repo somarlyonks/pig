@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	appendFileSync,
@@ -18,6 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { assertSafeCheckoutParents, removeCheckoutPath } from "./checkout-path.ts";
 import { isSafeRepositoryPath } from "./diff.ts";
@@ -31,6 +32,18 @@ export class GitError extends Error {
 		super(message);
 		this.name = "GitError";
 		this.stderr = stderr;
+	}
+}
+
+export class DiffTooLargeError extends Error {
+	readonly maxBytes: number;
+	readonly receivedBytes: number;
+
+	constructor(maxBytes: number, receivedBytes: number) {
+		super(`Git diff exceeded maximum size of ${maxBytes} bytes (read ${receivedBytes} bytes)`);
+		this.name = "DiffTooLargeError";
+		this.maxBytes = maxBytes;
+		this.receivedBytes = receivedBytes;
 	}
 }
 
@@ -88,23 +101,28 @@ function gitEnvironment(auth: GitAuth | undefined): NodeJS.ProcessEnv {
 	return environment;
 }
 
+const GIT_READONLY_FLAGS = [
+	"-c",
+	"core.hooksPath=/dev/null",
+	"-c",
+	"core.fsmonitor=false",
+	"-c",
+	"credential.helper=",
+];
+
+const DEFAULT_GIT_TIMEOUT_MS = 10 * 60 * 1000;
+const MAX_STREAM_STDERR_BYTES = 64 * 1024;
+const SIGKILL_FALLBACK_MS = 1_000;
+
 export async function runGit(args: string[], options: GitRunOptions): Promise<GitResult> {
 	try {
 		const result = await execFileAsync(
 			"git",
-			[
-				"-c",
-				"core.hooksPath=/dev/null",
-				"-c",
-				"core.fsmonitor=false",
-				"-c",
-				"credential.helper=",
-				...args,
-			],
+			[...GIT_READONLY_FLAGS, ...args],
 			{
 				cwd: options.cwd,
 				env: gitEnvironment(options.auth),
-				timeout: options.timeoutMs ?? 10 * 60 * 1000,
+				timeout: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
 				maxBuffer: 32 * 1024 * 1024,
 				...(options.signal ? { signal: options.signal } : {}),
 			},
@@ -132,6 +150,221 @@ export async function runGit(args: string[], options: GitRunOptions): Promise<Gi
 			stderr,
 		);
 	}
+}
+
+interface StreamGitOptions {
+	cwd: string;
+	auth?: GitAuth | undefined;
+	signal?: AbortSignal | undefined;
+	timeoutMs?: number | undefined;
+	allowFailure?: boolean | undefined;
+	onStdoutChunk: (chunk: Buffer, stop: () => void) => void;
+}
+
+interface StreamGitResult {
+	code: number;
+	stderr: string;
+	stoppedEarly: boolean;
+}
+
+async function streamGitStdout(
+	args: string[],
+	options: StreamGitOptions,
+): Promise<StreamGitResult> {
+	if (options.signal?.aborted) {
+		throw abortError(options.signal);
+	}
+
+	const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
+
+	return await new Promise<StreamGitResult>((resolvePromise, rejectPromise) => {
+		const child = spawn("git", [...GIT_READONLY_FLAGS, ...args], {
+			cwd: options.cwd,
+			env: gitEnvironment(options.auth),
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		const stderrChunks: Buffer[] = [];
+		let stderrBytes = 0;
+		let settled = false;
+		let stoppedEarly = false;
+		let timedOut = false;
+		let aborted = false;
+		let callbackError: unknown = undefined;
+		let hasCallbackError = false;
+		let killFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+		let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+		const terminateChild = (): void => {
+			if (!child.stdout.destroyed) {
+				child.stdout.destroy();
+			}
+			if (!child.stderr.destroyed) {
+				child.stderr.destroy();
+			}
+			if (child.exitCode === null && child.signalCode === null) {
+				try {
+					child.kill("SIGTERM");
+				} catch {
+					// Ignore races where the child exited right before kill.
+				}
+				if (killFallbackTimer === null) {
+					killFallbackTimer = setTimeout(() => {
+						if (child.exitCode === null && child.signalCode === null) {
+							try {
+								child.kill("SIGKILL");
+							} catch {
+								// Ignore if already exited.
+							}
+						}
+					}, SIGKILL_FALLBACK_MS);
+					killFallbackTimer.unref();
+				}
+			}
+		};
+
+		const cleanup = (): void => {
+			if (timeoutTimer !== null) {
+				clearTimeout(timeoutTimer);
+				timeoutTimer = null;
+			}
+			if (killFallbackTimer !== null) {
+				clearTimeout(killFallbackTimer);
+				killFallbackTimer = null;
+			}
+			options.signal?.removeEventListener("abort", onAbort);
+		};
+
+		const readStderr = (): string =>
+			stderrChunks.length > 0 ? Buffer.concat(stderrChunks, stderrBytes).toString("utf8") : "";
+
+		const stop = (): void => {
+			if (stoppedEarly) return;
+			stoppedEarly = true;
+			terminateChild();
+		};
+
+		const onAbort = (): void => {
+			if (settled || stoppedEarly || aborted) return;
+			aborted = true;
+			terminateChild();
+		};
+
+		if (options.signal) {
+			options.signal.addEventListener("abort", onAbort, { once: true });
+		}
+
+		if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+			timeoutTimer = setTimeout(() => {
+				if (settled || stoppedEarly || aborted || timedOut) return;
+				timedOut = true;
+				terminateChild();
+			}, timeoutMs);
+			timeoutTimer.unref();
+		}
+
+		child.stdout.on("error", () => {
+			// Expected when destroying stdout during early termination, abort, or timeout.
+		});
+		child.stderr.on("error", () => {
+			// Expected when destroying stderr during early termination, abort, or timeout.
+		});
+
+		child.stdout.on("data", (chunk: Buffer) => {
+			if (stoppedEarly || aborted || timedOut || hasCallbackError) {
+				return;
+			}
+			try {
+				options.onStdoutChunk(chunk, stop);
+			} catch (error) {
+				hasCallbackError = true;
+				callbackError = error;
+				stop();
+			}
+		});
+
+		child.stderr.on("data", (chunk: Buffer) => {
+			if (stoppedEarly || stderrBytes >= MAX_STREAM_STDERR_BYTES) {
+				return;
+			}
+			const remaining = MAX_STREAM_STDERR_BYTES - stderrBytes;
+			const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+			stderrChunks.push(slice);
+			stderrBytes += slice.length;
+		});
+
+		child.on("error", (error) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			if (aborted) {
+				rejectPromise(abortError(options.signal!));
+				return;
+			}
+			if (hasCallbackError) {
+				rejectPromise(callbackError);
+				return;
+			}
+			if (timedOut) {
+				rejectPromise(
+					new GitError(`git ${args[0] ?? "command"} timed out after ${timeoutMs}ms`, readStderr()),
+				);
+				return;
+			}
+			if (stoppedEarly) {
+				resolvePromise({ code: 0, stderr: readStderr(), stoppedEarly: true });
+				return;
+			}
+			const stderr = readStderr();
+			if (options.allowFailure) {
+				resolvePromise({ code: 1, stderr, stoppedEarly: false });
+				return;
+			}
+			const detail = stderr.trim() || error.message || "unknown git failure";
+			rejectPromise(
+				new GitError(`git ${args[0] ?? "command"} failed: ${detail.slice(0, 5000)}`, stderr),
+			);
+		});
+
+		child.on("close", (code, signal) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			const stderr = readStderr();
+			if (aborted) {
+				rejectPromise(abortError(options.signal!));
+				return;
+			}
+			if (hasCallbackError) {
+				rejectPromise(callbackError);
+				return;
+			}
+			if (timedOut) {
+				rejectPromise(
+					new GitError(`git ${args[0] ?? "command"} timed out after ${timeoutMs}ms`, stderr),
+				);
+				return;
+			}
+			if (stoppedEarly) {
+				resolvePromise({ code: 0, stderr, stoppedEarly: true });
+				return;
+			}
+			if (code === 0) {
+				resolvePromise({ code: 0, stderr, stoppedEarly: false });
+				return;
+			}
+			if (options.allowFailure) {
+				resolvePromise({ code: code ?? 1, stderr, stoppedEarly: false });
+				return;
+			}
+			const detail =
+				stderr.trim() ||
+				(signal ? `terminated by signal ${signal}` : `exited with code ${code ?? 1}`);
+			rejectPromise(
+				new GitError(`git ${args[0] ?? "command"} failed: ${detail.slice(0, 5000)}`, stderr),
+			);
+		});
+	});
 }
 
 export async function withGitAskpass<T>(
@@ -815,26 +1048,60 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 	addLocalExclude(resolvedDir);
 }
 
+const DEFAULT_DIFF_RANGE_MAX_BYTES = 32 * 1024 * 1024;
+
 export async function diffRange(options: {
 	cwd: string;
 	base: string;
 	head: string;
-	signal?: AbortSignal;
+	maxBytes?: number | undefined;
+	signal?: AbortSignal | undefined;
+	timeoutMs?: number | undefined;
 }): Promise<string> {
 	assertSafeGitRef(options.base);
 	assertSafeGitRef(options.head);
-	const threeDot = await runGit(
+	const maxBytes = options.maxBytes ?? DEFAULT_DIFF_RANGE_MAX_BYTES;
+
+	const runDiff = async (
+		args: string[],
+		allowFailure: boolean,
+	): Promise<{ code: number; output: string }> => {
+		const chunks: Buffer[] = [];
+		let totalBytes = 0;
+		const res = await streamGitStdout(args, {
+			cwd: options.cwd,
+			signal: options.signal,
+			timeoutMs: options.timeoutMs,
+			allowFailure,
+			onStdoutChunk: (chunk) => {
+				totalBytes += chunk.length;
+				if (totalBytes > maxBytes) {
+					throw new DiffTooLargeError(maxBytes, totalBytes);
+				}
+				chunks.push(chunk);
+			},
+		});
+		if (res.code !== 0) {
+			return { code: res.code, output: "" };
+		}
+		return {
+			code: 0,
+			output: chunks.length > 0 ? Buffer.concat(chunks, totalBytes).toString("utf8") : "",
+		};
+	};
+
+	const threeDot = await runDiff(
 		["diff", "--no-color", "--no-ext-diff", `${options.base}...${options.head}`],
-		{ cwd: options.cwd, signal: options.signal, allowFailure: true },
+		true,
 	);
 	if (threeDot.code === 0) {
-		return threeDot.stdout;
+		return threeDot.output;
 	}
-	const twoDot = await runGit(
+	const twoDot = await runDiff(
 		["diff", "--no-color", "--no-ext-diff", options.base, options.head],
-		{ cwd: options.cwd, signal: options.signal },
+		false,
 	);
-	return twoDot.stdout;
+	return twoDot.output;
 }
 
 export interface ScopedDiffOptions {
@@ -848,11 +1115,12 @@ export interface ScopedDiffOptions {
 	offset?: number | undefined;
 	limit?: number | undefined;
 	signal?: AbortSignal | undefined;
+	timeoutMs?: number | undefined;
 }
 
 export interface ScopedDiffResult {
 	output: string;
-	totalLines: number;
+	totalLines?: number;
 	returnedLines: number;
 	truncated: boolean;
 }
@@ -880,8 +1148,150 @@ export async function diffScoped(options: ScopedDiffOptions): Promise<ScopedDiff
 		options.contextLines === undefined
 			? 3
 			: Math.max(0, Math.min(20, Math.floor(options.contextLines)));
+	const offset = Math.max(1, Math.floor(options.offset ?? 1));
+	const limit = Math.max(
+		1,
+		Math.min(MAX_SCOPED_DIFF_LINES, Math.floor(options.limit ?? DEFAULT_SCOPED_DIFF_LINES)),
+	);
+	const startIndex = offset - 1;
+	const endIndex = startIndex + limit;
 
-	let raw = "";
+	const runScoped = async (
+		args: string[],
+		allowFailure: boolean,
+	): Promise<{ code: number; result?: ScopedDiffResult }> => {
+		const decoder = new StringDecoder("utf8");
+		let sawAnyOutput = false;
+		let lineIndex = 0;
+		const collectedLines: string[] = [];
+		let currentLine = "";
+		let currentLineStarted = false;
+		let outputChars = 0;
+		let exceededCharBudget = false;
+		let hasMoreLines = false;
+
+		const processText = (text: string, stop?: () => void): void => {
+			if (!text) return;
+			sawAnyOutput = true;
+			let pos = 0;
+			while (pos < text.length) {
+				const nl = text.indexOf("\n", pos);
+				const segmentEnd = nl === -1 ? text.length : nl;
+				const segment = text.slice(pos, segmentEnd);
+
+				if (lineIndex >= startIndex && lineIndex < endIndex) {
+					if (!currentLineStarted) {
+						if (collectedLines.length > 0) {
+							if (outputChars + 1 > MAX_SCOPED_DIFF_CHARS) {
+								exceededCharBudget = true;
+								stop?.();
+								return;
+							}
+							outputChars += 1;
+						}
+						currentLineStarted = true;
+					}
+					const remaining = MAX_SCOPED_DIFF_CHARS - outputChars;
+					if (segment.length > remaining) {
+						currentLine += segment.slice(0, remaining);
+						outputChars = MAX_SCOPED_DIFF_CHARS;
+						collectedLines.push(currentLine);
+						currentLine = "";
+						currentLineStarted = false;
+						exceededCharBudget = true;
+						stop?.();
+						return;
+					}
+					currentLine += segment;
+					outputChars += segment.length;
+				}
+
+				if (nl === -1) {
+					break;
+				}
+
+				if (lineIndex >= startIndex && lineIndex < endIndex) {
+					collectedLines.push(currentLine);
+					currentLine = "";
+					currentLineStarted = false;
+				}
+				lineIndex += 1;
+				pos = nl + 1;
+
+				if (lineIndex >= endIndex) {
+					hasMoreLines = true;
+					stop?.();
+					return;
+				}
+			}
+		};
+
+		const res = await streamGitStdout(args, {
+			cwd: options.cwd,
+			signal: options.signal,
+			timeoutMs: options.timeoutMs,
+			allowFailure,
+			onStdoutChunk: (chunk, stop) => {
+				processText(decoder.write(chunk), stop);
+			},
+		});
+
+		if (res.code !== 0) {
+			return { code: res.code };
+		}
+
+		if (!res.stoppedEarly) {
+			const tail = decoder.end();
+			if (tail) {
+				processText(tail);
+			}
+		}
+
+		if (!sawAnyOutput) {
+			return {
+				code: 0,
+				result: { output: "", totalLines: 0, returnedLines: 0, truncated: false },
+			};
+		}
+
+		let totalLines: number | undefined;
+		if (!res.stoppedEarly) {
+			if (!exceededCharBudget && !hasMoreLines && lineIndex >= startIndex && lineIndex < endIndex) {
+				if (!currentLineStarted) {
+					if (collectedLines.length > 0) {
+						if (outputChars + 1 > MAX_SCOPED_DIFF_CHARS) {
+							exceededCharBudget = true;
+						} else {
+							outputChars += 1;
+							collectedLines.push("");
+						}
+					} else {
+						collectedLines.push("");
+					}
+				} else {
+					collectedLines.push(currentLine);
+				}
+			}
+			totalLines = lineIndex + 1;
+		}
+
+		const truncated =
+			exceededCharBudget ||
+			hasMoreLines ||
+			res.stoppedEarly ||
+			(totalLines !== undefined && startIndex + collectedLines.length < totalLines);
+
+		return {
+			code: 0,
+			result: {
+				output: collectedLines.join("\n"),
+				...(totalLines !== undefined ? { totalLines } : {}),
+				returnedLines: collectedLines.length,
+				truncated,
+			},
+		};
+	};
+
 	if (commit) {
 		const args = [
 			"show",
@@ -892,55 +1302,26 @@ export async function diffScoped(options: ScopedDiffOptions): Promise<ScopedDiff
 			commit,
 			...(cleanedPath ? ["--", cleanedPath] : []),
 		];
-		const res = await runGit(args, { cwd: options.cwd, signal: options.signal });
-		raw = res.stdout;
-	} else {
-		const commonArgs = [
-			"diff",
-			"--no-color",
-			"--no-ext-diff",
-			...(options.statOnly ? ["--stat"] : [`-U${contextLines}`]),
-		];
-		const pathArgs = cleanedPath ? ["--", cleanedPath] : [];
-		const threeDot = await runGit(
-			[...commonArgs, `${options.base}...${options.head}`, ...pathArgs],
-			{ cwd: options.cwd, signal: options.signal, allowFailure: true },
-		);
-		if (threeDot.code === 0) {
-			raw = threeDot.stdout;
-		} else {
-			const twoDot = await runGit(
-				[...commonArgs, options.base, options.head, ...pathArgs],
-				{ cwd: options.cwd, signal: options.signal },
-			);
-			raw = twoDot.stdout;
-		}
+		const res = await runScoped(args, false);
+		return res.result!;
 	}
 
-	if (!raw) {
-		return { output: "", totalLines: 0, returnedLines: 0, truncated: false };
-	}
-
-	const lines = raw.split("\n");
-	const totalLines = lines.length;
-	const offset = Math.max(1, Math.floor(options.offset ?? 1));
-	const limit = Math.max(
-		1,
-		Math.min(MAX_SCOPED_DIFF_LINES, Math.floor(options.limit ?? DEFAULT_SCOPED_DIFF_LINES)),
+	const commonArgs = [
+		"diff",
+		"--no-color",
+		"--no-ext-diff",
+		...(options.statOnly ? ["--stat"] : [`-U${contextLines}`]),
+	];
+	const pathArgs = cleanedPath ? ["--", cleanedPath] : [];
+	const threeDot = await runScoped(
+		[...commonArgs, `${options.base}...${options.head}`, ...pathArgs],
+		true,
 	);
-	const slice = lines.slice(offset - 1, offset - 1 + limit);
-	let text = slice.join("\n");
-	let truncated = offset - 1 + slice.length < totalLines;
-	if (text.length > MAX_SCOPED_DIFF_CHARS) {
-		text = text.slice(0, MAX_SCOPED_DIFF_CHARS);
-		truncated = true;
+	if (threeDot.code === 0) {
+		return threeDot.result!;
 	}
-	return {
-		output: text,
-		totalLines,
-		returnedLines: slice.length,
-		truncated,
-	};
+	const twoDot = await runScoped([...commonArgs, options.base, options.head, ...pathArgs], false);
+	return twoDot.result!;
 }
 
 export { branchSlug, sanitizeCommitMessage } from "./git-text.ts";

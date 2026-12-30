@@ -72,6 +72,7 @@ import {
 export { isPathInsideCheckout } from "../checkout-path.ts";
 import {
 	checkoutFromMirror,
+	DiffTooLargeError,
 	diffRange,
 	diffScoped,
 	headCommit,
@@ -349,7 +350,9 @@ function createGitDiffTool(): ReturnType<typeof defineTool> {
 					return { output: [{ type: "text" as const, text: "(no diff)" }] };
 				}
 				const footer = result.truncated
-					? `\n…(truncated; showing ${result.returnedLines} of ${result.totalLines} lines. Pass offset/limit or a narrower path.)`
+					? result.totalLines !== undefined
+						? `\n…(truncated; showing ${result.returnedLines} of ${result.totalLines} lines. Pass offset/limit or a narrower path.)`
+						: `\n…(truncated; showing ${result.returnedLines} lines. Pass offset/limit or a narrower path.)`
 					: "";
 				return { output: [{ type: "text" as const, text: `${result.output}${footer}` }] };
 			} catch (error) {
@@ -608,6 +611,10 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 	const settledDiff = invokeAsync(() => runDiff(setupSignal)).then(
 		(value) => ({ status: "fulfilled" as const, value }),
 		(error: unknown) => {
+			if (error instanceof DiffTooLargeError) {
+				setupController.abort();
+				return { status: "diff_too_large" as const };
+			}
 			recordFailure(error);
 			return { status: "rejected" as const, reason: error };
 		},
@@ -622,6 +629,13 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 	);
 
 	const diffOutcome = await settledDiff;
+	if (diffOutcome.status === "diff_too_large") {
+		await settledCheckout;
+		if (signal.aborted) {
+			return { status: "aborted" };
+		}
+		return { status: "diff_too_large" };
+	}
 	if (diffOutcome.status === "rejected") {
 		await settledCheckout;
 		throw hasFirstError ? firstError : diffOutcome.reason;
@@ -1305,6 +1319,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 						cwd: mirrorDir,
 						base: brief.baseSha,
 						head: brief.headSha,
+						maxBytes: MAX_DIFF_PARSE_BYTES,
 						signal: setupSignal,
 					}),
 				runCheckout: async (setupSignal) => {

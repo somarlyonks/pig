@@ -22,6 +22,9 @@ import {
 	branchSlug,
 	checkoutFromMirror,
 	commitAll,
+	DiffTooLargeError,
+	diffRange,
+	diffScoped,
 	GitError,
 	listChangedPaths,
 	repositoryUrl,
@@ -1239,6 +1242,449 @@ exec '${realGit}' "$@"
 		);
 		assert.equal(existsSync(midCloneDir), false);
 		assert.equal(existsSync(fallbackLog), false);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("diffScoped slices accurately across chunk boundaries and split multi-byte UTF-8 sequences", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const sampleDiff = [
+			"diff --git a/utf8.txt b/utf8.txt",
+			"@@ -1,3 +1,3 @@",
+			"+line-1-emoji-😀-end",
+			"+line-2-cjk-中文测试-end",
+			"+line-3-ascii-tail",
+			"",
+		].join("\n");
+		const expectedLines = sampleDiff.split("\n");
+		const payloadPath = join(rootDir, "payload.bin");
+		const emitterPath = join(rootDir, "emit-chunks.mjs");
+		writeFileSync(payloadPath, Buffer.from(sampleDiff, "utf8"));
+		// Emit 3 bytes per chunk to split 4-byte emoji, 3-byte CJK, and line boundaries.
+		writeFileSync(
+			emitterPath,
+			[
+				`import { readFileSync } from "node:fs";`,
+				`const buf = readFileSync(${JSON.stringify(payloadPath)});`,
+				`for (let i = 0; i < buf.length; i += 3) {`,
+				`  process.stdout.write(buf.subarray(i, i + 3));`,
+				`  await new Promise((r) => setImmediate(r));`,
+				`}`,
+			].join("\n"),
+		);
+
+		await withGitShim(
+			() => `#!/bin/sh
+exec '${process.execPath}' '${emitterPath}'
+`,
+			async () => {
+				// Full read reaches EOF and reports exact totalLines matching raw.split("\n").
+				const full = await diffScoped({
+					cwd: rootDir,
+					base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+					offset: 1,
+					limit: 50,
+				});
+				assert.equal(full.output, sampleDiff);
+				assert.equal(full.totalLines, expectedLines.length);
+				assert.equal(full.returnedLines, expectedLines.length);
+				assert.equal(full.truncated, false);
+
+				// Paginated slice stops early, omits totalLines, and preserves decoded UTF-8 text.
+				const page = await diffScoped({
+					cwd: rootDir,
+					base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+					offset: 2,
+					limit: 3,
+				});
+				assert.equal(page.output, expectedLines.slice(1, 4).join("\n"));
+				assert.equal(page.totalLines, undefined);
+				assert.equal(page.returnedLines, 3);
+				assert.equal(page.truncated, true);
+
+				// Offset past EOF returns empty output with exact totalLines and truncated=false.
+				const pastEof = await diffScoped({
+					cwd: rootDir,
+					base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+					offset: 99,
+					limit: 10,
+				});
+				assert.equal(pastEof.output, "");
+				assert.equal(pastEof.totalLines, expectedLines.length);
+				assert.equal(pastEof.returnedLines, 0);
+				assert.equal(pastEof.truncated, false);
+			},
+		);
+
+		// Verify no-trailing-newline output matches raw.split("\n") exactly.
+		const noTrailingNewline = "line-a\nline-b\nline-c";
+		writeFileSync(payloadPath, Buffer.from(noTrailingNewline, "utf8"));
+		await withGitShim(
+			() => `#!/bin/sh
+exec '${process.execPath}' '${emitterPath}'
+`,
+			async () => {
+				const exact = await diffScoped({
+					cwd: rootDir,
+					base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+					offset: 1,
+					limit: 3,
+				});
+				assert.equal(exact.output, noTrailingNewline);
+				assert.equal(exact.totalLines, 3);
+				assert.equal(exact.returnedLines, 3);
+				assert.equal(exact.truncated, false);
+			},
+		);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("diffScoped enforces 48,000-char budget and stops early on large diffs", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		// 1. Multi-line diff exceeding 48,000 characters within limit stops early.
+		const multiLineEmitter = join(rootDir, "emit-multiline.mjs");
+		writeFileSync(
+			multiLineEmitter,
+			[
+				`const line = "+" + "a".repeat(199) + "\\n";`,
+				`const chunk = Buffer.from(line.repeat(50), "utf8");`,
+				`process.stdout.on("error", () => process.exit(0));`,
+				`for (let i = 0; i < 400; i++) {`,
+				`  if (!process.stdout.write(chunk)) {`,
+				`    await new Promise((r) => process.stdout.once("drain", r));`,
+				`  }`,
+				`}`,
+			].join("\n"),
+		);
+
+		await withGitShim(
+			() => `#!/bin/sh
+exec '${process.execPath}' '${multiLineEmitter}'
+`,
+			async () => {
+				const capped = await diffScoped({
+					cwd: rootDir,
+					base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+					offset: 1,
+					limit: 500,
+				});
+				assert.equal(capped.output.length, 48_000);
+				assert.equal(capped.truncated, true);
+				assert.equal(capped.totalLines, undefined);
+				assert.ok(capped.returnedLines > 0 && capped.returnedLines < 500);
+			},
+		);
+
+		// 2. Single line > 48,000 characters truncates cleanly without buffering the whole line.
+		const giantLineEmitter = join(rootDir, "emit-giant-line.mjs");
+		writeFileSync(
+			giantLineEmitter,
+			[
+				`const chunk = Buffer.from("x".repeat(16_384), "utf8");`,
+				`process.stdout.on("error", () => process.exit(0));`,
+				`for (let i = 0; i < 20; i++) {`,
+				`  if (!process.stdout.write(chunk)) {`,
+				`    await new Promise((r) => process.stdout.once("drain", r));`,
+				`  }`,
+				`}`,
+			].join("\n"),
+		);
+
+		await withGitShim(
+			() => `#!/bin/sh
+exec '${process.execPath}' '${giantLineEmitter}'
+`,
+			async () => {
+				const single = await diffScoped({
+					cwd: rootDir,
+					base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+					offset: 1,
+					limit: 10,
+				});
+				assert.equal(single.output.length, 48_000);
+				assert.equal(single.returnedLines, 1);
+				assert.equal(single.truncated, true);
+				assert.equal(single.totalLines, undefined);
+			},
+		);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("diffScoped supports commit mode (git show) and falls back to two-dot on unrelated histories", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const repoDir = join(rootDir, "repo");
+		mkdirSync(repoDir, { recursive: true });
+		await runGit(["init", "-q", "-b", "main"], { cwd: repoDir });
+		await runGit(["config", "user.email", "test@example.com"], { cwd: repoDir });
+		await runGit(["config", "user.name", "Test"], { cwd: repoDir });
+
+		writeFileSync(join(repoDir, "a.txt"), "one\ntwo\n");
+		await runGit(["add", "a.txt"], { cwd: repoDir });
+		await runGit(["commit", "-q", "-m", "base commit"], { cwd: repoDir });
+		const baseSha = (await runGit(["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim();
+
+		writeFileSync(join(repoDir, "a.txt"), "one\ntwo\nthree\n");
+		writeFileSync(join(repoDir, "b.txt"), "beta\n");
+		await runGit(["add", "-A"], { cwd: repoDir });
+		await runGit(["commit", "-q", "-m", "second commit"], { cwd: repoDir });
+		const headSha = (await runGit(["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim();
+
+		// Commit mode (git show) with path filter.
+		const commitDiff = await diffScoped({
+			cwd: repoDir,
+			base: baseSha,
+			head: headSha,
+			commit: headSha,
+			path: "b.txt",
+		});
+		assert.match(commitDiff.output, /second commit/);
+		assert.match(commitDiff.output, /\+beta/);
+		assert.doesNotMatch(commitDiff.output, /\+three/);
+		assert.equal(commitDiff.truncated, false);
+		assert.ok(commitDiff.totalLines !== undefined && commitDiff.totalLines > 0);
+
+		// Empty diff returns zero lines cleanly.
+		const emptyDiff = await diffScoped({
+			cwd: repoDir,
+			base: headSha,
+			head: headSha,
+		});
+		assert.deepEqual(emptyDiff, {
+			output: "",
+			totalLines: 0,
+			returnedLines: 0,
+			truncated: false,
+		});
+
+		// Unrelated orphan history: three-dot fails genuinely, two-dot fallback succeeds.
+		await runGit(["checkout", "-q", "--orphan", "unrelated"], { cwd: repoDir });
+		await runGit(["rm", "-rfq", "."], { cwd: repoDir });
+		writeFileSync(join(repoDir, "orphan.txt"), "from-orphan\n");
+		await runGit(["add", "orphan.txt"], { cwd: repoDir });
+		await runGit(["commit", "-q", "-m", "orphan root"], { cwd: repoDir });
+		const orphanSha = (await runGit(["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim();
+
+		const fallbackScoped = await diffScoped({
+			cwd: repoDir,
+			base: baseSha,
+			head: orphanSha,
+		});
+		assert.match(fallbackScoped.output, /\+from-orphan/);
+
+		const fallbackRange = await diffRange({
+			cwd: repoDir,
+			base: baseSha,
+			head: orphanSha,
+		});
+		assert.match(fallbackRange, /\+from-orphan/);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("diffRange throws DiffTooLargeError above maxBytes without invoking two-dot fallback", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const callLog = join(rootDir, "diff-calls.log");
+		const emitterPath = join(rootDir, "emit-large-diff.mjs");
+		writeFileSync(
+			emitterPath,
+			[
+				`import { appendFileSync } from "node:fs";`,
+				`appendFileSync(${JSON.stringify(callLog)}, process.argv.slice(2).join(" ") + "\\n");`,
+				`process.stdout.on("error", () => process.exit(0));`,
+				`const chunk = Buffer.from("+" + "z".repeat(4095) + "\\n", "utf8");`,
+				`for (let i = 0; i < 64; i++) {`,
+				`  if (!process.stdout.write(chunk)) {`,
+				`    await new Promise((r) => process.stdout.once("drain", r));`,
+				`  }`,
+				`}`,
+			].join("\n"),
+		);
+
+		await withGitShim(
+			() => `#!/bin/sh
+exec '${process.execPath}' '${emitterPath}' "$@"
+`,
+			async () => {
+				await assert.rejects(
+					() =>
+						diffRange({
+							cwd: rootDir,
+							base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+							head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+							maxBytes: 10_000,
+						}),
+					(error: unknown) =>
+						error instanceof DiffTooLargeError &&
+						error.maxBytes === 10_000 &&
+						error.receivedBytes > 10_000,
+				);
+			},
+		);
+
+		const calls = readFileSync(callLog, "utf8").trim().split("\n").filter(Boolean);
+		assert.equal(calls.length, 1, "expected only the three-dot diff call without two-dot fallback");
+		assert.match(calls[0] ?? "", /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\.\.\.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/);
+
+		// Omitting maxBytes preserves the default 32 MiB safety ceiling.
+		const defaultCapLog = join(rootDir, "default-cap-calls.log");
+		const hugeEmitterPath = join(rootDir, "emit-over-32mib.mjs");
+		writeFileSync(
+			hugeEmitterPath,
+			[
+				`import { appendFileSync } from "node:fs";`,
+				`appendFileSync(${JSON.stringify(defaultCapLog)}, process.argv.slice(2).join(" ") + "\\n");`,
+				`process.stdout.on("error", () => process.exit(0));`,
+				`const chunk = Buffer.alloc(65_536, 0x61);`,
+				`for (let i = 0; i < 600; i++) {`,
+				`  if (!process.stdout.write(chunk)) {`,
+				`    await new Promise((r) => process.stdout.once("drain", r));`,
+				`  }`,
+				`}`,
+			].join("\n"),
+		);
+
+		const defaultMaxBytes = 32 * 1024 * 1024;
+		await withGitShim(
+			() => `#!/bin/sh
+exec '${process.execPath}' '${hugeEmitterPath}' "$@"
+`,
+			async () => {
+				await assert.rejects(
+					() =>
+						diffRange({
+							cwd: rootDir,
+							base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+							head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+						}),
+					(error: unknown) =>
+						error instanceof DiffTooLargeError &&
+						error.maxBytes === defaultMaxBytes &&
+						error.receivedBytes > defaultMaxBytes,
+				);
+			},
+		);
+
+		const defaultCapCalls = readFileSync(defaultCapLog, "utf8").trim().split("\n").filter(Boolean);
+		assert.equal(
+			defaultCapCalls.length,
+			1,
+			"expected only the three-dot diff call when default 32 MiB cap is exceeded",
+		);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
+test("diffRange and diffScoped propagate AbortSignal and timeout without two-dot fallback", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		// 1. Pre-aborted signal rejects immediately without spawning git.
+		const preAbortedLog = join(rootDir, "pre-aborted.log");
+		const preController = new AbortController();
+		preController.abort();
+		await withGitShim(
+			() => `#!/bin/sh
+printf '%s\\n' "$*" >> '${preAbortedLog}'
+exit 0
+`,
+			async () => {
+				await assert.rejects(
+					() =>
+						diffRange({
+							cwd: rootDir,
+							base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+							head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+							signal: preController.signal,
+						}),
+					{ name: "AbortError" },
+				);
+				await assert.rejects(
+					() =>
+						diffScoped({
+							cwd: rootDir,
+							base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+							head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+							signal: preController.signal,
+						}),
+					{ name: "AbortError" },
+				);
+			},
+		);
+		assert.equal(existsSync(preAbortedLog), false);
+
+		// 2. Mid-stream AbortSignal kills child and does not fall back to two-dot.
+		const abortLog = join(rootDir, "abort-calls.log");
+		const startedMarker = join(rootDir, "diff-started");
+		const midController = new AbortController();
+		await withGitShim(
+			() => `#!/bin/sh
+printf '%s\\n' "$*" >> '${abortLog}'
+printf 'started' > '${startedMarker}'
+sleep 30
+`,
+			async () => {
+				const promise = diffRange({
+					cwd: rootDir,
+					base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+					signal: midController.signal,
+				});
+				const deadline = Date.now() + 5000;
+				while (!existsSync(startedMarker) && Date.now() < deadline) {
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				}
+				assert.equal(existsSync(startedMarker), true);
+				midController.abort();
+				await assert.rejects(() => promise, { name: "AbortError" });
+			},
+		);
+		assert.equal(
+			readFileSync(abortLog, "utf8").trim().split("\n").filter(Boolean).length,
+			1,
+			"expected no two-dot fallback after abort",
+		);
+
+		// 3. Timeout rejects with GitError and does not fall back to two-dot.
+		const timeoutLog = join(rootDir, "timeout-calls.log");
+		await withGitShim(
+			() => `#!/bin/sh
+printf '%s\\n' "$*" >> '${timeoutLog}'
+sleep 30
+`,
+			async () => {
+				await assert.rejects(
+					() =>
+						diffRange({
+							cwd: rootDir,
+							base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+							head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+							timeoutMs: 100,
+						}),
+					(error: unknown) => error instanceof GitError && /timed out/.test(error.message),
+				);
+			},
+		);
+		assert.equal(
+			readFileSync(timeoutLog, "utf8").trim().split("\n").filter(Boolean).length,
+			1,
+			"expected no two-dot fallback after timeout",
+		);
 	} finally {
 		rmSync(rootDir, { recursive: true, force: true });
 	}
