@@ -12,7 +12,7 @@ import {
 	createGitHubClients,
 	GitHubRequestError,
 } from "../src/github/app.ts";
-import { createGitHubClient } from "../src/github/client.ts";
+import { createGitHubClient, MAX_PAGINATION_PAGES } from "../src/github/client.ts";
 import type { Logger } from "../src/logger.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -377,6 +377,145 @@ test("paginates array and repositories-keyed responses using Link rel=next heade
 	await assert.rejects(
 		() => maliciousClient.paginate(maliciousClient.rest.apps.listInstallations),
 		/cross-origin/i,
+	);
+});
+
+test("paginate resolves relative Link targets, stops on repeated/cyclic links, and enforces MAX_PAGINATION_PAGES", async () => {
+	// 1. Relative Link target resolved against baseUrl
+	const relativeRequests: string[] = [];
+	const relativeClient = createGitHubClient({
+		getToken: async () => "rel-token",
+		fetch: async (input) => {
+			const url = String(input);
+			relativeRequests.push(url);
+			const parsed = new URL(url);
+			if (parsed.searchParams.get("page") === "2") {
+				return Response.json([{ id: 2 }]);
+			}
+			return Response.json([{ id: 1 }], {
+				headers: {
+					link: '</app/installations?page=2>; rel="next"',
+				},
+			});
+		},
+	});
+	const relativeItems = await relativeClient.paginate(relativeClient.rest.apps.listInstallations);
+	assert.deepEqual(
+		relativeItems.map((item) => item.id),
+		[1, 2],
+	);
+	assert.deepEqual(relativeRequests, [
+		"https://api.github.com/app/installations",
+		"https://api.github.com/app/installations?page=2",
+	]);
+
+	// 2. Protocol-relative cross-origin Link target is still blocked
+	const protoRelClient = createGitHubClient({
+		getToken: async () => "secret-token",
+		fetch: async () =>
+			Response.json([{ id: 1 }], {
+				headers: {
+					link: '<//evil.example.com/steal?page=2>; rel="next"',
+				},
+			}),
+	});
+	await assert.rejects(
+		() => protoRelClient.paginate(protoRelClient.rest.apps.listInstallations),
+		/cross-origin/i,
+	);
+
+	// 3. Repeated / cyclic rel="next" terminates without looping or duplicating pages
+	let cycleFetches = 0;
+	const cyclicClient = createGitHubClient({
+		getToken: async () => "cycle-token",
+		fetch: async (input) => {
+			cycleFetches += 1;
+			const parsed = new URL(String(input));
+			const page = parsed.searchParams.get("page") ?? "1";
+			if (page === "1") {
+				return Response.json([{ id: 1 }], {
+					headers: {
+						link: '<https://api.github.com/app/installations?page=2>; rel="next"',
+					},
+				});
+			}
+			// Points back to page 1 (initial URL) creating a cycle.
+			return Response.json([{ id: 2 }], {
+				headers: {
+					link: '<https://api.github.com/app/installations>; rel="next"',
+				},
+			});
+		},
+	});
+	const cyclicItems = await cyclicClient.paginate(cyclicClient.rest.apps.listInstallations);
+	assert.deepEqual(
+		cyclicItems.map((item) => item.id),
+		[1, 2],
+	);
+	assert.equal(cycleFetches, 2);
+
+	// 4. Unbounded unique rel="next" links stop at MAX_PAGINATION_PAGES
+	let capFetches = 0;
+	const cappedClient = createGitHubClient({
+		getToken: async () => "cap-token",
+		fetch: async () => {
+			capFetches += 1;
+			return Response.json([{ id: capFetches }], {
+				headers: {
+					link: `<https://api.github.com/app/installations?page=${capFetches + 1}>; rel="next"`,
+				},
+			});
+		},
+	});
+	const cappedItems = await cappedClient.paginate(cappedClient.rest.apps.listInstallations);
+	assert.equal(capFetches, MAX_PAGINATION_PAGES);
+	assert.equal(cappedItems.length, MAX_PAGINATION_PAGES);
+});
+
+test("rejects dot-segment traversal in route parameters and preserves baseUrl path prefixes", async () => {
+	const requests: string[] = [];
+	const client = createGitHubClient({
+		baseUrl: "https://proxy.example/api/v3/",
+		getToken: async () => "prefix-token",
+		fetch: async (input) => {
+			requests.push(String(input));
+			return Response.json({
+				full_name: "acme/app",
+				default_branch: "main",
+				archived: false,
+			});
+		},
+	});
+
+	// 1. baseUrl path prefix (/api/v3) is preserved on REST calls
+	const repo = await client.repos.get({ owner: "acme", repo: "app" });
+	assert.equal(repo.data.full_name, "acme/app");
+	assert.equal(requests[0], "https://proxy.example/api/v3/repos/acme/app");
+
+	// 2. Dot-segments in {path} cannot escape /contents/
+	for (const badPath of ["../../user", "./.pig.yml", "src/../secrets"]) {
+		await assert.rejects(
+			() =>
+				client.repos.getContent({
+					owner: "acme",
+					repo: "app",
+					path: badPath,
+				}),
+			/dot-segments/i,
+		);
+	}
+	assert.equal(requests.length, 1, "rejected dot-segment calls must not issue HTTP requests");
+
+	// 3. Legitimate dotfiles like .pig.yml and .github/nested/.pig.yml still work under prefixed baseUrl
+	await client.repos.getContent({
+		owner: "acme",
+		repo: "app",
+		path: ".github/nested/.pig.yml",
+		ref: "main",
+	});
+	assert.equal(
+		requests[1],
+		"https://proxy.example/api/v3/repos/acme/app/contents/.github/nested/.pig.yml?ref=main",
 	);
 });
 

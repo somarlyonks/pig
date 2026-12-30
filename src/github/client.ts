@@ -3,6 +3,7 @@ import type { Logger } from "../logger.ts";
 export const DEFAULT_GITHUB_API_URL = "https://api.github.com";
 export const GITHUB_API_VERSION = "2022-11-28";
 export const GITHUB_USER_AGENT = "pig-github-app";
+export const MAX_PAGINATION_PAGES = 100;
 
 export type ResponseHeaders = Record<string, string>;
 
@@ -325,8 +326,16 @@ function encodePathValue(key: string, value: string): string {
 	if (key === "path") {
 		return value
 			.split("/")
-			.map((segment) => encodeURIComponent(segment))
+			.map((segment) => {
+				if (segment === "." || segment === "..") {
+					throw new Error(`Invalid GitHub route parameter "${key}": dot-segments are not allowed`);
+				}
+				return encodeURIComponent(segment);
+			})
 			.join("/");
+	}
+	if (value === "." || value === "..") {
+		throw new Error(`Invalid GitHub route parameter "${key}": dot-segments are not allowed`);
 	}
 	return encodeURIComponent(value);
 }
@@ -383,6 +392,12 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 	const baseOrigin = new URL(baseUrl).origin;
 	const fetchImpl = options.fetch ?? globalThis.fetch;
 	const logger = options.logger;
+	const responseUrls = new WeakMap<GitHubResponse<unknown>, string>();
+
+	function recordResponse<T>(response: GitHubResponse<T>, url: string): GitHubResponse<T> {
+		responseUrls.set(response, url);
+		return response;
+	}
 
 	async function request<T = unknown>(
 		route: string,
@@ -415,8 +430,7 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 		const url = isAbsolute
 			? new URL(interpolatedPath)
 			: new URL(
-					interpolatedPath.startsWith("/") ? interpolatedPath : `/${interpolatedPath}`,
-					`${baseUrl}/`,
+					`${baseUrl}${interpolatedPath.startsWith("/") ? interpolatedPath : `/${interpolatedPath}`}`,
 				);
 
 		const headersMap = new Map<string, string>([
@@ -476,8 +490,8 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 					// Keep raw text error body.
 				}
 			}
-			// Route non-2xx diagnostics to debug (matching prior octokitLogger behavior)
-			// so expected 404s like an absent .pig.yml do not pollute info/warn logs.
+			// Route non-2xx diagnostics to debug so expected 404s like an absent
+			// .pig.yml do not pollute info/warn logs.
 			logger?.debug(`${method} ${url.pathname} - ${response.status} - ${message}`);
 			throw new GitHubRequestError(message, response.status, {
 				status: response.status,
@@ -487,32 +501,42 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 			});
 		}
 
+		const resolvedUrl = url.toString();
 		if (response.status === 204 || responseHeaders["content-length"] === "0") {
-			return {
-				data: undefined as T,
-				status: response.status,
-				headers: responseHeaders,
-			};
+			return recordResponse(
+				{
+					data: undefined as T,
+					status: response.status,
+					headers: responseHeaders,
+				},
+				resolvedUrl,
+			);
 		}
 
 		const requestedAccept = headersMap.get("accept");
 		const contentType = responseHeaders["content-type"] ?? "";
 		if (isPlainTextAccept(requestedAccept) || (contentType !== "" && !contentType.includes("json"))) {
 			const text = await response.text();
-			return {
-				data: text as T,
-				status: response.status,
-				headers: responseHeaders,
-			};
+			return recordResponse(
+				{
+					data: text as T,
+					status: response.status,
+					headers: responseHeaders,
+				},
+				resolvedUrl,
+			);
 		}
 
 		const text = await response.text();
 		const data = text === "" ? undefined : JSON.parse(text);
-		return {
-			data: data as T,
-			status: response.status,
-			headers: responseHeaders,
-		};
+		return recordResponse(
+			{
+				data: data as T,
+				status: response.status,
+				headers: responseHeaders,
+			},
+			resolvedUrl,
+		);
 	}
 
 	async function paginate<P, D>(
@@ -520,18 +544,31 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 		params?: P,
 	): Promise<PaginatedItem<D>[]> {
 		const results: unknown[] = [];
+		const visited = new Set<string>();
 		let response: GitHubResponse<unknown> = await endpoint(params);
+		const initialUrl = responseUrls.get(response);
+		if (initialUrl) {
+			visited.add(initialUrl);
+		}
 		results.push(...extractPageItems(response.data));
 
+		let pages = 1;
 		let nextUrl = extractNextLink(response.headers["link"]);
-		while (nextUrl) {
-			const parsedNext = new URL(nextUrl);
+		while (nextUrl && pages < MAX_PAGINATION_PAGES) {
+			const parsedNext = new URL(nextUrl, `${baseUrl}/`);
 			if (parsedNext.origin !== baseOrigin) {
 				throw new Error(
 					`Refusing to follow cross-origin GitHub pagination link: ${parsedNext.origin}`,
 				);
 			}
-			response = await request(nextUrl);
+			const resolvedNext = parsedNext.toString();
+			if (visited.has(resolvedNext)) {
+				logger?.debug(`Stopping GitHub pagination on repeated link: ${parsedNext.pathname}`);
+				break;
+			}
+			visited.add(resolvedNext);
+			response = await request(resolvedNext);
+			pages += 1;
 			results.push(...extractPageItems(response.data));
 			nextUrl = extractNextLink(response.headers["link"]);
 		}
