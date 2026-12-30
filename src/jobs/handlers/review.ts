@@ -55,14 +55,94 @@ interface NormalizedFindings {
 	demoted: { finding: ReviewFinding; reason: string }[];
 }
 
+type SettledResult<T> =
+	| { ok: true; value: T }
+	| { ok: false; error: unknown };
+
+function settleCall<T>(fn: () => Promise<T>): Promise<SettledResult<T>> {
+	try {
+		return fn().then(
+			(value): SettledResult<T> => ({ ok: true, value }),
+			(error: unknown): SettledResult<T> => ({ ok: false, error }),
+		);
+	} catch (error) {
+		return Promise.resolve({ ok: false, error });
+	}
+}
+
+async function unwrapSettled<T>(promise: Promise<SettledResult<T>>): Promise<T> {
+	const settled = await promise;
+	if (!settled.ok) throw settled.error;
+	return settled.value;
+}
+
+interface PrefetchedReviewSetup {
+	gitToken: Promise<SettledResult<string>>;
+	changedFiles: Promise<SettledResult<ChangedFile[]>> | null;
+}
+
+function mapChangedFile(file: {
+	filename: string;
+	status: string;
+	additions: number;
+	deletions: number;
+}): ChangedFile {
+	return {
+		filename: file.filename,
+		status: file.status,
+		additions: file.additions,
+		deletions: file.deletions,
+	};
+}
+
 async function fetchChangedFiles(
 	octokit: GitHubClient,
 	owner: string,
 	repo: string,
 	pullNumber: number,
+	expectedCount?: number,
 ): Promise<ChangedFile[]> {
+	const maxPages = Math.ceil(MAX_FILES / 100);
+	if (expectedCount !== undefined && Number.isInteger(expectedCount) && expectedCount >= 0) {
+		const pageCount = Math.max(1, Math.min(maxPages, Math.ceil(expectedCount / 100)));
+		const pages = await Promise.all(
+			Array.from({ length: pageCount }, (_, index) =>
+				octokit.pulls.listFiles({
+					owner,
+					repo,
+					pull_number: pullNumber,
+					per_page: 100,
+					page: index + 1,
+				}),
+			),
+		);
+		const files: ChangedFile[] = [];
+		for (const { data } of pages) {
+			for (const file of data) {
+				files.push(mapChangedFile(file));
+			}
+		}
+		// Self-correct if `changed_files` from `pulls.get` was stale or a push landed
+		// before `pulls.listFiles`: a full last page means more files may follow.
+		let lastPageLength = pages[pages.length - 1]?.data.length ?? 0;
+		for (let page = pageCount + 1; lastPageLength === 100 && page <= maxPages; page += 1) {
+			const { data } = await octokit.pulls.listFiles({
+				owner,
+				repo,
+				pull_number: pullNumber,
+				per_page: 100,
+				page,
+			});
+			for (const file of data) {
+				files.push(mapChangedFile(file));
+			}
+			lastPageLength = data.length;
+		}
+		return files.slice(0, MAX_FILES);
+	}
+
 	const files: ChangedFile[] = [];
-	for (let page = 1; page <= Math.ceil(MAX_FILES / 100); page += 1) {
+	for (let page = 1; page <= maxPages; page += 1) {
 		const { data } = await octokit.pulls.listFiles({
 			owner,
 			repo,
@@ -71,13 +151,8 @@ async function fetchChangedFiles(
 			page,
 		});
 		for (const file of data) {
-			files.push({
-				filename: file.filename,
-				status: file.status,
-				additions: file.additions,
-				deletions: file.deletions,
-			});
-	}
+			files.push(mapChangedFile(file));
+		}
 		if (data.length < 100) break;
 	}
 	return files.slice(0, MAX_FILES);
@@ -427,9 +502,34 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 	// Skip re-reviewing a commit PiG already reviewed unless the user supplied an
 	// explicit focus or inline review-thread context asking for a targeted look.
 	const hasExtraFocus = Boolean(request.focus?.trim() || request.trigger.reviewComment);
-	const existingReview = hasExtraFocus
-		? null
-		: await findExistingReview(context, pullRequest.number, pullRequest.head.sha);
+	const existingReviewPromise = hasExtraFocus
+		? Promise.resolve(null)
+		: findExistingReview(context, pullRequest.number, pullRequest.head.sha);
+
+	// Overlap read-only setup calls with the duplicate-review check. Deliberate
+	// tradeoff: on the duplicate-review short-circuit path, remote mode discards
+	// up to 3 `pulls.listFiles` pages (and a cached `getGitToken` call) in
+	// exchange for saving a full serial round trip on every non-duplicate review.
+	// Wrapping in `settleCall` prevents unhandled rejections if `existingReview`
+	// short-circuits or throws before `executeReview` unwraps them.
+	const prefetched: PrefetchedReviewSetup = {
+		gitToken: settleCall(() =>
+			context.brief.getGitToken ? context.brief.getGitToken() : Promise.resolve(""),
+		),
+		changedFiles: context.brief.prepareReview
+			? null
+			: settleCall(() =>
+					fetchChangedFiles(
+						context.octokit,
+						owner,
+						repo,
+						pullRequest.number,
+						pullRequest.changed_files,
+					),
+				),
+	};
+
+	const existingReview = await existingReviewPromise;
 	if (existingReview) {
 		const shortSha = pullRequest.head.sha.slice(0, 10);
 		const summary = `PiG already reviewed commit ${shortSha}.`;
@@ -461,7 +561,7 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 		? reactAutoReviewStarted(context, pullRequest.number)
 		: Promise.resolve(null);
 	try {
-		return await executeReview(context, request, pullRequest);
+		return await executeReview(context, request, pullRequest, prefetched);
 	} finally {
 		const reactionId = await reactionPromise;
 		if (reactionId !== null) {
@@ -491,7 +591,9 @@ async function executeReview(
 		user: { login: string } | null;
 		base: { ref: string; sha: string };
 		head: { sha: string; ref: string };
+		changed_files?: number;
 	},
+	prefetched: PrefetchedReviewSetup,
 ): Promise<JobOutcome> {
 	const brief = context.brief;
 	const { owner, name: repo } = context.repoInfo;
@@ -514,7 +616,7 @@ async function executeReview(
 				inlineContext: request.trigger.reviewComment,
 				maxFiles: MAX_FILES,
 			}),
-			brief.getGitToken ? brief.getGitToken() : Promise.resolve(""),
+			unwrapSettled(prefetched.gitToken),
 		]);
 		if (preparation.status === "diff_too_large") {
 			if (request.auto) {
@@ -524,12 +626,26 @@ async function executeReview(
 		}
 		changedFiles = preparation.changedFiles
 			? preparation.changedFiles.slice(0, MAX_FILES)
-			: await fetchChangedFiles(context.octokit, owner, repo, pullRequest.number);
+			: await fetchChangedFiles(
+					context.octokit,
+					owner,
+					repo,
+					pullRequest.number,
+					pullRequest.changed_files,
+				);
 	} else {
 		preparation = { status: "ready", diffTruncated: false };
 		[changedFiles, gitToken] = await Promise.all([
-			fetchChangedFiles(context.octokit, owner, repo, pullRequest.number),
-			brief.getGitToken ? brief.getGitToken() : Promise.resolve(""),
+			prefetched.changedFiles
+				? unwrapSettled(prefetched.changedFiles)
+				: fetchChangedFiles(
+						context.octokit,
+						owner,
+						repo,
+						pullRequest.number,
+						pullRequest.changed_files,
+					),
+			unwrapSettled(prefetched.gitToken),
 		]);
 	}
 

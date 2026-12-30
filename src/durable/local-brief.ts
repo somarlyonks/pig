@@ -92,18 +92,28 @@ export class LocalBriefRunner implements BriefRunner {
 
 	async prepareReview(input: ReviewPreparationInput): Promise<ReviewPreparation> {
 		const { options } = this;
-		const diffText = await fetchPullRequestDiff(options.octokit, options.repoInfo, input.prNumber);
+		const [diffResult, checkoutResult] = await Promise.allSettled([
+			fetchPullRequestDiff(options.octokit, options.repoInfo, input.prNumber),
+			this.workspace.prepareCheckout({
+				ref: `pull/${input.prNumber}/head`,
+				detached: true,
+				depth: 10,
+			}),
+		]);
+		if (diffResult.status === "rejected") {
+			throw diffResult.reason;
+		}
+		const diffText = diffResult.value;
 		if (Buffer.byteLength(diffText, "utf8") > MAX_DIFF_PARSE_BYTES) {
 			return { status: "diff_too_large" };
 		}
+		if (checkoutResult.status === "rejected") {
+			throw checkoutResult.reason;
+		}
+		const { repoDir } = checkoutResult.value;
 		const diffIndex = parseDiff(diffText);
 		const changedFiles = input.changedFiles ?? extractChangedFiles(diffIndex, input.maxFiles);
 		const diffForPrompt = truncateDiff(diffText, MAX_DIFF_PROMPT_BYTES);
-		const { repoDir } = await this.workspace.prepareCheckout({
-			ref: `pull/${input.prNumber}/head`,
-			detached: true,
-			depth: 10,
-		});
 		try {
 			await this.workspace.removePath(".pig/review.json");
 			const diffNote = diffForPrompt.truncated

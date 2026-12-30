@@ -95,6 +95,7 @@ export interface GitHubPullRequest {
 	state: string;
 	merged: boolean;
 	draft?: boolean;
+	changed_files?: number;
 	title: string;
 	body: string | null;
 	html_url: string;
