@@ -16,7 +16,7 @@ import { MemoryStorage, type Extension, type Harness, type TaskId } from "@earen
 import type { AppConfig } from "../src/config.ts";
 import { createLocalBriefRunner, LocalBriefRunner } from "../src/durable/local-brief.ts";
 import { LocalJobWorkspace } from "../src/durable/local-workspace.ts";
-import { RepoWorkspace, resolveCheckoutPath } from "../src/durable/repo-workspace.ts";
+import { CheckoutPathError, RepoWorkspace, resolveCheckoutPath } from "../src/durable/repo-workspace.ts";
 import { briefIdFor } from "../src/jobs/brief.ts";
 import { PermanentJobError } from "../src/jobs/errors.ts";
 import { handleRunnerModelProxy } from "../src/cloudflare/model-proxy.ts";
@@ -39,7 +39,7 @@ import {
 } from "../src/durable/runner-brief.ts";
 import type { JobWorkspace } from "../src/durable/workspace.ts";
 import { parseDiff, type DiffIndex } from "../src/diff.ts";
-import { runGit } from "../src/git.ts";
+import { DiffTooLargeError, runGit } from "../src/git.ts";
 import type { CodingJobContext } from "../src/jobs/context.ts";
 import { runReviewJob } from "../src/jobs/handlers/review.ts";
 import { runWorkJob } from "../src/jobs/handlers/work.ts";
@@ -47,7 +47,12 @@ import type { ReviewJobRequest, WorkJobRequest } from "../src/jobs/types.ts";
 import type { Logger } from "../src/logger.ts";
 import { defaultRepoConfig } from "../src/repo-config.ts";
 import { SecretMasker } from "../src/secrets.ts";
-import { isPathInsideCheckout, readOptionalText, RunnerBriefRuntime } from "../src/runner/brief-runtime.ts";
+import {
+	isPathInsideCheckout,
+	prepareReviewSetup,
+	readOptionalText,
+	RunnerBriefRuntime,
+} from "../src/runner/brief-runtime.ts";
 import {
 	AppleContainerSandboxProvider,
 	buildAppleContainerStartArgs,
@@ -3397,6 +3402,587 @@ test("AppleContainerSandboxProvider.reapOrphans() bounds concurrency, preserves 
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("prepareReviewSetup runs diff and checkout concurrently and overlaps parseDiff with sandbox start", async () => {
+	const controller = new AbortController();
+	const events: string[] = [];
+
+	let resolveDiff!: (value: string) => void;
+	let resolveCheckout!: () => void;
+	let resolveSandbox!: (sandbox: BriefSandbox) => void;
+
+	const diffPromise = new Promise<string>((resolve) => {
+		resolveDiff = resolve;
+	});
+	const checkoutPromise = new Promise<void>((resolve) => {
+		resolveCheckout = resolve;
+	});
+	const sandboxPromise = new Promise<BriefSandbox>((resolve) => {
+		resolveSandbox = resolve;
+	});
+
+	let startedSandbox: BriefSandbox | null = null;
+	let parseRanWhileSandboxPending = false;
+	let sandboxResolved = false;
+
+	const setupPromise = prepareReviewSetup({
+		signal: controller.signal,
+		runDiff: () => {
+			events.push("diff:start");
+			return diffPromise;
+		},
+		runCheckout: () => {
+			events.push("checkout:start");
+			return checkoutPromise;
+		},
+		startSandbox: () => {
+			events.push("sandbox:start");
+			return sandboxPromise;
+		},
+		onSandboxStarted: (sandbox) => {
+			events.push("sandbox:assigned");
+			startedSandbox = sandbox;
+		},
+		parseDiffFn: (diffText) => {
+			events.push("parseDiff:run");
+			parseRanWhileSandboxPending = !sandboxResolved;
+			return parseDiff(diffText);
+		},
+	});
+
+	// Both diff and checkout must have started before either resolves.
+	assert.deepEqual(events, ["diff:start", "checkout:start"]);
+
+	const validDiff = [
+		"diff --git a/a.ts b/a.ts",
+		"index 1111111..2222222 100644",
+		"--- a/a.ts",
+		"+++ b/a.ts",
+		"@@ -1 +1 @@",
+		"-export const a = 1;",
+		"+export const a = 2;",
+	].join("\n");
+	resolveDiff(validDiff);
+	resolveCheckout();
+
+	// Wait a tick for sandbox start + parseDiff to run while sandbox boot is still pending.
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(parseRanWhileSandboxPending, true);
+	assert.deepEqual(events, ["diff:start", "checkout:start", "sandbox:start", "parseDiff:run"]);
+	assert.equal(startedSandbox, null);
+
+	const fakeSandbox: BriefSandbox = {
+		id: "sandbox-overlap-1",
+		mode: "readonly",
+		async exec() {
+			return { output: "", exitCode: 0, truncated: false };
+		},
+		async close() {},
+	};
+	sandboxResolved = true;
+	resolveSandbox(fakeSandbox);
+
+	const result = await setupPromise;
+	assert.equal(result.status, "ready");
+	assert.equal(result.sandbox, fakeSandbox);
+	assert.equal(startedSandbox, fakeSandbox);
+	assert.equal(result.diffIndex.files.has("a.ts"), true);
+	assert.deepEqual(events, [
+		"diff:start",
+		"checkout:start",
+		"sandbox:start",
+		"parseDiff:run",
+		"sandbox:assigned",
+	]);
+});
+
+test("prepareReviewSetup aborts checkout and waits for settlement on empty and oversized diffs", async () => {
+	for (const scenario of [
+		{ name: "empty", diffText: "   \n", expectedStatus: "empty_diff" as const },
+		{ name: "oversized", diffText: "x".repeat(64), expectedStatus: "diff_too_large" as const },
+	]) {
+		const controller = new AbortController();
+		let checkoutSignal!: AbortSignal;
+		let checkoutSettled = false;
+		let releaseCheckout!: () => void;
+		let sandboxStartCount = 0;
+
+		const setupPromise = prepareReviewSetup({
+			signal: controller.signal,
+			maxDiffBytes: 32,
+			runDiff: async () => scenario.diffText,
+			runCheckout: async (signal) => {
+				checkoutSignal = signal;
+				await new Promise<void>((resolve) => {
+					releaseCheckout = resolve;
+				});
+				checkoutSettled = true;
+			},
+			startSandbox: async () => {
+				sandboxStartCount += 1;
+				throw new Error("sandbox should not start");
+			},
+		});
+
+		// Give diff microtask a chance to resolve and abort checkout.
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(checkoutSignal.aborted, true, `${scenario.name}: checkout signal should be aborted`);
+		assert.equal(controller.signal.aborted, false, `${scenario.name}: brief signal must stay unaborted`);
+
+		let setupResolvedEarly = false;
+		void setupPromise.then(() => {
+			setupResolvedEarly = true;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(setupResolvedEarly, false, `${scenario.name}: must wait for checkout to settle`);
+
+		releaseCheckout();
+		const result = await setupPromise;
+		assert.equal(checkoutSettled, true);
+		assert.equal(result.status, scenario.expectedStatus);
+		assert.equal(sandboxStartCount, 0);
+	}
+});
+
+test("prepareReviewSetup aborts sibling on branch errors and closes sandbox if parseDiff throws", async () => {
+	// 1. Checkout throws CheckoutPathError while diff is still running.
+	{
+		const controller = new AbortController();
+		let diffSignal!: AbortSignal;
+		let diffSettled = false;
+		let releaseDiff!: () => void;
+		let sandboxStartCount = 0;
+		const symlinkError = new CheckoutPathError("Refusing to traverse symbolic link .pig");
+
+		const setupPromise = prepareReviewSetup({
+			signal: controller.signal,
+			runDiff: async (signal) => {
+				diffSignal = signal;
+				await new Promise<void>((resolve) => {
+					releaseDiff = resolve;
+				});
+				diffSettled = true;
+				throw new Error("diff aborted");
+			},
+			runCheckout: async () => {
+				throw symlinkError;
+			},
+			startSandbox: async () => {
+				sandboxStartCount += 1;
+				throw new Error("sandbox should not start");
+			},
+		});
+
+		let settled = false;
+		const outcomePromise = setupPromise.then(
+			() => {
+				settled = true;
+				return null;
+			},
+			(error: unknown) => {
+				settled = true;
+				return error;
+			},
+		);
+
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(diffSignal.aborted, true);
+		assert.equal(settled, false);
+
+		releaseDiff();
+		const caught = await outcomePromise;
+		assert.equal(diffSettled, true);
+		assert.equal(caught, symlinkError);
+		assert.equal(sandboxStartCount, 0);
+	}
+
+	// 2. Diff throws while checkout is still running.
+	{
+		const controller = new AbortController();
+		let checkoutSignal!: AbortSignal;
+		let checkoutSettled = false;
+		let releaseCheckout!: () => void;
+		const diffError = new Error("git diff failed");
+
+		const setupPromise = prepareReviewSetup({
+			signal: controller.signal,
+			runDiff: async () => {
+				throw diffError;
+			},
+			runCheckout: async (signal) => {
+				checkoutSignal = signal;
+				await new Promise<void>((resolve) => {
+					releaseCheckout = resolve;
+				});
+				checkoutSettled = true;
+				throw new Error("checkout aborted");
+			},
+		});
+
+		let settled = false;
+		const outcomePromise = setupPromise.then(
+			() => {
+				settled = true;
+				return null;
+			},
+			(error: unknown) => {
+				settled = true;
+				return error;
+			},
+		);
+
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(checkoutSignal.aborted, true);
+		assert.equal(settled, false);
+
+		releaseCheckout();
+		const caught = await outcomePromise;
+		assert.equal(checkoutSettled, true);
+		assert.equal(caught, diffError);
+	}
+
+	// 3. parseDiff throws while sandboxProvider.start is in flight.
+	{
+		const controller = new AbortController();
+		let sandboxSignal!: AbortSignal;
+		let releaseSandbox!: (sandbox: BriefSandbox) => void;
+		const assigned: BriefSandbox[] = [];
+		const parseError = new Error("parseDiff exploded");
+		const startedSandbox: BriefSandbox = {
+			id: "sandbox-parse-err",
+			mode: "readonly",
+			async exec() {
+				return { output: "", exitCode: 0, truncated: false };
+			},
+			async close() {},
+		};
+
+		const setupPromise = prepareReviewSetup({
+			signal: controller.signal,
+			runDiff: async () => "diff --git a/a.ts b/a.ts\n",
+			runCheckout: async () => {},
+			startSandbox: (signal) => {
+				sandboxSignal = signal;
+				return new Promise<BriefSandbox>((resolve) => {
+					releaseSandbox = resolve;
+				});
+			},
+			onSandboxStarted: (sandbox) => {
+				assigned.push(sandbox);
+			},
+			parseDiffFn: () => {
+				throw parseError;
+			},
+		});
+
+		let settled = false;
+		const outcomePromise = setupPromise.then(
+			() => {
+				settled = true;
+				return null;
+			},
+			(error: unknown) => {
+				settled = true;
+				return error;
+			},
+		);
+
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(sandboxSignal.aborted, true);
+		assert.equal(sandboxSignal.reason, parseError);
+		assert.equal(controller.signal.aborted, false);
+		assert.equal(settled, false);
+
+		releaseSandbox(startedSandbox);
+		const caught = await outcomePromise;
+		assert.equal(caught, parseError);
+		assert.deepEqual(assigned, [startedSandbox]);
+	}
+});
+
+test("prepareReviewSetup preserves pre-abort CheckoutPathError on empty and oversized diff early-exit paths", async () => {
+	const scenarios: Array<{
+		name: string;
+		runDiff: () => Promise<string>;
+	}> = [
+		{
+			name: "empty_diff",
+			runDiff: async () => {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				return "   \n";
+			},
+		},
+		{
+			name: "oversized_diff_bytes",
+			runDiff: async () => {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				return "x".repeat(64);
+			},
+		},
+		{
+			name: "DiffTooLargeError",
+			runDiff: async () => {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				throw new DiffTooLargeError(32, 64);
+			},
+		},
+	];
+
+	for (const scenario of scenarios) {
+		const controller = new AbortController();
+		const symlinkError = new CheckoutPathError(
+			`Refusing to traverse symbolic link .pig (${scenario.name})`,
+		);
+		let sandboxStartCount = 0;
+
+		await assert.rejects(
+			() =>
+				prepareReviewSetup({
+					signal: controller.signal,
+					maxDiffBytes: 32,
+					runDiff: scenario.runDiff,
+					runCheckout: async () => {
+						throw symlinkError;
+					},
+					startSandbox: async () => {
+						sandboxStartCount += 1;
+						throw new Error("sandbox should not start");
+					},
+				}),
+			(error: unknown) => error === symlinkError,
+			`${scenario.name}: should rethrow pre-abort CheckoutPathError`,
+		);
+		assert.equal(sandboxStartCount, 0);
+		assert.equal(controller.signal.aborted, false);
+	}
+
+	// Post-abort checkout rejections caused by internal early-exit aborts must still return the early-exit status.
+	for (const scenario of [
+		{
+			name: "empty_diff",
+			expectedStatus: "empty_diff" as const,
+			runDiff: async () => "   \n",
+		},
+		{
+			name: "oversized_diff_bytes",
+			expectedStatus: "diff_too_large" as const,
+			runDiff: async () => "x".repeat(64),
+		},
+		{
+			name: "DiffTooLargeError",
+			expectedStatus: "diff_too_large" as const,
+			runDiff: async () => {
+				throw new DiffTooLargeError(32, 64);
+			},
+		},
+	]) {
+		const controller = new AbortController();
+		const result = await prepareReviewSetup({
+			signal: controller.signal,
+			maxDiffBytes: 32,
+			runDiff: scenario.runDiff,
+			runCheckout: (setupSignal) =>
+				new Promise<void>((_resolve, reject) => {
+					const fail = () => reject(new Error("checkout aborted"));
+					if (setupSignal.aborted) {
+						fail();
+						return;
+					}
+					setupSignal.addEventListener("abort", fail, { once: true });
+				}),
+		});
+		assert.equal(result.status, scenario.expectedStatus, `${scenario.name}: post-abort rejection should be ignored`);
+		assert.equal(controller.signal.aborted, false);
+	}
+});
+
+test("RunnerBriefRuntime rejects empty and oversized diffs without starting sandbox and cleans up on cancelBrief", async () => {
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-runner-overlap-ws-"));
+
+	// Add an oversized PR (> 5 MiB) to the bare repository.
+	const bigWork = join(repo.root, "big-work");
+	await runGit(["clone", "-q", repo.bare, bigWork], { cwd: repo.root });
+	await runGit(["checkout", "-q", "-b", "oversized-pr", repo.baseSha], { cwd: bigWork });
+	writeFileSync(join(bigWork, "huge.txt"), `${"a".repeat(100)}\n`.repeat(55_000));
+	await runGit(["add", "huge.txt"], { cwd: bigWork });
+	await runGit(
+		["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-q", "-m", "huge diff"],
+		{ cwd: bigWork },
+	);
+	const hugeSha = (await runGit(["rev-parse", "HEAD"], { cwd: bigWork })).stdout.trim();
+	await runGit(["push", "-q", "origin", "HEAD:refs/pull/91/head"], { cwd: bigWork });
+	await runGit(["update-ref", "refs/pull/90/head", repo.baseSha], { cwd: repo.bare });
+
+	const faux = fauxProvider({ models: [{ id: "faux-overlap" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const modelSpec = serializeBriefModel(models.getModel(faux.provider.id, "faux-overlap")!, null);
+
+	let sandboxStartCount = 0;
+	const closedSandboxes: string[] = [];
+	let holdNextSandboxStart = false;
+	const sandboxGate: { notify: (() => void) | null; release: (() => void) | null } = {
+		notify: null,
+		release: null,
+	};
+
+	const spySandbox: BriefSandboxProvider = {
+		kind: "apple-container",
+		async start(options: BriefSandboxStartOptions): Promise<BriefSandbox> {
+			sandboxStartCount += 1;
+			if (holdNextSandboxStart) {
+				sandboxGate.notify?.();
+				await new Promise<void>((resolve) => {
+					sandboxGate.release = resolve;
+				});
+			}
+			const id = `spy-${options.briefId}`;
+			return {
+				id,
+				mode: options.mode,
+				async exec() {
+					return { output: "", exitCode: 0, truncated: false };
+				},
+				async close() {
+					closedSandboxes.push(id);
+				},
+			};
+		},
+	};
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+		sandbox: spySandbox,
+	});
+
+	const baseRequest = (overrides: Partial<ReviewBriefRequest>): ReviewBriefRequest => ({
+		kind: "review",
+		briefId: "overlap-brief",
+		jobId: "job-overlap",
+		repo: "acme/app",
+		attempt: 1,
+		remoteUrl: repo.bare,
+		gitToken: "fake-token",
+		prNumber: 7,
+		baseRef: "main",
+		baseSha: repo.baseSha,
+		headRef: "feature",
+		headSha: repo.commit2Sha,
+		title: "Test PR",
+		body: "",
+		author: "alice",
+		focus: null,
+		inlineContext: null,
+		changedFiles: [],
+		maxFindings: 5,
+		maxTurns: 3,
+		timeoutMs: 30_000,
+		model: modelSpec,
+		instructions: "Review.",
+		prompt: "Review.",
+		...overrides,
+	});
+
+	try {
+		// 1. Empty diff exits early without starting sandbox.
+		const emptyResult = await runtime.runBrief(
+			baseRequest({
+				briefId: "overlap-empty:a1",
+				prNumber: 90,
+				baseSha: repo.baseSha,
+				headSha: repo.baseSha,
+			}),
+		);
+		assert.equal(emptyResult.status, "failed");
+		assert.equal(emptyResult.retryable, true);
+		assert.match(emptyResult.error ?? "", /empty/i);
+		assert.equal(sandboxStartCount, 0);
+
+		// 2. Oversized diff (> 5 MiB) exits early with diffTooLarge without starting sandbox.
+		const hugeResult = await runtime.runBrief(
+			baseRequest({
+				briefId: "overlap-huge:a1",
+				prNumber: 91,
+				baseSha: repo.baseSha,
+				headSha: hugeSha,
+			}),
+		);
+		assert.equal(hugeResult.status, "done");
+		assert.equal(hugeResult.kind, "review");
+		assert.equal(hugeResult.diffTooLarge, true);
+		assert.equal(sandboxStartCount, 0);
+
+		// 3. External cancelBrief while sandbox is starting closes any started sandbox and returns aborted.
+		holdNextSandboxStart = true;
+		const sandboxStarted = new Promise<void>((resolve) => {
+			sandboxGate.notify = resolve;
+		});
+		const cancelPromise = runtime.runBrief(
+			baseRequest({
+				briefId: "overlap-cancel:a1",
+				prNumber: 42,
+				baseSha: repo.baseSha,
+				headSha: repo.commit2Sha,
+			}),
+		);
+		await sandboxStarted;
+		const cancelResponse = await runtime.cancelBrief("overlap-cancel:a1");
+		assert.equal(cancelResponse.cancelled, true);
+		sandboxGate.release?.();
+
+		const cancelResult = await cancelPromise;
+		assert.equal(cancelResult.status, "aborted");
+		assert.deepEqual(closedSandboxes, ["spy-overlap-cancel:a1"]);
+	} finally {
+		await runtime.close();
+		rmSync(repo.root, { recursive: true, force: true });
+		rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
+
+test("prepareReviewSetup aborts checkout and returns diff_too_large when runDiff throws DiffTooLargeError", async () => {
+	const controller = new AbortController();
+	let checkoutAborted = false;
+	let checkoutSettled = false;
+	let sandboxStarted = false;
+
+	const result = await prepareReviewSetup({
+		signal: controller.signal,
+		runDiff: async () => {
+			throw new DiffTooLargeError(5 * 1024 * 1024, 6 * 1024 * 1024);
+		},
+		runCheckout: (setupSignal) =>
+			new Promise<void>((resolve) => {
+				const finish = () => {
+					checkoutAborted = true;
+					setTimeout(() => {
+						checkoutSettled = true;
+						resolve();
+					}, 10);
+				};
+				if (setupSignal.aborted) {
+					finish();
+					return;
+				}
+				setupSignal.addEventListener("abort", finish, { once: true });
+			}),
+		startSandbox: async () => {
+			sandboxStarted = true;
+			throw new Error("should not start sandbox");
+		},
+	});
+
+	assert.deepEqual(result, { status: "diff_too_large" });
+	assert.equal(checkoutAborted, true);
+	assert.equal(checkoutSettled, true);
+	assert.equal(sandboxStarted, false);
+	assert.equal(controller.signal.aborted, false);
 });
 
 test("RunnerBriefRuntime returns diffTooLarge: true without retryable failure when PR diff exceeds 5 MiB", async () => {

@@ -32,7 +32,7 @@ import {
 	parseReviewRecord,
 	type ReviewResult,
 } from "../agent/contract.ts";
-import { parseDiff } from "../diff.ts";
+import { parseDiff, type DiffIndex } from "../diff.ts";
 import {
 	describeTurnFailure,
 	readConversationText,
@@ -554,6 +554,158 @@ function ensureProxiedProvider(
 
 export function readOptionalText(repoDir: string, relativePath: string): string | null {
 	return readCheckoutTextFile(repoDir, relativePath);
+}
+
+export type ReviewSetupResult =
+	| { status: "empty_diff" }
+	| { status: "diff_too_large" }
+	| { status: "aborted" }
+	| { status: "ready"; diffIndex: DiffIndex; sandbox: BriefSandbox | null };
+
+export interface ReviewSetupOptions {
+	signal: AbortSignal;
+	runDiff: (signal: AbortSignal) => Promise<string>;
+	runCheckout: (signal: AbortSignal) => Promise<void>;
+	startSandbox?: ((signal: AbortSignal) => Promise<BriefSandbox>) | undefined;
+	onSandboxStarted?: ((sandbox: BriefSandbox) => void) | undefined;
+	parseDiffFn?: ((diffText: string) => DiffIndex) | undefined;
+	maxDiffBytes?: number | undefined;
+}
+
+function invokeAsync<T>(fn: () => Promise<T>): Promise<T> {
+	try {
+		return fn();
+	} catch (error) {
+		return Promise.reject(error);
+	}
+}
+
+export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<ReviewSetupResult> {
+	const {
+		signal,
+		runDiff,
+		runCheckout,
+		startSandbox,
+		onSandboxStarted,
+		parseDiffFn = parseDiff,
+		maxDiffBytes = MAX_DIFF_PARSE_BYTES,
+	} = options;
+
+	if (signal.aborted) {
+		return { status: "aborted" };
+	}
+
+	const setupController = new AbortController();
+	const setupSignal = AbortSignal.any([signal, setupController.signal]);
+
+	let firstError: unknown;
+	let hasFirstError = false;
+	let internalAbort = false;
+	const recordFailure = (error: unknown): void => {
+		if (!hasFirstError) {
+			hasFirstError = true;
+			firstError = error;
+		}
+		setupController.abort(error);
+	};
+
+	const settledDiff = invokeAsync(() => runDiff(setupSignal)).then(
+		(value) => ({ status: "fulfilled" as const, value }),
+		(error: unknown) => {
+			if (error instanceof DiffTooLargeError) {
+				internalAbort = true;
+				setupController.abort();
+				return { status: "diff_too_large" as const };
+			}
+			recordFailure(error);
+			return { status: "rejected" as const, reason: error };
+		},
+	);
+
+	const settledCheckout = invokeAsync(() => runCheckout(setupSignal)).then(
+		() => ({ status: "fulfilled" as const }),
+		(error: unknown) => {
+			if (!internalAbort) {
+				recordFailure(error);
+			}
+			return { status: "rejected" as const, reason: error };
+		},
+	);
+
+	const diffOutcome = await settledDiff;
+	if (diffOutcome.status === "diff_too_large") {
+		await settledCheckout;
+		if (signal.aborted) {
+			return { status: "aborted" };
+		}
+		if (hasFirstError) {
+			throw firstError;
+		}
+		return { status: "diff_too_large" };
+	}
+	if (diffOutcome.status === "rejected") {
+		await settledCheckout;
+		throw hasFirstError ? firstError : diffOutcome.reason;
+	}
+
+	const diffText = diffOutcome.value;
+	if (!diffText.trim()) {
+		internalAbort = true;
+		setupController.abort();
+		await settledCheckout;
+		if (signal.aborted) {
+			return { status: "aborted" };
+		}
+		if (hasFirstError) {
+			throw firstError;
+		}
+		return { status: "empty_diff" };
+	}
+
+	if (Buffer.byteLength(diffText, "utf8") > maxDiffBytes) {
+		internalAbort = true;
+		setupController.abort();
+		await settledCheckout;
+		if (signal.aborted) {
+			return { status: "aborted" };
+		}
+		if (hasFirstError) {
+			throw firstError;
+		}
+		return { status: "diff_too_large" };
+	}
+
+	const checkoutOutcome = await settledCheckout;
+	if (checkoutOutcome.status === "rejected") {
+		throw checkoutOutcome.reason;
+	}
+
+	if (signal.aborted) {
+		return { status: "aborted" };
+	}
+
+	const sandboxPromise: Promise<BriefSandbox | null> = startSandbox
+		? invokeAsync(() => startSandbox(setupSignal)).then((started) => {
+				onSandboxStarted?.(started);
+				return started;
+			})
+		: Promise.resolve(null);
+
+	let diffIndex: DiffIndex;
+	try {
+		diffIndex = parseDiffFn(diffText);
+	} catch (error) {
+		setupController.abort(error);
+		await sandboxPromise.catch(() => undefined);
+		throw error;
+	}
+
+	const sandbox = await sandboxPromise;
+	if (signal.aborted) {
+		return { status: "aborted" };
+	}
+
+	return { status: "ready", diffIndex, sandbox };
 }
 
 function writeRepoContextFile(repoDir: string, relativePath: string, content: string): void {
@@ -1175,38 +1327,82 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				});
 			});
 
-			await checkoutFromMirror({
-				mirrorDir,
-				dir: repoDir,
-				fullName: brief.repo,
-				ref: prHeadRef,
-				extraRefs: [brief.baseRef],
-				detached: true,
-				remoteUrl,
+			const sandboxProvider = this.sandboxProvider;
+			const setup = await prepareReviewSetup({
 				signal: control.controller.signal,
+				runDiff: (setupSignal) =>
+					diffRange({
+						cwd: mirrorDir,
+						base: brief.baseSha,
+						head: brief.headSha,
+						maxBytes: MAX_DIFF_PARSE_BYTES,
+						signal: setupSignal,
+					}),
+				runCheckout: async (setupSignal) => {
+					await checkoutFromMirror({
+						mirrorDir,
+						dir: repoDir,
+						fullName: brief.repo,
+						ref: prHeadRef,
+						extraRefs: [brief.baseRef],
+						detached: true,
+						remoteUrl,
+						signal: setupSignal,
+					});
+					if (setupSignal.aborted) {
+						return;
+					}
+					await removeCheckoutPath(repoDir, ".pig/review.json");
+					if (setupSignal.aborted) {
+						return;
+					}
+					writeRepoContextFile(
+						repoDir,
+						".pig/context/pr.json",
+						JSON.stringify(
+							{
+								number: brief.prNumber,
+								title: brief.title,
+								body: brief.body.slice(0, 20_000),
+								author: brief.author,
+								base: brief.baseRef,
+								baseSha: brief.baseSha,
+								head: brief.headRef,
+								headSha: brief.headSha,
+								changedFiles: brief.changedFiles,
+							},
+							null,
+							2,
+						),
+					);
+				},
+				startSandbox: sandboxProvider
+					? (sandboxSignal) =>
+							sandboxProvider.start({
+								briefId: brief.briefId,
+								repoDir,
+								mode: "readonly",
+								env: {
+									PIG_BASE_SHA: brief.baseSha,
+									PIG_HEAD_SHA: brief.headSha,
+									PIG_PR_NUMBER: String(brief.prNumber),
+								},
+								signal: sandboxSignal,
+							})
+					: undefined,
+				onSandboxStarted: (started) => {
+					control.sandbox = started;
+				},
 			});
 
-			await removeCheckoutPath(repoDir, ".pig/review.json");
-
-			let diffText: string;
-			try {
-				diffText = await diffRange({
-					cwd: mirrorDir,
-					base: brief.baseSha,
-					head: brief.headSha,
-					maxBytes: MAX_DIFF_PARSE_BYTES,
-					signal: control.controller.signal,
-				});
-			} catch (error) {
-				if (error instanceof DiffTooLargeError) {
-					return {
-						...reviewBriefResult(brief.briefId),
-						diffTooLarge: true,
-					};
-				}
-				throw error;
+			if (setup.status === "aborted") {
+				return {
+					...reviewBriefResult(brief.briefId),
+					status: "aborted",
+					error: "The review brief was cancelled.",
+				};
 			}
-			if (!diffText.trim()) {
+			if (setup.status === "empty_diff") {
 				return {
 					...reviewBriefResult(brief.briefId),
 					status: "failed",
@@ -1214,43 +1410,14 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					retryable: true,
 				};
 			}
-
-			const diffIndex = parseDiff(diffText);
-			writeRepoContextFile(
-				repoDir,
-				".pig/context/pr.json",
-				JSON.stringify(
-					{
-						number: brief.prNumber,
-						title: brief.title,
-						body: brief.body.slice(0, 20_000),
-						author: brief.author,
-						base: brief.baseRef,
-						baseSha: brief.baseSha,
-						head: brief.headRef,
-						headSha: brief.headSha,
-						changedFiles: brief.changedFiles,
-					},
-					null,
-					2,
-				),
-			);
-
-			let sandbox: BriefSandbox | null = null;
-			if (this.sandboxProvider) {
-				sandbox = await this.sandboxProvider.start({
-					briefId: brief.briefId,
-					repoDir,
-					mode: "readonly",
-					env: {
-						PIG_BASE_SHA: brief.baseSha,
-						PIG_HEAD_SHA: brief.headSha,
-						PIG_PR_NUMBER: String(brief.prNumber),
-					},
-					signal: control.controller.signal,
-				});
-				control.sandbox = sandbox;
+			if (setup.status === "diff_too_large") {
+				return {
+					...reviewBriefResult(brief.briefId),
+					diffTooLarge: true,
+				};
 			}
+
+			const { diffIndex, sandbox } = setup;
 
 			const reviewPrompt = sandbox
 				? `${brief.prompt}\n\nSandbox runtime environment:\n- You are inside an isolated, read-only, offline Linux microVM mounted at /work with full \`bash\` (\`git\`, \`rg\`, \`jq\`, etc.) plus \`git_diff\`, \`read\`, \`grep\`, \`find\`, and \`submit_review\`.\n- Full Git history is available locally, with \`PIG_BASE_SHA=${brief.baseSha}\` and \`PIG_HEAD_SHA=${brief.headSha}\` set in your shell environment. Run \`git diff "$PIG_BASE_SHA...$PIG_HEAD_SHA" -- <files>\`, \`git log\`, \`git blame\`, \`git show\`, or \`rg\` in concise compound shell commands to inspect quickly in very few turns.\n- Because /work is mounted read-only, call \`submit_review({ summary, verdict, findings })\` when done (do NOT try to write \`.pig/review.json\`).`
