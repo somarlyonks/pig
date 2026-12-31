@@ -666,11 +666,13 @@ async function executeReview(
 		throw new TransientJobError("Pi did not produce a valid review result.");
 	}
 
-	const diffIndex =
-		preparation.diffIndex ??
-		(result.diffIndex
-			? deserializeDiffIndex(result.diffIndex)
-			: await fetchDiffIndex(context, pullRequest.number));
+	const diffIndex: DiffIndex =
+		result.review.findings.length === 0
+			? { files: new Map(), additions: 0, deletions: 0, truncated: false }
+			: (preparation.diffIndex ??
+				(result.diffIndex
+					? deserializeDiffIndex(result.diffIndex)
+					: await fetchDiffIndex(context, pullRequest.number)));
 
 	return finalizeReview(context, request, pullRequest, result.review, diffIndex);
 }

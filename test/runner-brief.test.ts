@@ -36,6 +36,7 @@ import {
 } from "../src/durable/outbound-runner.ts";
 import {
 	MAX_DECODED_DIFF_LINES,
+	collectFindingDiffPaths,
 	deserializeDiffIndex,
 	serializeBriefModel,
 	serializeDiffIndex,
@@ -366,8 +367,10 @@ test("RunnerBriefRuntime runs one review brief locally, verifies idempotency, an
 		assert.equal(res.review?.findings.length, 1);
 		assert.deepEqual(dup, res);
 		assert.ok(res.diffIndex);
-		assert.ok(res.diffIndex.files.some((file) => file.path === "a.ts"));
-		assert.ok(res.diffIndex.files.some((file) => file.path === "b.ts"));
+		assert.deepEqual(
+			res.diffIndex.files.map((file) => file.path),
+			["a.ts"],
+		);
 
 		// Replaying an already completed briefId returns the persisted durable result without invoking the model again.
 		const replayed = await runtime.runBrief(reviewBrief("job-42:a1"));
@@ -2485,9 +2488,17 @@ test("RunnerBriefRuntime negotiates diffIndexFormat (flat when omitted, ranges w
 	});
 
 	const validReviewJson = JSON.stringify({
-		summary: "Looks good.",
-		verdict: "approve",
-		findings: [],
+		summary: "One minor check in module A.",
+		verdict: "comment",
+		findings: [
+			{
+				path: "a.ts",
+				line: 2,
+				side: "RIGHT",
+				severity: "nit",
+				body: "Check a2 export.",
+			},
+		],
 	});
 
 	try {
@@ -2704,6 +2715,467 @@ test("serializeDiffIndex shrinks 200-file multi-hunk diff JSON by at least 80% c
 		restored.files.get("src/module-000/feature.ts")?.rightLines,
 		diffIndex.files.get("src/module-000/feature.ts")?.rightLines,
 	);
+});
+
+test("serializeDiffIndex filters to pathFilter when provided and collectFindingDiffPaths handles trimming and a/b prefixes", () => {
+	const index: DiffIndex = {
+		files: new Map([
+			["src/app.ts", { path: "src/app.ts", leftLines: new Set([1, 2]), rightLines: new Set([1, 2, 3]) }],
+			["a/literal.ts", { path: "a/literal.ts", leftLines: new Set([5]), rightLines: new Set([5, 6]) }],
+			["src/unused.ts", { path: "src/unused.ts", leftLines: new Set([10]), rightLines: new Set([10, 11]) }],
+		]),
+		additions: 7,
+		deletions: 4,
+		truncated: true,
+	};
+
+	const paths = collectFindingDiffPaths([
+		{ path: "  b/src/app.ts  " },
+		{ path: "a/literal.ts" },
+		{ path: "   " },
+		{ path: "a/missing.ts" },
+	]);
+	assert.deepEqual(
+		[...paths].sort(),
+		["a/literal.ts", "a/missing.ts", "b/src/app.ts", "literal.ts", "missing.ts", "src/app.ts"],
+	);
+
+	// Filtered serialization includes only matched files while preserving metadata.
+	const filtered = serializeDiffIndex(index, "ranges", paths);
+	assert.deepEqual(
+		filtered.files.map((file) => file.path).sort(),
+		["a/literal.ts", "src/app.ts"],
+	);
+	assert.equal(filtered.additions, 7);
+	assert.equal(filtered.deletions, 4);
+	assert.equal(filtered.truncated, true);
+
+	// Empty pathFilter returns a valid SerializedDiffIndex with an empty files array.
+	const emptyFiltered = serializeDiffIndex(index, "ranges", new Set());
+	assert.deepEqual(emptyFiltered, {
+		files: [],
+		additions: 7,
+		deletions: 4,
+		truncated: true,
+	});
+
+	// Omitting pathFilter preserves full serialization.
+	const unfiltered = serializeDiffIndex(index, "ranges");
+	assert.equal(unfiltered.files.length, 3);
+});
+
+test("RunnerBriefRuntime filters diffIndex to finding paths (including a/ and b/ prefixes) and emits empty files on zero findings", async () => {
+	const repo = await createMultiCommitRepo();
+	const wsRoot = mkdtempSync(join(tmpdir(), "pig-brief-filter-"));
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const fauxModel = models.getModel(faux.provider.id, "faux-1")!;
+	const modelSpec = serializeBriefModel(fauxModel, null);
+
+	const runtime = await RunnerBriefRuntime.open({
+		workspaceRoot: wsRoot,
+		token: "runner-token",
+		logger: silentLogger(),
+		storage: new MemoryStorage(),
+		models,
+	});
+
+	const makeReviewBrief = (briefId: string): ReviewBriefRequest => ({
+		kind: "review",
+		briefId,
+		jobId: "job-filter",
+		repo: "acme/app",
+		attempt: 1,
+		remoteUrl: repo.bare,
+		gitToken: "fake-token",
+		prNumber: 42,
+		baseRef: "main",
+		baseSha: repo.baseSha,
+		headRef: "feat/split",
+		headSha: repo.commit2Sha,
+		title: "Filter diffIndex PR",
+		body: "",
+		author: "alice",
+		focus: null,
+		inlineContext: null,
+		changedFiles: [
+			{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 },
+			{ filename: "b.ts", status: "modified", additions: 2, deletions: 1 },
+		],
+		maxFindings: 10,
+		maxTurns: 10,
+		timeoutMs: 30_000,
+		model: modelSpec,
+		instructions: "Review.",
+		prompt: "Review.",
+		diffIndexFormat: "ranges",
+	});
+
+	try {
+		// 1. Clean review (zero findings) returns a valid SerializedDiffIndex with empty files.
+		faux.setResponses([
+			fauxAssistantMessage(
+				JSON.stringify({
+					summary: "Looks great.",
+					verdict: "approve",
+					findings: [],
+				}),
+			),
+		]);
+		const emptyRes = await runtime.runBrief(makeReviewBrief("filter:empty"));
+		assert.equal(emptyRes.kind, "review");
+		assert.equal(emptyRes.status, "done");
+		assert.ok(emptyRes.diffIndex, "empty-finding review must still return a SerializedDiffIndex object");
+		assert.deepEqual(emptyRes.diffIndex.files, []);
+
+		// 2. Findings with b/ and a/ prefixes still include a.ts, exclude unreferenced b.ts,
+		// and validate identically through executeReview -> normalizeFindings.
+		faux.setResponses([
+			fauxAssistantMessage(
+				JSON.stringify({
+					summary: "Found prefixed issues in a.ts.",
+					verdict: "comment",
+					findings: [
+						{
+							path: "  b/a.ts  ",
+							line: 2,
+							side: "RIGHT",
+							severity: "issue",
+							body: "Right-side finding with b/ prefix.",
+						},
+						{
+							path: "a/a.ts",
+							line: 1,
+							side: "LEFT",
+							severity: "nit",
+							body: "Left-side finding with a/ prefix.",
+						},
+						{
+							path: "b/a.ts",
+							line: 99,
+							side: "RIGHT",
+							severity: "nit",
+							body: "Out-of-diff line.",
+						},
+						{
+							path: "unknown.ts",
+							line: 1,
+							side: "RIGHT",
+							severity: "nit",
+							body: "Not in diff.",
+						},
+					],
+				}),
+			),
+		]);
+		const prefixedRes = await runtime.runBrief(makeReviewBrief("filter:prefixed"));
+		assert.equal(prefixedRes.kind, "review");
+		assert.equal(prefixedRes.status, "done");
+		assert.ok(prefixedRes.diffIndex);
+		assert.deepEqual(
+			prefixedRes.diffIndex.files.map((file) => file.path),
+			["a.ts"],
+		);
+
+		let postedReview: { body: string; comments: { path: string; line: number; side: string; body: string }[] } | null = null;
+		let diffFetchCalls = 0;
+		const octokit = {
+			pulls: {
+				get: async (params: { mediaType?: { format?: string } }) => {
+					if (params.mediaType?.format === "diff") {
+						diffFetchCalls += 1;
+						throw new Error("fetchDiffIndex must not be called");
+					}
+					return {
+						data: {
+							number: 42,
+							title: "Filter diffIndex PR",
+							body: "",
+							state: "open",
+							merged: false,
+							draft: false,
+							user: { login: "alice" },
+							base: { ref: "main", sha: repo.baseSha },
+							head: { ref: "feat/split", sha: repo.commit2Sha },
+						},
+					};
+				},
+				listFiles: async () => ({
+					data: [
+						{ filename: "a.ts", status: "modified", additions: 2, deletions: 1 },
+						{ filename: "b.ts", status: "modified", additions: 2, deletions: 1 },
+					],
+				}),
+				listReviews: async () => ({ data: [] }),
+				createReview: async (params: {
+					body: string;
+					comments: { path: string; line: number; side: string; body: string }[];
+				}) => {
+					postedReview = { body: params.body, comments: params.comments };
+					return { data: { html_url: "https://github.com/acme/app/pull/42#pullrequestreview-101" } };
+				},
+			},
+		} as unknown as Octokit;
+
+		const reviewContext: CodingJobContext = {
+			job: {
+				id: "job-filter-prefixed",
+				installationId: 1,
+				repo: "acme/app",
+				kind: "review",
+				attempts: 1,
+				maxAttempts: 2,
+				createdAt: Date.now(),
+			},
+			request: {
+				kind: "review",
+				origin: "github",
+				auto: false,
+				headSha: repo.commit2Sha,
+				focus: null,
+				actor: "alice",
+				source: { type: "pull_request", number: 42, title: "Filter diffIndex PR" },
+				trigger: {
+					commentId: 1,
+					commentBody: "@pig review",
+					commentAuthor: "alice",
+					reviewComment: null,
+				},
+				receivedAt: Date.now(),
+			},
+			repoInfo: {
+				owner: "acme",
+				name: "app",
+				fullName: "acme/app",
+				defaultBranch: "main",
+				archived: false,
+			},
+			config: defaultRepoConfig(),
+			octokit,
+			appSlug: "pig",
+			appId: 1,
+			logger: silentLogger(),
+			signal: new AbortController().signal,
+			checkpoint: null,
+			setCheckpoint: async () => {},
+			setProgressAnchor: () => {},
+			cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
+			addEvent: async () => {},
+			settings: {
+				model: { provider: fauxModel.provider, modelId: fauxModel.id },
+				thinking: null,
+				timeoutMs: 30_000,
+			},
+			brief: {
+				runReviewBrief: async () => prefixedRes,
+				runWorkBrief: async () => {
+					throw new Error("unused");
+				},
+				getGitToken: async () => "fake-token",
+				remoteUrl: repo.bare,
+				model: modelSpec,
+				reviewInstructions: "Review.",
+				workInstructions: "Work.",
+				reviewDiff: "git-diff-tool" as const,
+			},
+		};
+
+		await runReviewJob(reviewContext);
+		assert.equal(diffFetchCalls, 0);
+		assert.ok(postedReview);
+		const captured = postedReview as {
+			body: string;
+			comments: { path: string; line: number; side: string; body: string }[];
+		};
+		assert.equal(captured.comments.length, 2);
+		assert.equal(captured.comments[0]?.path, "a.ts");
+		assert.equal(captured.comments[0]?.line, 2);
+		assert.equal(captured.comments[0]?.side, "RIGHT");
+		assert.equal(captured.comments[1]?.path, "a.ts");
+		assert.equal(captured.comments[1]?.line, 1);
+		assert.equal(captured.comments[1]?.side, "LEFT");
+		assert.match(captured.body, /line 99 is not in the diff/);
+		assert.match(captured.body, /file is not part of this diff/);
+	} finally {
+		await runtime.close();
+		rmSync(repo.root, { recursive: true, force: true });
+		rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
+
+test("executeReview skips deserializeDiffIndex and fetchDiffIndex when findings are empty", async () => {
+	const faux = fauxProvider({ models: [{ id: "faux-empty" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const fauxModel = models.getModel(faux.provider.id, "faux-empty")!;
+	const modelSpec = serializeBriefModel(fauxModel, null);
+
+	let diffFetchCalls = 0;
+	let diffIndexFilesAccessed = 0;
+	let createReviewCalls = 0;
+
+	const octokit = {
+		pulls: {
+			get: async (params: { mediaType?: { format?: string } }) => {
+				if (params.mediaType?.format === "diff") {
+					diffFetchCalls += 1;
+					throw new Error("fetchDiffIndex must not be called on empty findings");
+				}
+				return {
+					data: {
+						number: 77,
+						title: "Clean PR",
+						body: "",
+						state: "open",
+						merged: false,
+						draft: false,
+						user: { login: "alice" },
+						base: { ref: "main", sha: "base-sha" },
+						head: { ref: "feat/clean", sha: "head-sha" },
+					},
+				};
+			},
+			listFiles: async () => ({
+				data: [{ filename: "a.ts", status: "modified", additions: 1, deletions: 0 }],
+			}),
+			listReviews: async () => ({ data: [] }),
+			createReview: async () => {
+				createReviewCalls += 1;
+				return { data: { html_url: "https://github.com/acme/app/pull/77#pullrequestreview-1" } };
+			},
+		},
+	} as unknown as Octokit;
+
+	const makeContext = (diffIndex: SerializedDiffIndex | null): CodingJobContext => ({
+		job: {
+			id: "job-empty-bypass",
+			installationId: 1,
+			repo: "acme/app",
+			kind: "review",
+			attempts: 1,
+			maxAttempts: 2,
+			createdAt: Date.now(),
+		},
+		request: {
+			kind: "review",
+			origin: "github",
+			auto: false,
+			headSha: "head-sha",
+			focus: null,
+			actor: "alice",
+			source: { type: "pull_request", number: 77, title: "Clean PR" },
+			trigger: {
+				commentId: 1,
+				commentBody: "@pig review",
+				commentAuthor: "alice",
+				reviewComment: null,
+			},
+			receivedAt: Date.now(),
+		},
+		repoInfo: {
+			owner: "acme",
+			name: "app",
+			fullName: "acme/app",
+			defaultBranch: "main",
+			archived: false,
+		},
+		config: defaultRepoConfig(),
+		octokit,
+		appSlug: "pig",
+		appId: 1,
+		logger: silentLogger(),
+		signal: new AbortController().signal,
+		checkpoint: null,
+		setCheckpoint: async () => {},
+		setProgressAnchor: () => {},
+		cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
+		addEvent: async () => {},
+		settings: {
+			model: { provider: fauxModel.provider, modelId: fauxModel.id },
+			thinking: null,
+			timeoutMs: 30_000,
+		},
+		brief: {
+			runReviewBrief: async (brief) => ({
+				kind: "review",
+				briefId: brief.briefId,
+				status: "done",
+				error: null,
+				retryable: false,
+				review: { summary: "Clean.", verdict: "approve", findings: [] },
+				finalText: "Clean.",
+				diffIndex,
+			}),
+			runWorkBrief: async () => {
+				throw new Error("unused");
+			},
+			getGitToken: async () => "fake-token",
+			remoteUrl: "https://example.invalid/acme/app.git",
+			model: modelSpec,
+			reviewInstructions: "Review.",
+			workInstructions: "Work.",
+			reviewDiff: "git-diff-tool" as const,
+		},
+	});
+
+	// 1. Missing diffIndex (null) with empty findings does NOT fall back to fetchDiffIndex.
+	await runReviewJob(makeContext(null));
+	assert.equal(diffFetchCalls, 0);
+	assert.equal(createReviewCalls, 1);
+
+	// 2. Present diffIndex with empty findings does NOT invoke deserializeDiffIndex.
+	const poisonedDiffIndex = {
+		additions: 100,
+		deletions: 50,
+		truncated: false,
+		get files() {
+			diffIndexFilesAccessed += 1;
+			throw new Error("deserializeDiffIndex must not be called on empty findings");
+		},
+	} as unknown as SerializedDiffIndex;
+	await runReviewJob(makeContext(poisonedDiffIndex));
+	assert.equal(diffFetchCalls, 0);
+	assert.equal(diffIndexFilesAccessed, 0);
+	assert.equal(createReviewCalls, 2);
+});
+
+test("filtering serializeDiffIndex prevents MAX_DECODED_DIFF_LINES starvation from unrelated earlier files", () => {
+	const halfBudget = Math.floor(MAX_DECODED_DIFF_LINES / 2);
+	const halfLines = new Set<number>();
+	for (let line = 1; line <= halfBudget; line += 1) {
+		halfLines.add(line);
+	}
+	const budgetExhaustingIndex: DiffIndex = {
+		files: new Map([
+			["src/generated-1.ts", { path: "src/generated-1.ts", leftLines: new Set(), rightLines: halfLines }],
+			["src/generated-2.ts", { path: "src/generated-2.ts", leftLines: new Set(), rightLines: halfLines }],
+			["src/target.ts", { path: "src/target.ts", leftLines: new Set([4]), rightLines: new Set([10, 11, 12]) }],
+		]),
+		additions: MAX_DECODED_DIFF_LINES + 3,
+		deletions: 1,
+		truncated: false,
+	};
+
+	const starved = deserializeDiffIndex(serializeDiffIndex(budgetExhaustingIndex, "ranges"));
+	assert.equal(
+		starved.files.get("src/target.ts")?.rightLines.size,
+		0,
+		"unfiltered decode is starved when earlier files exhaust MAX_DECODED_DIFF_LINES",
+	);
+
+	const filtered = serializeDiffIndex(
+		budgetExhaustingIndex,
+		"ranges",
+		collectFindingDiffPaths([{ path: "b/src/target.ts" }]),
+	);
+	assert.deepEqual(
+		filtered.files.map((file) => file.path),
+		["src/target.ts"],
+	);
+	const decoded = deserializeDiffIndex(filtered);
+	assert.deepEqual(decoded.files.get("src/target.ts")?.leftLines, new Set([4]));
+	assert.deepEqual(decoded.files.get("src/target.ts")?.rightLines, new Set([10, 11, 12]));
 });
 
 test("RunnerBriefRuntime omits diffIndex when run.status !== done or review === null", async () => {
