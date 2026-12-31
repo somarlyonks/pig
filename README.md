@@ -326,7 +326,7 @@ The Node host below remains the simplest full-featured single-process deployment
 | `@pig <anything>` | Natural language. The job decides whether you asked for a change, a review, a cancellation, help, or just an answer. |
 | `@pig fix <instructions>` | Same, explicit. |
 | `@pig review [focus]` | Review the current PR. |
-| `@pig cancel` | Cancel queued/waiting/sleeping jobs and stop the running job. |
+| `@pig cancel` | Cancel queued/waiting/sleeping/running jobs for the current issue or PR. |
 | `@pig help` | Usage reminder. |
 
 A review's turn budget grows with the change (40 turns plus one per changed file, capped at 160), because a reviewer with no shell spends a turn on every file it reads. A review that still runs out names the file count and asks for a narrower `focus`.
@@ -373,10 +373,10 @@ PiG has one durable model, supplied by `pi-durable`:
 - **Admission** — a webhook delivery and its command are committed in one SQLite transaction. A replayed delivery is a duplicate; a repeated command key reuses the same task.
 - **Task per command** — work, review, and control commands are durable `pig.job` tasks. Each task owns a phase state, retry budget, and app state.
 - **Conversation per attempt** — a work or review agent runs as its own `pi-durable` conversation owned by the job task. Every turn, model request, and tool call is checkpointed before it is shown. A crash resumes the run instead of restarting the agent.
-- **Per-repository chain** — agent jobs for one repository run in admission order by waiting on the previous job task. Control jobs bypass the chain.
+- **Lanes & bounded concurrency** — `work` jobs serialize per repository on the `work` lane; `review` jobs serialize per PR while running concurrently across PRs up to `PIG_MAX_CONCURRENT_REVIEWS` (default `5`). Control jobs bypass all lanes and pools.
 - **Checkpoints** — pushed commits and posted review URLs are recorded in durable state before dependent side effects, so retries resume rather than duplicate.
 - **Retries** — transient failures end a phase `sleeping` with backoff; the task resumes at its checkpoint. A crash loop is bounded by `pi-durable`'s restart limit.
-- **Cancellation** — `@pig cancel` aborts live repository tasks. Aborting a task cascades to its owned agent conversation and then runs the job's abort handler.
+- **Cancellation** — `@pig cancel` on an issue or PR aborts live tasks for that issue/PR only (console `pig.cancel` cancels the whole repository unless an anchor is given). Aborting a task cascades to its owned agent conversation, releases any held concurrency slot, and runs the job's abort handler.
 - **Progress comments** — one comment per job, edited in place. Automatic reviews stay silent unless they post a review.
 - **Graceful shutdown** — closing the harness signals running phases. A phase that has not reached a terminal state remains durable and resumes when the process reopens the storage.
 - **Serverless wakeups** — the Cloudflare host maps `harness.wake()` and stored task deadlines to the Durable Object alarm, so hibernate/wake replaces a resident timer.

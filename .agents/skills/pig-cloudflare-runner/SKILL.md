@@ -93,7 +93,7 @@ Required:
 - No repository list: the runner asks the Worker (`GET /api/runner/repos`) which repositories the instance serves, then keeps one socket per repository and re-reads the list while it runs (`PIG_REPOS` on the Worker is the only claim)
 - `PIG_RUNNER_TOKEN` (must equal the Worker secret)
 - `PIG_RUNNER_WORKSPACE_ROOT` (persistent volume or host dir; default `./data/runner`)
-- Optional `PIG_RUNNER_MAX_BRIEFS` (default `4`) to cap concurrent microVMs/briefs on the host
+- Optional `PIG_RUNNER_MAX_BRIEFS` (default `5`) to cap concurrent microVMs/briefs on the host
 - Optional `PIG_RUNNER_SANDBOX=apple-container` + `PIG_RUNNER_SANDBOX_IMAGE=pig-runner:latest` for per-brief microVM sandboxing (offline `--network none` `:ro` microVM for review `bash`; ephemeral `:rw` microVM for work `bash` keeping default container networking for build/install tools with zero secrets; host file tools strictly checkout-bounded via `isPathInsideCheckout`)
 
 Runner checkout key = **the brief id** (`<repoDigest>-<jobId>:a<attempt>`, `briefIdFor`), sanitized into a directory under `PIG_RUNNER_WORKSPACE_ROOT`. The repository is part of the key because one runner serves several repositories whose task ids count up independently; `repoDigest` (truncated SHA-256 of the canonical name) also names the bare mirror at `_mirrors/<repoDigest>.git`. The checkout is per brief, removed when the brief settles, and rebuilt from the mirror on every attempt.

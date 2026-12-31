@@ -1,0 +1,173 @@
+import type { JobRequest } from "../jobs/types.ts";
+import type { RepoDocValue } from "./docs.ts";
+
+export const DEFAULT_MAX_CONCURRENT_REVIEWS = 5;
+export const DEFAULT_MAX_CONCURRENT_WORK = 1;
+export const WORK_SERIAL_LANE = "work";
+
+export type ConcurrencyPool = "review" | "work";
+
+export interface JobSchedule {
+	/** Serial lane keys this job attaches to; jobs sharing any lane execute strictly in admission order. */
+	lanes: string[];
+	/** Bounded concurrency pool, or null when a single serial lane already caps concurrency to 1. */
+	pool: ConcurrencyPool | null;
+}
+
+export interface JobSchedulePolicy {
+	maxConcurrentReviews?: number | undefined;
+	/** Reserved for future concurrent work scheduling; <= 1 keeps work on a single per-repo serial lane. */
+	maxConcurrentWork?: number | undefined;
+}
+
+export function resolveMaxConcurrentReviews(value: number | undefined): number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1
+		? value
+		: DEFAULT_MAX_CONCURRENT_REVIEWS;
+}
+
+export function resolveMaxConcurrentWork(value: number | undefined): number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1
+		? value
+		: DEFAULT_MAX_CONCURRENT_WORK;
+}
+
+export function workLaneForRequest(
+	request: Extract<JobRequest, { kind: "work" }>,
+	idempotencyKey?: string,
+	maxConcurrentWork = DEFAULT_MAX_CONCURRENT_WORK,
+): string {
+	if (maxConcurrentWork <= 1) return WORK_SERIAL_LANE;
+	if (request.source.type === "pull_request") return `work:pr:${request.source.number}`;
+	if (request.source.type === "issue") return `work:issue:${request.source.number}`;
+	return idempotencyKey ? `work:generated:${idempotencyKey}` : WORK_SERIAL_LANE;
+}
+
+export function jobScheduleForRequest(
+	request: JobRequest,
+	options?: { idempotencyKey?: string; policy?: JobSchedulePolicy },
+): JobSchedule | null {
+	if (request.kind === "review") {
+		return {
+			lanes: [`review:pr:${request.source.number}`],
+			pool: "review",
+		};
+	}
+	if (request.kind === "work") {
+		const maxWork = resolveMaxConcurrentWork(options?.policy?.maxConcurrentWork);
+		const workLane = workLaneForRequest(request, options?.idempotencyKey, maxWork);
+		const lanes =
+			request.source.type === "pull_request"
+				? [workLane, `review:pr:${request.source.number}`]
+				: [workLane];
+		return {
+			lanes,
+			pool: maxWork > 1 ? "work" : null,
+		};
+	}
+	return null;
+}
+
+export function poolLimitFor(pool: ConcurrencyPool, policy?: JobSchedulePolicy): number {
+	return pool === "review"
+		? resolveMaxConcurrentReviews(policy?.maxConcurrentReviews)
+		: resolveMaxConcurrentWork(policy?.maxConcurrentWork);
+}
+
+function ensureLanes(doc: RepoDocValue): Record<string, number> {
+	if (!doc.lanes || typeof doc.lanes !== "object") {
+		doc.lanes = {};
+	}
+	return doc.lanes;
+}
+
+function ensureActiveSlots(doc: RepoDocValue): Record<string, number[]> {
+	if (!doc.activeSlots || typeof doc.activeSlots !== "object") {
+		doc.activeSlots = {};
+	}
+	return doc.activeSlots;
+}
+
+export function getLaneTail(doc: RepoDocValue, lane: string): number | null {
+	if (lane === WORK_SERIAL_LANE) {
+		return doc.tailTaskId ?? null;
+	}
+	const lanes = doc.lanes as Record<string, number> | undefined;
+	const tail = lanes?.[lane];
+	return typeof tail === "number" ? tail : null;
+}
+
+export function setLaneTail(doc: RepoDocValue, lane: string, taskId: number): void {
+	if (lane === WORK_SERIAL_LANE) {
+		doc.tailTaskId = taskId;
+		return;
+	}
+	const lanes = ensureLanes(doc);
+	lanes[lane] = taskId;
+}
+
+export function getLanePredecessors(
+	doc: RepoDocValue,
+	lanes: readonly string[],
+	excludeTaskId?: number,
+): number[] {
+	const predecessors: number[] = [];
+	for (const lane of lanes) {
+		const tail = getLaneTail(doc, lane);
+		if (tail !== null && tail !== excludeTaskId && !predecessors.includes(tail)) {
+			predecessors.push(tail);
+		}
+	}
+	return predecessors;
+}
+
+export function setLaneTails(
+	doc: RepoDocValue,
+	lanes: readonly string[],
+	taskId: number,
+): void {
+	for (const lane of lanes) {
+		setLaneTail(doc, lane, taskId);
+	}
+}
+
+export function getPoolSlots(doc: RepoDocValue, pool: ConcurrencyPool): number[] {
+	const slots = (doc.activeSlots as Record<string, number[]> | undefined)?.[pool];
+	return Array.isArray(slots) ? slots.filter((id) => typeof id === "number") : [];
+}
+
+export function setPoolSlots(
+	doc: RepoDocValue,
+	pool: ConcurrencyPool,
+	taskIds: number[],
+): void {
+	const activeSlots = ensureActiveSlots(doc);
+	if (taskIds.length === 0) {
+		delete activeSlots[pool];
+	} else {
+		activeSlots[pool] = taskIds;
+	}
+}
+
+export function releaseTaskScheduling(doc: RepoDocValue, taskId: number): void {
+	const activeSlots = doc.activeSlots as Record<string, number[]> | undefined;
+	if (activeSlots && typeof activeSlots === "object") {
+		for (const pool of Object.keys(activeSlots)) {
+			const current = activeSlots[pool];
+			if (!Array.isArray(current)) continue;
+			const next = current.filter((id) => id !== taskId);
+			if (next.length !== current.length) {
+				if (next.length === 0) delete activeSlots[pool];
+				else activeSlots[pool] = next;
+			}
+		}
+	}
+	const lanes = doc.lanes as Record<string, number> | undefined;
+	if (lanes && typeof lanes === "object") {
+		for (const lane of Object.keys(lanes)) {
+			if (lanes[lane] === taskId) {
+				delete lanes[lane];
+			}
+		}
+	}
+}

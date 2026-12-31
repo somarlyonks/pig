@@ -22,6 +22,7 @@ import {
 import type { JobRequest } from "../jobs/types.ts";
 import type {
 	AgentSettings,
+	CancelScope,
 	CodingJobContext,
 	JobCrashHooks,
 	JobInfo,
@@ -68,6 +69,16 @@ import {
 import { repoKey } from "../repositories.ts";
 import { ProgressComment } from "./progress.ts";
 import {
+	getLanePredecessors,
+	getPoolSlots,
+	jobScheduleForRequest,
+	poolLimitFor,
+	releaseTaskScheduling,
+	setLaneTails,
+	setPoolSlots,
+	type ConcurrencyPool,
+} from "./schedule.ts";
+import {
 	CODING_NEEDS_HOST_MESSAGE,
 	type JobTaskInput,
 	type JobTaskCheckpoint,
@@ -94,7 +105,11 @@ export interface JobTaskDeps {
 	configLoader: RepoConfigLoader;
 	models: Models;
 	harness: Harness;
-	cancelRepoJobs(repo: string, exceptTaskId: TaskId): Promise<{ cancelled: number; running: number }>;
+	cancelRepoJobs(
+		repo: string,
+		exceptTaskId: TaskId,
+		scope?: CancelScope,
+	): Promise<{ cancelled: number; running: number }>;
 	/** Where this host runs coding briefs; also what names the task. */
 	coding: CodingHost;
 	decisionFetch?: typeof globalThis.fetch;
@@ -209,6 +224,9 @@ interface PreparedJob {
 }
 
 function progressIssueNumber(request: JobRequest, checkpoint: JsonValue | null): number | null {
+	if (request.origin === "console" && request.kind === "control" && request.action === "cancel") {
+		return null;
+	}
 	const source = request.source;
 	if (source.type === "issue" || source.type === "pull_request") return source.number;
 	if (source.type === "generated") {
@@ -252,7 +270,12 @@ async function commitJobUpdate(
 		await patchRepoJobIndex(tx, task.input.repo, task.id, patch, () =>
 			fallbackIndexEntry(task, doc),
 		);
-		return update.transition ? update.transition(current) : undefined;
+		const transition = update.transition ? update.transition(current) : undefined;
+		if (transition?.status === "terminal") {
+			const repoDoc = await tx.doc(RepoDoc, repoKey(task.input.repo), null);
+			releaseTaskScheduling(repoDoc, Number(task.id));
+		}
+		return transition;
 	}, context);
 }
 
@@ -380,7 +403,7 @@ function buildBaseContext(
 			base.checkpoint = value;
 		},
 		setProgressAnchor: (issueNumber) => progress.setIssueNumber(issueNumber),
-		cancelRepositoryJobs: () => deps.cancelRepoJobs(input.repo, task.id),
+		cancelRepositoryJobs: (scope) => deps.cancelRepoJobs(input.repo, task.id, scope),
 		addEvent: async (level, message) => {
 			if (level === "debug") {
 				deps.logger.debug(message);
@@ -638,6 +661,119 @@ async function persistResolvedIntent(
 	});
 }
 
+async function collectLivePoolHolders(
+	tx: Parameters<Parameters<JobRuntime["commit"]>[0]>[0],
+	repoDoc: Parameters<typeof getPoolSlots>[0],
+	pool: ConcurrencyPool,
+	selfId: number,
+): Promise<number[]> {
+	const liveHolders: number[] = [];
+	const seen = new Set<number>();
+	for (const holderId of getPoolSlots(repoDoc, pool)) {
+		if (seen.has(holderId)) continue;
+		seen.add(holderId);
+		if (holderId === selfId) {
+			liveHolders.push(holderId);
+			continue;
+		}
+		const holder = await tx.task(holderId as TaskId);
+		if (holder && holder.state.status !== "terminal") {
+			liveHolders.push(holderId);
+		}
+	}
+	return liveHolders;
+}
+
+function clearPredecessors(checkpoint: JobTaskCheckpoint): JobTaskCheckpoint {
+	return {
+		phase: checkpoint.phase,
+		previousTaskId: null,
+		attempt: checkpoint.attempt,
+		...(checkpoint.chained ? { chained: true } : {}),
+	};
+}
+
+function pendingPredecessors(checkpoint: JobTaskCheckpoint): number[] {
+	if (checkpoint.previousTaskIds && checkpoint.previousTaskIds.length > 0) {
+		return checkpoint.previousTaskIds;
+	}
+	return checkpoint.previousTaskId !== null ? [checkpoint.previousTaskId] : [];
+}
+
+async function acquireConcurrencySlot(
+	deps: JobTaskDeps,
+	task: JobTask,
+	runtime: JobRuntime,
+	context: Context,
+	pool: ConcurrencyPool,
+	options?: {
+		markRunning?: boolean;
+		resolvedIntent?: JsonValue | null;
+	},
+): Promise<boolean> {
+	const limit = poolLimitFor(pool, deps.config);
+	let acquired = false;
+	await runtime.commit(async (tx, current) => {
+		const repoDoc = await tx.doc(RepoDoc, repoKey(task.input.repo), null);
+		const selfId = Number(task.id);
+		const liveHolders = await collectLivePoolHolders(tx, repoDoc, pool, selfId);
+
+		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+		if (options?.resolvedIntent !== undefined && options.resolvedIntent !== null) {
+			doc.resolvedIntent = options.resolvedIntent;
+		}
+		const alreadyHeld = liveHolders.includes(selfId);
+		const nextCheckpoint = clearPredecessors(current.state.checkpoint);
+
+		if (alreadyHeld || liveHolders.length < limit) {
+			acquired = true;
+			setPoolSlots(repoDoc, pool, alreadyHeld ? liveHolders : [...liveHolders, selfId]);
+			if (options?.markRunning) {
+				doc.status = "running";
+				doc.attempt = nextCheckpoint.attempt;
+			}
+			doc.updatedAt = runtime.now();
+			await patchRepoJobIndex(
+				tx,
+				task.input.repo,
+				task.id,
+				{
+					kind: resolvedJobKind(task.input, doc.resolvedIntent),
+					...(options?.markRunning
+						? { status: "running", attempts: nextCheckpoint.attempt }
+						: {}),
+				},
+				() => fallbackIndexEntry(task, doc),
+			);
+			return {
+				status: "running",
+				checkpoint: nextCheckpoint,
+			};
+		}
+
+		setPoolSlots(repoDoc, pool, liveHolders);
+		doc.status = "queued";
+		doc.updatedAt = runtime.now();
+		await patchRepoJobIndex(
+			tx,
+			task.input.repo,
+			task.id,
+			{
+				kind: resolvedJobKind(task.input, doc.resolvedIntent),
+				status: "waiting",
+			},
+			() => fallbackIndexEntry(task, doc),
+		);
+		return {
+			status: "waiting",
+			on: liveHolders as TaskId[],
+			policy: "any",
+			checkpoint: nextCheckpoint,
+		};
+	}, context);
+	return acquired;
+}
+
 async function runPhase(
 	deps: JobTaskDeps,
 	getGitToken: InstallationTokenLookup,
@@ -646,29 +782,56 @@ async function runPhase(
 	context: Context,
 ): Promise<void> {
 	const state = task.state.checkpoint;
-	if (state.previousTaskId !== null) {
-		const previous = await runtime.getTask(state.previousTaskId as TaskId, context);
-		if (previous && previous.state.status !== "terminal") {
+	const predecessors = pendingPredecessors(state);
+	if (predecessors.length > 0) {
+		const livePredecessors: TaskId[] = [];
+		for (const predId of predecessors) {
+			const previous = await runtime.getTask(predId as TaskId, context);
+			if (previous && previous.state.status !== "terminal") {
+				livePredecessors.push(predId as TaskId);
+			}
+		}
+		if (livePredecessors.length > 0) {
 			await commitJobUpdate(task, runtime, context, {
 				index: { status: "waiting" },
 				transition: () => ({
 					status: "waiting",
-					on: [state.previousTaskId as TaskId],
+					on: livePredecessors,
 					policy: "allSettled",
-					checkpoint: { ...state, previousTaskId: null },
+					checkpoint: clearPredecessors(state),
 				}),
 			});
 			return;
 		}
 	}
 
-	await commitJobUpdate(task, runtime, context, {
-		doc: (doc) => {
-			doc.status = "running";
-			doc.attempt = state.attempt;
-		},
-		index: { status: "running", attempts: state.attempt },
-	});
+	const initialSchedule = runsCoding(deps)
+		? jobScheduleForRequest(task.input.request, {
+				idempotencyKey: task.input.idempotencyKey,
+				policy: deps.config,
+			})
+		: null;
+	if (initialSchedule?.pool) {
+		const acquired = await acquireConcurrencySlot(
+			deps,
+			task,
+			runtime,
+			context,
+			initialSchedule.pool,
+			{ markRunning: true },
+		);
+		if (!acquired) {
+			return;
+		}
+	} else {
+		await commitJobUpdate(task, runtime, context, {
+			doc: (doc) => {
+				doc.status = "running";
+				doc.attempt = state.attempt;
+			},
+			index: { status: "running", attempts: state.attempt },
+		});
+	}
 
 	const jobDoc = await readJobDoc(deps.harness, task.id, context);
 	const progress = createProgress(deps, task, runtime, context, jobDoc);
@@ -702,57 +865,121 @@ async function runPhase(
 				(request.kind === "work" || request.kind === "review") &&
 				runsCoding(deps)
 			) {
-				if (!state.chained) {
+				const schedule = jobScheduleForRequest(request, {
+					idempotencyKey: task.input.idempotencyKey,
+					policy: deps.config,
+				});
+				if (schedule && !state.chained) {
 					let waited = false;
+					const limit = schedule.pool ? poolLimitFor(schedule.pool, deps.config) : 0;
 					await runtime.commit(async (tx, current) => {
 						// The chain tail is keyed by the repository, so an intent recorded
-						// under an older spelling of the name has to attach to the same chain
-						// as the jobs admitted after the key became canonical.
+						// under an older spelling of the name has to attach to the same lane
+						// as jobs admitted after the key became canonical.
 						const repoDoc = await tx.doc(RepoDoc, repoKey(task.input.repo), null);
-						const predecessor = repoDoc.tailTaskId;
-						const previous =
-							predecessor !== null && predecessor !== Number(task.id)
-								? await tx.task(predecessor as TaskId)
-								: undefined;
-						repoDoc.tailTaskId = Number(task.id);
+						const selfId = Number(task.id);
+						const lanePredecessors = getLanePredecessors(repoDoc, schedule.lanes, selfId);
+						const livePredecessors: TaskId[] = [];
+						for (const predId of lanePredecessors) {
+							const previous = await tx.task(predId as TaskId);
+							if (previous && previous.state.status !== "terminal") {
+								livePredecessors.push(predId as TaskId);
+							}
+						}
+						const mustWaitLane = livePredecessors.length > 0;
+
+						const liveHolders =
+							!mustWaitLane && schedule.pool
+								? await collectLivePoolHolders(tx, repoDoc, schedule.pool, selfId)
+								: [];
+
+						setLaneTails(repoDoc, schedule.lanes, selfId);
 						const doc = await tx.doc(JobDoc, jobKey(task.id), null);
 						if (resolvedNow !== null) {
 							doc.resolvedIntent = resolvedNow;
 						}
 						doc.updatedAt = runtime.now();
 						const nextCheckpoint: JobTaskCheckpoint = {
-							...current.state.checkpoint,
-							previousTaskId: null,
+							...clearPredecessors(current.state.checkpoint),
 							chained: true,
 						};
-						const mustWait = Boolean(previous && previous.state.status !== "terminal");
-						if (mustWait) {
+
+						if (mustWaitLane) {
 							waited = true;
 							doc.status = "queued";
+							await patchRepoJobIndex(
+								tx,
+								task.input.repo,
+								task.id,
+								{
+									kind: resolvedJobKind(task.input, doc.resolvedIntent),
+									status: "waiting",
+								},
+								() => fallbackIndexEntry(task, doc),
+							);
+							return {
+								status: "waiting",
+								on: livePredecessors,
+								policy: "allSettled",
+								checkpoint: nextCheckpoint,
+							};
 						}
+
+						if (schedule.pool) {
+							const alreadyHeld = liveHolders.includes(selfId);
+							if (!alreadyHeld && liveHolders.length >= limit) {
+								waited = true;
+								setPoolSlots(repoDoc, schedule.pool, liveHolders);
+								doc.status = "queued";
+								await patchRepoJobIndex(
+									tx,
+									task.input.repo,
+									task.id,
+									{
+										kind: resolvedJobKind(task.input, doc.resolvedIntent),
+										status: "waiting",
+									},
+									() => fallbackIndexEntry(task, doc),
+								);
+								return {
+									status: "waiting",
+									on: liveHolders as TaskId[],
+									policy: "any",
+									checkpoint: nextCheckpoint,
+								};
+							}
+							setPoolSlots(
+								repoDoc,
+								schedule.pool,
+								alreadyHeld ? liveHolders : [...liveHolders, selfId],
+							);
+						}
+
 						await patchRepoJobIndex(
 							tx,
 							task.input.repo,
 							task.id,
-							{
-								kind: resolvedJobKind(task.input, doc.resolvedIntent),
-								...(mustWait ? { status: "waiting" } : {}),
-							},
+							{ kind: resolvedJobKind(task.input, doc.resolvedIntent) },
 							() => fallbackIndexEntry(task, doc),
 						);
-						return mustWait
-							? {
-									status: "waiting",
-									on: [predecessor as TaskId],
-									policy: "allSettled",
-									checkpoint: nextCheckpoint,
-								}
-							: {
-									status: "running",
-									checkpoint: nextCheckpoint,
-								};
+						return {
+							status: "running",
+							checkpoint: nextCheckpoint,
+						};
 					}, context);
 					if (waited) {
+						return;
+					}
+				} else if (schedule?.pool) {
+					const acquired = await acquireConcurrencySlot(
+						deps,
+						task,
+						runtime,
+						context,
+						schedule.pool,
+						{ resolvedIntent: resolvedNow },
+					);
+					if (!acquired) {
 						return;
 					}
 				} else if (resolvedNow !== null) {
@@ -894,6 +1121,7 @@ export function createJobTask(deps: JobTaskDeps): JobTaskDefinition {
 		initial: (input) => ({
 			phase: "run",
 			previousTaskId: input.previousTaskId,
+			...(input.previousTaskIds ? { previousTaskIds: input.previousTaskIds } : {}),
 			attempt: 1,
 		}),
 		phases: {
