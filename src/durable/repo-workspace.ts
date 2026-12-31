@@ -1,14 +1,4 @@
-import {
-	closeSync,
-	constants,
-	fstatSync,
-	lstatSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	realpathSync,
-	writeFileSync,
-} from "node:fs";
+import { constants, lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import {
 	CheckoutPathError,
@@ -42,15 +32,15 @@ function assertWithinRoot(candidate: string, rootPrefix: string, originalPath: s
 
 /**
  * Resolves a repository-relative path inside `repoDir` while walking every
- * component with `lstatSync` and verifying `realpathSync` containment. Rejects
+ * component with `lstat` and verifying `realpath` containment. Rejects
  * any existing or dangling symbolic link segment and any path that escapes the
  * checkout root.
  */
-export function resolveCheckoutPath(repoDir: string, path: string): string {
+export async function resolveCheckoutPath(repoDir: string, path: string): Promise<string> {
 	if (!isSafeRepositoryPath(path)) {
 		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
 	}
-	const realRoot = realpathSync(repoDir);
+	const realRoot = await realpath(repoDir);
 	const rootPrefix = rootPrefixFor(realRoot);
 	const segments = path.split("/");
 
@@ -61,7 +51,7 @@ export function resolveCheckoutPath(repoDir: string, path: string): string {
 
 		let stat;
 		try {
-			stat = lstatSync(current);
+			stat = await lstat(current);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
 				const finalPath = resolve(realRoot, ...segments);
@@ -74,14 +64,26 @@ export function resolveCheckoutPath(repoDir: string, path: string): string {
 		if (stat.isSymbolicLink()) {
 			throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
 		}
-		assertWithinRoot(realpathSync(current), rootPrefix, path);
+		assertWithinRoot(await realpath(current), rootPrefix, path);
 	}
 
 	return current;
 }
 
-function ensureCheckoutParentDirs(repoDir: string, path: string): string {
-	const realRoot = realpathSync(repoDir);
+/**
+ * Safely writes a file inside `repoDir` in a single-pass parent walk, rejecting
+ * symlinked parents or targets, creating missing parent directories, and opening
+ * the target with `O_NOFOLLOW` to prevent TOCTOU symlink races.
+ */
+export async function writeCheckoutFile(
+	repoDir: string,
+	path: string,
+	content: string | Uint8Array,
+): Promise<void> {
+	if (!isSafeRepositoryPath(path)) {
+		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
+	}
+	const realRoot = await realpath(repoDir);
 	const rootPrefix = rootPrefixFor(realRoot);
 	const segments = path.split("/");
 	const parentSegments = segments.slice(0, -1);
@@ -91,48 +93,46 @@ function ensureCheckoutParentDirs(repoDir: string, path: string): string {
 		current = resolve(current, segment);
 		assertWithinRoot(current, rootPrefix, path);
 		try {
-			mkdirSync(current);
+			await mkdir(current);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
 				throw error;
 			}
-			const stat = lstatSync(current);
+			const stat = await lstat(current);
 			if (stat.isSymbolicLink()) {
 				throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
 			}
 			if (!stat.isDirectory()) {
 				throw new CheckoutPathError(`Workspace path parent is not a directory: ${path}`);
 			}
-			assertWithinRoot(realpathSync(current), rootPrefix, path);
+			assertWithinRoot(await realpath(current), rootPrefix, path);
 		}
 	}
 
-	const finalPath = resolve(realRoot, ...segments);
+	const finalPath = resolve(current, segments[segments.length - 1]!);
 	assertWithinRoot(finalPath, rootPrefix, path);
-	return finalPath;
-}
+	try {
+		const targetStat = await lstat(finalPath);
+		if (targetStat.isSymbolicLink()) {
+			throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
+		}
+		assertWithinRoot(await realpath(finalPath), rootPrefix, path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			throw error;
+		}
+	}
 
-/**
- * Safely writes a file inside `repoDir`, rejecting symlinked parents or targets
- * and opening the target with `O_NOFOLLOW` to prevent TOCTOU symlink races.
- */
-export function writeCheckoutFile(
-	repoDir: string,
-	path: string,
-	content: string | Uint8Array,
-): void {
-	resolveCheckoutPath(repoDir, path);
-	const absolute = ensureCheckoutParentDirs(repoDir, path);
 	const flags =
 		constants.O_WRONLY |
 		constants.O_CREAT |
 		constants.O_TRUNC |
 		(constants.O_NOFOLLOW ?? 0);
-	const fd = openSync(absolute, flags, 0o666);
+	const handle = await open(finalPath, flags, 0o666);
 	try {
-		writeFileSync(fd, content);
+		await handle.writeFile(content);
 	} finally {
-		closeSync(fd);
+		await handle.close();
 	}
 }
 
@@ -142,18 +142,18 @@ export function writeCheckoutFile(
  * regular file (e.g. directory or FIFO), while rejecting any symlink traversal
  * or checkout escape.
  */
-export function readCheckoutTextFile(repoDir: string, path: string): string | null {
+export async function readCheckoutTextFile(repoDir: string, path: string): Promise<string | null> {
 	let absolute: string;
 	try {
-		absolute = resolveCheckoutPath(repoDir, path);
+		absolute = await resolveCheckoutPath(repoDir, path);
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT" || code === "ENOTDIR") return null;
 		throw error;
 	}
-	let fd: number;
+	let handle: FileHandle;
 	try {
-		fd = openSync(
+		handle = await open(
 			absolute,
 			constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
 		);
@@ -163,10 +163,10 @@ export function readCheckoutTextFile(repoDir: string, path: string): string | nu
 		throw error;
 	}
 	try {
-		if (!fstatSync(fd).isFile()) return null;
-		return readFileSync(fd, "utf8");
+		if (!(await handle.stat()).isFile()) return null;
+		return await handle.readFile("utf8");
 	} finally {
-		closeSync(fd);
+		await handle.close();
 	}
 }
 
@@ -207,7 +207,7 @@ export class RepoWorkspace implements WorkArtifactWorkspace {
 	}
 
 	async writeFile(path: string, content: string | Uint8Array): Promise<void> {
-		writeCheckoutFile(this.repoDir, path, content);
+		await writeCheckoutFile(this.repoDir, path, content);
 	}
 
 	async readTextFile(path: string): Promise<string | null> {

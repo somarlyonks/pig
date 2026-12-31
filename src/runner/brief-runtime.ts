@@ -552,7 +552,10 @@ function ensureProxiedProvider(
 	);
 }
 
-export function readOptionalText(repoDir: string, relativePath: string): string | null {
+export async function readOptionalText(
+	repoDir: string,
+	relativePath: string,
+): Promise<string | null> {
 	return readCheckoutTextFile(repoDir, relativePath);
 }
 
@@ -708,8 +711,12 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 	return { status: "ready", diffIndex, sandbox };
 }
 
-function writeRepoContextFile(repoDir: string, relativePath: string, content: string): void {
-	writeCheckoutFile(repoDir, relativePath, content);
+async function writeRepoContextFile(
+	repoDir: string,
+	relativePath: string,
+	content: string,
+): Promise<void> {
+	await writeCheckoutFile(repoDir, relativePath, content);
 }
 
 interface ActiveBriefControl {
@@ -1178,7 +1185,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					(await this.readSubmittedReview(conversation.id)) ??
 					(params.sandbox
 						? null
-						: parseReviewContent(readOptionalText(params.cwd, ".pig/review.json")));
+						: parseReviewContent(await readOptionalText(params.cwd, ".pig/review.json")));
 				if (existingReview) {
 					const page = await readConversationText(conversation, BACKGROUND_CONTEXT);
 					return {
@@ -1356,7 +1363,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					if (setupSignal.aborted) {
 						return;
 					}
-					writeRepoContextFile(
+					await writeRepoContextFile(
 						repoDir,
 						".pig/context/pr.json",
 						JSON.stringify(
@@ -1465,7 +1472,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				run.submittedReview ??
 				(sandbox
 					? null
-					: parseReviewContent(readOptionalText(repoDir, ".pig/review.json"))) ??
+					: parseReviewContent(await readOptionalText(repoDir, ".pig/review.json"))) ??
 				parseReviewRecord(extractJsonObject(run.finalText));
 
 			const diffIndexFormat = brief.diffIndexFormat === "ranges" ? "ranges" : "flat";

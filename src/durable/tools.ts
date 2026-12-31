@@ -109,7 +109,7 @@ function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv 
 
 			if (SINGLE_PATH_ENV_METHODS.has(property)) {
 				return async (targetPath: unknown, ...rest: unknown[]) => {
-					if (typeof targetPath !== "string" || !isPathInsideCheckout(cwd, targetPath)) {
+					if (typeof targetPath !== "string" || !(await isPathInsideCheckout(cwd, targetPath))) {
 						return err(checkoutDeniedError(String(targetPath ?? "")));
 					}
 					return bound(targetPath, ...rest);
@@ -118,7 +118,7 @@ function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv 
 
 			if (RESOLVING_PATH_ENV_METHODS.has(property)) {
 				return async (targetPath: unknown, ...rest: unknown[]) => {
-					if (typeof targetPath !== "string" || !isPathInsideCheckout(cwd, targetPath)) {
+					if (typeof targetPath !== "string" || !(await isPathInsideCheckout(cwd, targetPath))) {
 						return err(checkoutDeniedError(String(targetPath ?? "")));
 					}
 					const result = (await bound(targetPath, ...rest)) as {
@@ -127,7 +127,7 @@ function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv 
 					};
 					if (
 						result.ok &&
-						(typeof result.value !== "string" || !isPathInsideCheckout(cwd, result.value))
+						(typeof result.value !== "string" || !(await isPathInsideCheckout(cwd, result.value)))
 					) {
 						return err(checkoutDeniedError(String(result.value ?? targetPath)));
 					}
@@ -137,10 +137,13 @@ function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv 
 
 			if (property === "renameFile") {
 				return async (sourcePath: unknown, destinationPath: unknown, ...rest: unknown[]) => {
-					if (typeof sourcePath !== "string" || !isPathInsideCheckout(cwd, sourcePath)) {
+					if (typeof sourcePath !== "string" || !(await isPathInsideCheckout(cwd, sourcePath))) {
 						return err(checkoutDeniedError(String(sourcePath ?? "")));
 					}
-					if (typeof destinationPath !== "string" || !isPathInsideCheckout(cwd, destinationPath)) {
+					if (
+						typeof destinationPath !== "string" ||
+						!(await isPathInsideCheckout(cwd, destinationPath))
+					) {
 						return err(checkoutDeniedError(String(destinationPath ?? "")));
 					}
 					return bound(sourcePath, destinationPath, ...rest);
@@ -154,7 +157,7 @@ function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv 
 					}
 					for (const item of targets as readonly WatchTarget[]) {
 						const targetPath = item?.path;
-						if (typeof targetPath !== "string" || !isPathInsideCheckout(cwd, targetPath)) {
+						if (typeof targetPath !== "string" || !(await isPathInsideCheckout(cwd, targetPath))) {
 							return err(checkoutDeniedError(String(targetPath ?? "")));
 						}
 					}
@@ -180,8 +183,8 @@ export function wrapCheckoutBoundedTool<T extends ToolRegistration>(tool: T): T 
 			const normalized = normalizePiDurableToolPath(candidate);
 			if (
 				!cwd ||
-				!isPathInsideCheckout(cwd, candidate) ||
-				!isPathInsideCheckout(cwd, normalized)
+				!(await isPathInsideCheckout(cwd, candidate)) ||
+				(normalized !== candidate && !(await isPathInsideCheckout(cwd, normalized)))
 			) {
 				return textResult(
 					`Access denied: path "${candidate}" resolves outside the checkout.`,
@@ -393,7 +396,7 @@ export const reviewWriteGuard = hook(ToolTask, {
 		}
 		const agent = await api.snapshot(AgentDoc, api.conversationId, context);
 		const cwd = agent?.cwd;
-		if (!cwd || !isSafeReviewWriteTarget(cwd, path)) {
+		if (!cwd || !(await isSafeReviewWriteTarget(cwd, path))) {
 			return {
 				block: "Review jobs may only write .pig/review.json inside the checkout without symlinks.",
 			};

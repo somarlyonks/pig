@@ -1,5 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { lstat, readlink, realpath, rm, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isSafeRepositoryPath } from "./diff.ts";
 
@@ -80,23 +79,34 @@ function hasDisallowedSchemeOrHomePrefix(rawPath: string): boolean {
 	return /^file:\/\//i.test(rawPath);
 }
 
+interface ResolvedCheckoutPath {
+	realRoot: string;
+	resolvedPath: string;
+	rootExists: boolean;
+}
+
 /**
  * Resolves `rawPath` left-to-right inside `rootDir` (matching kernel `namei`
- * semantics), expanding every symlink component via `lstatSync` + `readlinkSync`
- * before processing any subsequent `..` segment. Returns the resolved path
- * inside `realpathSync(rootDir)` or `null` if invalid, cyclic, or escaping.
+ * semantics), expanding every symlink component via `lstat` + `readlink`
+ * before processing any subsequent `..` segment. Returns the resolved path and
+ * `realpath(rootDir)` or `null` if invalid, cyclic, or escaping.
  */
-function resolveCheckoutPath(rootDir: string, rawPath: string): string | null {
+async function resolveCheckoutPath(
+	rootDir: string,
+	rawPath: string,
+): Promise<ResolvedCheckoutPath | null> {
 	if (!rootDir || rootDir.includes("\0")) return null;
 	if (!rawPath || rawPath.includes("\0")) return null;
 	if (hasDisallowedSchemeOrHomePrefix(rawPath)) return null;
 
 	const resolvedRoot = resolve(rootDir);
 	let realRoot: string;
+	let rootExists = true;
 	try {
-		realRoot = realpathSync(resolvedRoot);
+		realRoot = await realpath(resolvedRoot);
 	} catch {
 		realRoot = resolvedRoot;
+		rootExists = false;
 	}
 
 	let current = realRoot;
@@ -130,7 +140,7 @@ function resolveCheckoutPath(rootDir: string, rawPath: string): string | null {
 
 		let stat;
 		try {
-			stat = lstatSync(candidate);
+			stat = await lstat(candidate);
 		} catch (error) {
 			if (isMissingPathError(error)) {
 				missing = true;
@@ -146,7 +156,7 @@ function resolveCheckoutPath(rootDir: string, rawPath: string): string | null {
 
 			let linkTarget: string;
 			try {
-				linkTarget = readlinkSync(candidate);
+				linkTarget = await readlink(candidate);
 			} catch {
 				return null;
 			}
@@ -171,52 +181,49 @@ function resolveCheckoutPath(rootDir: string, rawPath: string): string | null {
 		current = candidate;
 	}
 
-	return isWithinRoot(realRoot, current) ? current : null;
+	return isWithinRoot(realRoot, current)
+		? { realRoot, resolvedPath: current, rootExists }
+		: null;
 }
 
 /**
  * Verifies that `rawPath` resolves strictly inside `rootDir` by walking every
- * path component with `lstatSync` and resolving symbolic links (including
- * dangling links and multi-hop chains) with `readlinkSync`, while rejecting
+ * path component with `lstat` and resolving symbolic links (including
+ * dangling links and multi-hop chains) with `readlink`, while rejecting
  * home-directory (`~`) and `file://` expansions that `NodeExecutionEnv` would
  * resolve outside the checkout.
  */
-export function isPathInsideCheckout(rootDir: string, rawPath: string): boolean {
-	return resolveCheckoutPath(rootDir, rawPath) !== null;
+export async function isPathInsideCheckout(rootDir: string, rawPath: string): Promise<boolean> {
+	return (await resolveCheckoutPath(rootDir, rawPath)) !== null;
 }
 
 /**
  * Verifies that `rawPath` resolves directly to `.pig/review.json` inside
- * `realpathSync(rootDir)` and that neither `.pig` nor `.pig/review.json` is a
+ * `realpath(rootDir)` and that neither `.pig` nor `.pig/review.json` is a
  * symlink (whether existing or dangling).
  */
-export function isSafeReviewWriteTarget(rootDir: string, rawPath: string): boolean {
+export async function isSafeReviewWriteTarget(rootDir: string, rawPath: string): Promise<boolean> {
 	if (rawPath.includes("\\")) {
 		return false;
 	}
-	const resolvedTarget = resolveCheckoutPath(rootDir, rawPath);
-	if (resolvedTarget === null) {
+	const resolved = await resolveCheckoutPath(rootDir, rawPath);
+	if (resolved === null || !resolved.rootExists) {
 		return false;
 	}
-	let realRoot: string;
-	try {
-		realRoot = realpathSync(resolve(rootDir));
-	} catch {
-		return false;
-	}
+	const { realRoot, resolvedPath } = resolved;
 
 	const pigDir = join(realRoot, ".pig");
 	const reviewFile = join(pigDir, "review.json");
-	if (resolvedTarget !== reviewFile) {
+	if (resolvedPath !== reviewFile) {
 		return false;
 	}
 
 	try {
-		const pigStats = lstatSync(pigDir);
+		const pigStats = await lstat(pigDir);
 		if (pigStats.isSymbolicLink() || !pigStats.isDirectory()) {
 			return false;
 		}
-		if (!isWithinRoot(realRoot, realpathSync(pigDir))) {
+		if (!isWithinRoot(realRoot, await realpath(pigDir))) {
 			return false;
 		}
 	} catch (error) {
@@ -226,11 +233,11 @@ export function isSafeReviewWriteTarget(rootDir: string, rawPath: string): boole
 	}
 
 	try {
-		const reviewStats = lstatSync(reviewFile);
+		const reviewStats = await lstat(reviewFile);
 		if (reviewStats.isSymbolicLink() || !reviewStats.isFile()) {
 			return false;
 		}
-		if (!isWithinRoot(realRoot, realpathSync(reviewFile))) {
+		if (!isWithinRoot(realRoot, await realpath(reviewFile))) {
 			return false;
 		}
 	} catch (error) {
@@ -252,19 +259,19 @@ export interface SafeCheckoutParent {
 /**
  * Validates that a repository-relative `path` is safe and that every existing
  * parent directory inside `repoDir` is a real directory contained within
- * `realpathSync(repoDir)` (never a symbolic link or checkout escape). Returns
+ * `realpath(repoDir)` (never a symbolic link or checkout escape). Returns
  * `null` if `repoDir` or any parent segment does not exist on disk.
  */
-export function assertSafeCheckoutParents(
+export async function assertSafeCheckoutParents(
 	repoDir: string,
 	path: string,
-): SafeCheckoutParent | null {
+): Promise<SafeCheckoutParent | null> {
 	if (!isSafeRepositoryPath(path)) {
 		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
 	}
 	let realRoot: string;
 	try {
-		realRoot = realpathSync(repoDir);
+		realRoot = await realpath(repoDir);
 	} catch (error) {
 		if (isMissingPathError(error)) return null;
 		throw error;
@@ -280,7 +287,7 @@ export function assertSafeCheckoutParents(
 
 		let stat;
 		try {
-			stat = lstatSync(current);
+			stat = await lstat(current);
 		} catch (error) {
 			if (isMissingPathError(error)) return null;
 			throw error;
@@ -289,7 +296,7 @@ export function assertSafeCheckoutParents(
 		if (stat.isSymbolicLink()) {
 			throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
 		}
-		assertWithinRoot(realpathSync(current), rootPrefix, path);
+		assertWithinRoot(await realpath(current), rootPrefix, path);
 	}
 
 	return {
@@ -307,7 +314,7 @@ export function assertSafeCheckoutParents(
  * touching its target.
  */
 export async function removeCheckoutPath(repoDir: string, path: string): Promise<void> {
-	const parent = assertSafeCheckoutParents(repoDir, path);
+	const parent = await assertSafeCheckoutParents(repoDir, path);
 	if (!parent) return;
 
 	const target = resolve(parent.parentDir, parent.targetName);
@@ -315,7 +322,7 @@ export async function removeCheckoutPath(repoDir: string, path: string): Promise
 
 	let targetStat;
 	try {
-		targetStat = lstatSync(target);
+		targetStat = await lstat(target);
 	} catch (error) {
 		if (isMissingPathError(error)) return;
 		throw error;
@@ -323,7 +330,7 @@ export async function removeCheckoutPath(repoDir: string, path: string): Promise
 
 	if (targetStat.isSymbolicLink()) {
 		try {
-			unlinkSync(target);
+			await unlink(target);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
 				throw error;
@@ -332,6 +339,6 @@ export async function removeCheckoutPath(repoDir: string, path: string): Promise
 		return;
 	}
 
-	assertWithinRoot(realpathSync(target), parent.rootPrefix, path);
+	assertWithinRoot(await realpath(target), parent.rootPrefix, path);
 	await rm(target, { recursive: true, force: true });
 }

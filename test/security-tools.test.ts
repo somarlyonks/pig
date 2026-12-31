@@ -51,6 +51,11 @@ import {
 	isAllowedReviewWritePath,
 } from "../src/durable/tools.ts";
 import { isPathInsideCheckout, isSafeReviewWriteTarget } from "../src/checkout-path.ts";
+import {
+	readCheckoutTextFile,
+	removeCheckoutPath,
+	writeCheckoutFile,
+} from "../src/durable/repo-workspace.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -715,7 +720,7 @@ async function runToolCallSequence(
 	}
 }
 
-test("isPathInsideCheckout rejects empty, null-byte, home, file://, traversal, and symlink escapes", () => {
+test("isPathInsideCheckout rejects empty, null-byte, home, file://, traversal, and symlink escapes", async () => {
 	const base = mkdtempSync(join(tmpdir(), "pig-checkout-path-"));
 	try {
 		const repo = join(base, "repo");
@@ -736,37 +741,40 @@ test("isPathInsideCheckout rejects empty, null-byte, home, file://, traversal, a
 		symlinkSync("sym-deep/../escaped.txt", join(repo, "tricky"));
 		symlinkSync(join(outside, "secret.txt"), join(repo, "a\\b"));
 
-		assert.equal(isPathInsideCheckout(repo, "src/app.ts"), true);
-		assert.equal(isPathInsideCheckout(repo, ".pig/review.json"), true);
-		assert.equal(isPathInsideCheckout(repo, "src/new/nested.ts"), true);
-		assert.equal(isPathInsideCheckout(repo, "..dotdot-file"), true);
+		assert.equal(await isPathInsideCheckout(repo, "src/app.ts"), true);
+		assert.equal(await isPathInsideCheckout(repo, ".pig/review.json"), true);
+		assert.equal(await isPathInsideCheckout(repo, "src/new/nested.ts"), true);
+		assert.equal(await isPathInsideCheckout(repo, "..dotdot-file"), true);
 
-		assert.equal(isPathInsideCheckout(repo, ""), false);
-		assert.equal(isPathInsideCheckout(repo, "src/app.ts\0.txt"), false);
-		assert.equal(isPathInsideCheckout(repo, "~"), false);
-		assert.equal(isPathInsideCheckout(repo, "~/.ssh/id_rsa"), false);
-		assert.equal(isPathInsideCheckout(repo, "~\\secret.txt"), false);
-		assert.equal(isPathInsideCheckout(repo, pathToFileURL(join(outside, "secret.txt")).href), false);
+		assert.equal(await isPathInsideCheckout(repo, ""), false);
+		assert.equal(await isPathInsideCheckout(repo, "src/app.ts\0.txt"), false);
+		assert.equal(await isPathInsideCheckout(repo, "~"), false);
+		assert.equal(await isPathInsideCheckout(repo, "~/.ssh/id_rsa"), false);
+		assert.equal(await isPathInsideCheckout(repo, "~\\secret.txt"), false);
 		assert.equal(
-			isPathInsideCheckout(repo, `FILE://${join(outside, "secret.txt")}`),
+			await isPathInsideCheckout(repo, pathToFileURL(join(outside, "secret.txt")).href),
 			false,
 		);
-		assert.equal(isPathInsideCheckout(repo, "../outside/secret.txt"), false);
-		assert.equal(isPathInsideCheckout(repo, join(outside, "secret.txt")), false);
-		assert.equal(isPathInsideCheckout(repo, "existing-link"), false);
-		assert.equal(isPathInsideCheckout(repo, "dangling-link"), false);
-		assert.equal(isPathInsideCheckout(repo, "dir-link/new.txt"), false);
-		assert.equal(isPathInsideCheckout(repo, "dangling-dir-link/new.txt"), false);
-		assert.equal(isPathInsideCheckout(repo, "loop-a"), false);
-		assert.equal(isPathInsideCheckout(repo, "tricky"), false);
-		assert.equal(isPathInsideCheckout(repo, "nonexistent/../src/app.ts"), false);
-		assert.equal(isPathInsideCheckout(repo, "a\\b"), false);
+		assert.equal(
+			await isPathInsideCheckout(repo, `FILE://${join(outside, "secret.txt")}`),
+			false,
+		);
+		assert.equal(await isPathInsideCheckout(repo, "../outside/secret.txt"), false);
+		assert.equal(await isPathInsideCheckout(repo, join(outside, "secret.txt")), false);
+		assert.equal(await isPathInsideCheckout(repo, "existing-link"), false);
+		assert.equal(await isPathInsideCheckout(repo, "dangling-link"), false);
+		assert.equal(await isPathInsideCheckout(repo, "dir-link/new.txt"), false);
+		assert.equal(await isPathInsideCheckout(repo, "dangling-dir-link/new.txt"), false);
+		assert.equal(await isPathInsideCheckout(repo, "loop-a"), false);
+		assert.equal(await isPathInsideCheckout(repo, "tricky"), false);
+		assert.equal(await isPathInsideCheckout(repo, "nonexistent/../src/app.ts"), false);
+		assert.equal(await isPathInsideCheckout(repo, "a\\b"), false);
 
 		assert.equal(isAllowedReviewWritePath(".pig\\review.json"), false);
-		assert.equal(isSafeReviewWriteTarget(repo, ".pig\\review.json"), false);
-		assert.equal(isSafeReviewWriteTarget(repo, "src/app.ts"), false);
-		assert.equal(isSafeReviewWriteTarget(repo, ".pig/review.json"), true);
-		assert.equal(isSafeReviewWriteTarget(repo, "./.pig/review.json"), true);
+		assert.equal(await isSafeReviewWriteTarget(repo, ".pig\\review.json"), false);
+		assert.equal(await isSafeReviewWriteTarget(repo, "src/app.ts"), false);
+		assert.equal(await isSafeReviewWriteTarget(repo, ".pig/review.json"), true);
+		assert.equal(await isSafeReviewWriteTarget(repo, "./.pig/review.json"), true);
 	} finally {
 		rmSync(base, { recursive: true, force: true });
 	}
@@ -1203,6 +1211,66 @@ test("fallback search yields to the event loop across a multi-hundred-file direc
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("async checkout guards and workspace I/O yield to the event loop while preserving symlink containment", async () => {
+	const base = mkdtempSync(join(tmpdir(), "pig-async-checkout-yield-"));
+	try {
+		const repo = join(base, "repo");
+		const outside = join(base, "outside");
+		mkdirSync(join(repo, "src", "a", "b", "c", "d"), { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		writeFileSync(join(repo, "src", "a", "b", "c", "d", "file.ts"), "export const ok = true;\n");
+		writeFileSync(join(outside, "secret.txt"), "TOP_SECRET");
+		symlinkSync(join(outside, "secret.txt"), join(repo, "escape-file"));
+		symlinkSync(outside, join(repo, "escape-dir"));
+		symlinkSync(join(outside, "dangling.txt"), join(repo, "dangling-escape"));
+
+		const guardRun = await countEventLoopYields(async () => {
+			for (let i = 0; i < 40; i += 1) {
+				assert.equal(await isPathInsideCheckout(repo, "src/a/b/c/d/file.ts"), true);
+				assert.equal(await isPathInsideCheckout(repo, "escape-file"), false);
+				assert.equal(await isPathInsideCheckout(repo, "escape-dir/secret.txt"), false);
+				assert.equal(await isPathInsideCheckout(repo, "dangling-escape"), false);
+				assert.equal(await isSafeReviewWriteTarget(repo, ".pig/review.json"), true);
+			}
+		});
+		assert.ok(
+			guardRun.yields >= 2,
+			`expected async checkout guards to yield to the event loop, got ${guardRun.yields} yields`,
+		);
+
+		const payload = "x".repeat(64 * 1024);
+		const ioRun = await countEventLoopYields(async () => {
+			for (let i = 0; i < 10; i += 1) {
+				await writeCheckoutFile(repo, ".pig/context/pr.diff", payload);
+				assert.equal(await readCheckoutTextFile(repo, ".pig/context/pr.diff"), payload);
+				await removeCheckoutPath(repo, ".pig/context/pr.diff");
+			}
+		});
+		assert.ok(
+			ioRun.yields >= 2,
+			`expected async workspace I/O helpers to yield to the event loop, got ${ioRun.yields} yields`,
+		);
+
+		await assert.rejects(
+			() => writeCheckoutFile(repo, "escape-dir/pwned.txt", "nope"),
+			/symbolic link/,
+		);
+		await assert.rejects(
+			() => writeCheckoutFile(repo, "dangling-escape", "nope"),
+			/symbolic link/,
+		);
+		await assert.rejects(
+			() => readCheckoutTextFile(repo, "escape-file"),
+			/symbolic link/,
+		);
+		assert.equal(readFileSync(join(outside, "secret.txt"), "utf8"), "TOP_SECRET");
+		assert.equal(existsSync(join(outside, "pwned.txt")), false);
+		assert.equal(existsSync(join(outside, "dangling.txt")), false);
+	} finally {
+		rmSync(base, { recursive: true, force: true });
 	}
 });
 
