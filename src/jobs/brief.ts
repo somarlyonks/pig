@@ -21,7 +21,7 @@ import type {
 	WorkBriefRequest,
 	WorkBriefResult,
 } from "../durable/runner-brief.ts";
-import type { AgentRunOptions, AgentRunResult } from "./context.ts";
+import type { AgentRunOptions, AgentRunResult, CodingJobContext } from "./context.ts";
 
 /**
  * The result of host-side review setup that has to happen before the review
@@ -99,6 +99,40 @@ export interface BriefRunner {
  */
 export function briefIdFor(repo: string, jobId: string, attempt: number): string {
 	return `${repoDigest(repo)}-${jobId}:a${attempt}`;
+}
+
+export interface BriefRequestBase {
+	briefId: string;
+	jobId: string;
+	repo: string;
+	attempt: number;
+	remoteUrl: string;
+	gitToken: string;
+	timeoutMs: number;
+	model: BriefModelSpec;
+}
+
+/**
+ * Populates the eight base fields shared by work and review briefs.
+ *
+ * `briefId` is keyed by the admitted repository string (`job.repo`), the same
+ * one the cancellation path uses: `repoInfo.fullName` is GitHub's casing,
+ * which need not match what admission stored.
+ */
+export function buildBriefBase(
+	context: Pick<CodingJobContext, "job" | "repoInfo" | "settings" | "brief">,
+	gitToken: string,
+): BriefRequestBase {
+	return {
+		briefId: briefIdFor(context.job.repo, context.job.id, context.job.attempts),
+		jobId: context.job.id,
+		repo: context.repoInfo.fullName,
+		attempt: context.job.attempts,
+		remoteUrl: context.brief.remoteUrl,
+		gitToken,
+		timeoutMs: context.settings.timeoutMs,
+		model: context.brief.model,
+	};
 }
 
 /** Everything a host needs to build a `BriefRunner` for one job attempt. */

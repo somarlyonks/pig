@@ -14,9 +14,17 @@ import {
 } from "../../durable/runner-brief.ts";
 import { skippedOutcome, type CodingJobContext, type JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
+import {
+	assertPullRequestOpen,
+	fetchPullRequestDiff,
+	isPullRequestOpen,
+	settleCall,
+	unwrapSettled,
+	type SettledResult,
+} from "../plumbing.ts";
 import type { ReviewJobRequest } from "../types.ts";
-import { assertBriefCompleted, briefIdFor, type ReviewPreparation } from "../brief.ts";
-import { asRecord } from "../../json.ts";
+import { assertBriefCompleted, buildBriefBase, type ReviewPreparation } from "../brief.ts";
+import { asRecord, readNumber, readString } from "../../json.ts";
 
 const MAX_FILES = 300;
 const BASE_REVIEW_TURNS = 40;
@@ -43,27 +51,6 @@ type ChangedFile = ReviewBriefChangedFile;
 interface NormalizedFindings {
 	inline: ReviewFinding[];
 	demoted: { finding: ReviewFinding; reason: string }[];
-}
-
-type SettledResult<T> =
-	| { ok: true; value: T }
-	| { ok: false; error: unknown };
-
-function settleCall<T>(fn: () => Promise<T>): Promise<SettledResult<T>> {
-	try {
-		return fn().then(
-			(value): SettledResult<T> => ({ ok: true, value }),
-			(error: unknown): SettledResult<T> => ({ ok: false, error }),
-		);
-	} catch (error) {
-		return Promise.resolve({ ok: false, error });
-	}
-}
-
-async function unwrapSettled<T>(promise: Promise<SettledResult<T>>): Promise<T> {
-	const settled = await promise;
-	if (!settled.ok) throw settled.error;
-	return settled.value;
 }
 
 type PrefetchedReviewSetup =
@@ -410,23 +397,63 @@ async function removeAutoReviewReaction(
 	}
 }
 
-function checkpointFrom(checkpoint: unknown): { reviewUrl: string; headSha: string; summary: string; event: string; findings: number } | null {
+interface ReviewCheckpoint {
+	reviewUrl: string;
+	headSha: string;
+	summary: string;
+	event: string;
+	findings: number;
+}
+
+interface ReviewPullRequest {
+	number: number;
+	title: string;
+	body: string | null;
+	user: { login: string } | null;
+	base: { ref: string; sha: string };
+	head: { sha: string; ref: string };
+	state: string;
+	merged?: boolean | null;
+	draft?: boolean | null;
+	changed_files?: number;
+}
+
+interface ReviewPullRequestInfo {
+	prNumber: number;
+	baseRef: string;
+	baseSha: string;
+	headRef: string;
+	headSha: string;
+	title: string;
+	body: string;
+	author: string;
+	focus: string | null;
+	inlineContext: { path: string; line: number | null; body: string } | null;
+}
+
+interface PreparedReviewPayload {
+	normalized: NormalizedFindings;
+	event: "APPROVE" | "COMMENT" | "REQUEST_CHANGES";
+	body: string;
+	comments: { path: string; line: number; side: "LEFT" | "RIGHT"; body: string }[];
+}
+
+function checkpointFrom(checkpoint: unknown): ReviewCheckpoint | null {
 	const record = asRecord(checkpoint);
-	if (
-		record &&
-		typeof record.reviewUrl === "string" &&
-		typeof record.headSha === "string" &&
-		typeof record.summary === "string"
-	) {
-		return {
-			reviewUrl: record.reviewUrl,
-			headSha: record.headSha,
-			summary: record.summary,
-			event: typeof record.event === "string" ? record.event : "COMMENT",
-			findings: typeof record.findings === "number" ? record.findings : 0,
-		};
+	if (!record) return null;
+	const reviewUrl = readString(record, "reviewUrl");
+	const headSha = readString(record, "headSha");
+	const summary = readString(record, "summary");
+	if (reviewUrl === undefined || headSha === undefined || summary === undefined) {
+		return null;
 	}
-	return null;
+	return {
+		reviewUrl,
+		headSha,
+		summary,
+		event: readString(record, "event") ?? "COMMENT",
+		findings: readNumber(record, "findings") ?? 0,
+	};
 }
 
 function duplicateReviewOutcome(
@@ -442,28 +469,123 @@ function duplicateReviewOutcome(
 	};
 }
 
-export async function runReviewJob(context: CodingJobContext): Promise<JobOutcome> {
-	const request = context.request as ReviewJobRequest;
+async function loadReviewPullRequest(
+	context: CodingJobContext,
+	request: ReviewJobRequest,
+): Promise<{ kind: "outcome"; outcome: JobOutcome } | { kind: "ready"; pullRequest: ReviewPullRequest }> {
 	const { owner, name: repo } = context.repoInfo;
-
-	if (request.auto && !context.config.review.auto) {
-		return skippedOutcome("Automatic reviews are disabled in .pig.yml.");
-	}
-
 	const { data: pullRequest } = await context.octokit.pulls.get({
 		owner,
 		repo,
 		pull_number: request.source.number,
 	});
-	if (pullRequest.state !== "open" || pullRequest.merged) {
-		throw new PermanentJobError("This pull request is closed or merged.");
-	}
+	assertPullRequestOpen(pullRequest);
 	if (request.auto && request.headSha && request.headSha !== pullRequest.head.sha) {
-		return skippedOutcome("The pull request changed after this review was queued; a newer event will review it.");
+		return {
+			kind: "outcome",
+			outcome: skippedOutcome(
+				"The pull request changed after this review was queued; a newer event will review it.",
+			),
+		};
 	}
 	if (request.auto && pullRequest.draft && context.config.review.skipDrafts) {
-		return skippedOutcome("Draft pull requests are skipped.");
+		return { kind: "outcome", outcome: skippedOutcome("Draft pull requests are skipped.") };
 	}
+	return { kind: "ready", pullRequest };
+}
+
+function prefetchReviewSetup(
+	context: CodingJobContext,
+	pullRequest: ReviewPullRequest,
+): PrefetchedReviewSetup {
+	const { owner, name: repo } = context.repoInfo;
+	// Overlap read-only setup calls with the duplicate-review check. Deliberate
+	// tradeoff: on the duplicate-review short-circuit path, remote mode discards
+	// up to 3 `pulls.listFiles` pages (and a cached `getGitToken` call) in
+	// exchange for saving a full serial round trip on every non-duplicate review.
+	// Wrapping in `settleCall` prevents unhandled rejections if `existingReview`
+	// short-circuits or throws before `executeReview` unwraps them.
+	const gitToken = settleCall(() =>
+		context.brief.getGitToken ? context.brief.getGitToken() : Promise.resolve(""),
+	);
+	if (context.brief.prepareReview) {
+		return {
+			mode: "prepare",
+			prepareReview: context.brief.prepareReview.bind(context.brief),
+			gitToken,
+		};
+	}
+	return {
+		mode: "remote",
+		gitToken,
+		changedFiles: settleCall(() =>
+			fetchChangedFiles(
+				context.octokit,
+				owner,
+				repo,
+				pullRequest.number,
+				pullRequest.changed_files,
+			),
+		),
+	};
+}
+
+async function recordExistingReview(
+	context: CodingJobContext,
+	request: ReviewJobRequest,
+	pullRequest: ReviewPullRequest,
+	existingReview: { url: string; state: string },
+): Promise<JobOutcome> {
+	const shortSha = pullRequest.head.sha.slice(0, 10);
+	const summary = `PiG already reviewed commit ${shortSha}.`;
+	const details = {
+		reviewUrl: existingReview.url,
+		headSha: pullRequest.head.sha,
+		event: existingReview.state,
+		findings: 0,
+	};
+	await context.setCheckpoint({
+		...details,
+		summary,
+		demoted: 0,
+		pullNumber: pullRequest.number,
+	});
+	return duplicateReviewOutcome(
+		request.auto,
+		`PiG already reviewed commit \`${shortSha}\`: ${existingReview.url}`,
+		summary,
+		details,
+	);
+}
+
+async function withAutoReviewReaction(
+	context: CodingJobContext,
+	request: ReviewJobRequest,
+	pullNumber: number,
+	run: () => Promise<JobOutcome>,
+): Promise<JobOutcome> {
+	const reactionPromise: Promise<number | null> = request.auto
+		? reactAutoReviewStarted(context, pullNumber)
+		: Promise.resolve(null);
+	try {
+		return await run();
+	} finally {
+		const reactionId = await reactionPromise;
+		if (reactionId !== null) {
+			await removeAutoReviewReaction(context, pullNumber, reactionId);
+		}
+	}
+}
+
+export async function runReviewJob(context: CodingJobContext): Promise<JobOutcome> {
+	const request = context.request as ReviewJobRequest;
+	if (request.auto && !context.config.review.auto) {
+		return skippedOutcome("Automatic reviews are disabled in .pig.yml.");
+	}
+
+	const loaded = await loadReviewPullRequest(context, request);
+	if (loaded.kind === "outcome") return loaded.outcome;
+	const { pullRequest } = loaded;
 
 	const existing = checkpointFrom(context.checkpoint);
 	if (existing) {
@@ -481,71 +603,16 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 	const existingReviewPromise = hasExtraFocus
 		? Promise.resolve(null)
 		: findExistingReview(context, pullRequest.number, pullRequest.head.sha);
-
-	// Overlap read-only setup calls with the duplicate-review check. Deliberate
-	// tradeoff: on the duplicate-review short-circuit path, remote mode discards
-	// up to 3 `pulls.listFiles` pages (and a cached `getGitToken` call) in
-	// exchange for saving a full serial round trip on every non-duplicate review.
-	// Wrapping in `settleCall` prevents unhandled rejections if `existingReview`
-	// short-circuits or throws before `executeReview` unwraps them.
-	const gitToken = settleCall(() =>
-		context.brief.getGitToken ? context.brief.getGitToken() : Promise.resolve(""),
-	);
-	const prefetched: PrefetchedReviewSetup = context.brief.prepareReview
-		? {
-				mode: "prepare",
-				prepareReview: context.brief.prepareReview.bind(context.brief),
-				gitToken,
-			}
-		: {
-				mode: "remote",
-				gitToken,
-				changedFiles: settleCall(() =>
-					fetchChangedFiles(
-						context.octokit,
-						owner,
-						repo,
-						pullRequest.number,
-						pullRequest.changed_files,
-					),
-				),
-			};
+	const prefetched = prefetchReviewSetup(context, pullRequest);
 
 	const existingReview = await existingReviewPromise;
 	if (existingReview) {
-		const shortSha = pullRequest.head.sha.slice(0, 10);
-		const summary = `PiG already reviewed commit ${shortSha}.`;
-		const details = {
-			reviewUrl: existingReview.url,
-			headSha: pullRequest.head.sha,
-			event: existingReview.state,
-			findings: 0,
-		};
-		await context.setCheckpoint({
-			...details,
-			summary,
-			demoted: 0,
-			pullNumber: pullRequest.number,
-		});
-		return duplicateReviewOutcome(
-			request.auto,
-			`PiG already reviewed commit \`${shortSha}\`: ${existingReview.url}`,
-			summary,
-			details,
-		);
+		return recordExistingReview(context, request, pullRequest, existingReview);
 	}
 
-	const reactionPromise: Promise<number | null> = request.auto
-		? reactAutoReviewStarted(context, pullRequest.number)
-		: Promise.resolve(null);
-	try {
-		return await executeReview(context, request, pullRequest, prefetched);
-	} finally {
-		const reactionId = await reactionPromise;
-		if (reactionId !== null) {
-			await removeAutoReviewReaction(context, pullRequest.number, reactionId);
-		}
-	}
+	return withAutoReviewReaction(context, request, pullRequest.number, () =>
+		executeReview(context, request, pullRequest, prefetched),
+	);
 }
 
 function assertReviewBriefSucceeded(
@@ -566,23 +633,11 @@ function diffTooLargeOutcome(request: ReviewJobRequest): JobOutcome {
 	throw new PermanentJobError("The pull request diff is too large to review.");
 }
 
-async function executeReview(
-	context: CodingJobContext,
+function buildReviewPullRequestInfo(
+	pullRequest: ReviewPullRequest,
 	request: ReviewJobRequest,
-	pullRequest: {
-		number: number;
-		title: string;
-		body: string | null;
-		user: { login: string } | null;
-		base: { ref: string; sha: string };
-		head: { sha: string; ref: string };
-		changed_files?: number;
-	},
-	prefetched: PrefetchedReviewSetup,
-): Promise<JobOutcome> {
-	const brief = context.brief;
-	const { owner, name: repo } = context.repoInfo;
-	const pr = {
+): ReviewPullRequestInfo {
+	return {
 		prNumber: pullRequest.number,
 		baseRef: pullRequest.base.ref,
 		baseSha: pullRequest.base.sha,
@@ -594,19 +649,32 @@ async function executeReview(
 		focus: request.focus,
 		inlineContext: request.trigger.reviewComment,
 	};
-	let preparation: ReviewPreparation;
-	let changedFiles: ChangedFile[];
-	let gitToken: string;
+}
 
+async function resolveReviewSetup(
+	context: CodingJobContext,
+	pullRequest: ReviewPullRequest,
+	pr: ReviewPullRequestInfo,
+	prefetched: PrefetchedReviewSetup,
+): Promise<
+	| { status: "diff_too_large" }
+	| {
+			status: "ready";
+			preparation: Extract<ReviewPreparation, { status: "ready" }>;
+			changedFiles: ChangedFile[];
+			gitToken: string;
+	  }
+> {
+	const { owner, name: repo } = context.repoInfo;
 	if (prefetched.mode === "prepare") {
-		[preparation, gitToken] = await Promise.all([
+		const [preparation, gitToken] = await Promise.all([
 			prefetched.prepareReview({ ...pr, maxFiles: MAX_FILES }),
 			unwrapSettled(prefetched.gitToken),
 		]);
 		if (preparation.status === "diff_too_large") {
-			return diffTooLargeOutcome(request);
+			return { status: "diff_too_large" };
 		}
-		changedFiles = preparation.changedFiles
+		const changedFiles = preparation.changedFiles
 			? preparation.changedFiles.slice(0, MAX_FILES)
 			: await fetchChangedFiles(
 					context.octokit,
@@ -615,38 +683,42 @@ async function executeReview(
 					pullRequest.number,
 					pullRequest.changed_files,
 				);
-	} else {
-		preparation = { status: "ready", diffTruncated: false };
-		[changedFiles, gitToken] = await Promise.all([
-			unwrapSettled(prefetched.changedFiles),
-			unwrapSettled(prefetched.gitToken),
-		]);
+		return { status: "ready", preparation, changedFiles, gitToken };
 	}
 
+	const [changedFiles, gitToken] = await Promise.all([
+		unwrapSettled(prefetched.changedFiles),
+		unwrapSettled(prefetched.gitToken),
+	]);
+	return {
+		status: "ready",
+		preparation: { status: "ready", diffTruncated: false },
+		changedFiles,
+		gitToken,
+	};
+}
+
+function buildReviewBrief(options: {
+	context: CodingJobContext;
+	request: ReviewJobRequest;
+	pr: ReviewPullRequestInfo;
+	changedFiles: ChangedFile[];
+	gitToken: string;
+	diffTruncated: boolean;
+}): { budget: number; reviewBrief: ReviewBriefRequest } {
+	const { context, request, pr, changedFiles, gitToken, diffTruncated } = options;
 	const totalAdditions = changedFiles.reduce((sum, file) => sum + file.additions, 0);
 	const totalDeletions = changedFiles.reduce((sum, file) => sum + file.deletions, 0);
 	const diffSummary = `${changedFiles.length} file${changedFiles.length === 1 ? "" : "s"}, +${totalAdditions}/-${totalDeletions}`;
-
 	const budget = reviewTurnBudget(changedFiles.length);
-	// Keyed by the admitted repository string (`job.repo`), the same one the
-	// cancellation path uses: `repoInfo.fullName` is GitHub's casing, which need
-	// not match what admission stored.
-	const briefId = briefIdFor(context.job.repo, context.job.id, context.job.attempts);
 	const reviewBrief: ReviewBriefRequest = {
 		kind: "review",
-		briefId,
-		jobId: context.job.id,
-		repo: context.repoInfo.fullName,
-		attempt: context.job.attempts,
-		remoteUrl: brief.remoteUrl,
-		gitToken,
+		...buildBriefBase(context, gitToken),
 		...pr,
 		changedFiles,
 		maxFindings: context.config.review.maxFindings,
 		maxTurns: budget,
-		timeoutMs: context.settings.timeoutMs,
-		model: brief.model,
-		instructions: brief.reviewInstructions,
+		instructions: context.brief.reviewInstructions,
 		diffIndexFormat: "ranges",
 		prompt: buildReviewPrompt({
 			context,
@@ -654,30 +726,63 @@ async function executeReview(
 			...pr,
 			changedFiles,
 			diffSummary,
-			diffTruncated: preparation.diffTruncated,
-			useGitDiffTool: brief.reviewDiff === "git-diff-tool",
+			diffTruncated,
+			useGitDiffTool: context.brief.reviewDiff === "git-diff-tool",
 		}),
 	};
+	return { budget, reviewBrief };
+}
+
+async function resolveReviewDiffIndex(
+	context: CodingJobContext,
+	pullNumber: number,
+	preparation: Extract<ReviewPreparation, { status: "ready" }>,
+	result: ReviewBriefResult,
+): Promise<DiffIndex> {
+	if (preparation.diffIndex) return preparation.diffIndex;
+	if (result.diffIndex) return deserializeDiffIndex(result.diffIndex);
+	return fetchDiffIndex(context, pullNumber);
+}
+
+async function executeReview(
+	context: CodingJobContext,
+	request: ReviewJobRequest,
+	pullRequest: ReviewPullRequest,
+	prefetched: PrefetchedReviewSetup,
+): Promise<JobOutcome> {
+	const pr = buildReviewPullRequestInfo(pullRequest, request);
+	const setup = await resolveReviewSetup(context, pullRequest, pr, prefetched);
+	if (setup.status === "diff_too_large") {
+		return diffTooLargeOutcome(request);
+	}
+
+	const { budget, reviewBrief } = buildReviewBrief({
+		context,
+		request,
+		pr,
+		changedFiles: setup.changedFiles,
+		gitToken: setup.gitToken,
+		diffTruncated: setup.preparation.diffTruncated,
+	});
 
 	await context.addEvent("info", "Starting Pi review");
 	// As for work: `runReviewBrief` cancels on abort, and `abortPhase` covers a
 	// restarted Durable Object.
-	const result: ReviewBriefResult = await brief.runReviewBrief(reviewBrief, context.signal);
-
+	const result: ReviewBriefResult = await context.brief.runReviewBrief(reviewBrief, context.signal);
 	if (result.diffTooLarge) {
 		return diffTooLargeOutcome(request);
 	}
-	assertReviewBriefSucceeded(result, changedFiles.length, budget);
+	assertReviewBriefSucceeded(result, setup.changedFiles.length, budget);
 	if (!result.review) {
 		throw new TransientJobError("Pi did not produce a valid review result.");
 	}
 
-	const diffIndex =
-		preparation.diffIndex ??
-		(result.diffIndex
-			? deserializeDiffIndex(result.diffIndex)
-			: await fetchDiffIndex(context, pullRequest.number));
-
+	const diffIndex = await resolveReviewDiffIndex(
+		context,
+		pullRequest.number,
+		setup.preparation,
+		result,
+	);
 	return finalizeReview(context, request, pullRequest, result.review, diffIndex);
 }
 
@@ -686,20 +791,100 @@ async function fetchDiffIndex(
 	context: CodingJobContext,
 	pullNumber: number,
 ): Promise<DiffIndex> {
-	const response = await context.octokit.request(
-		"GET /repos/{owner}/{repo}/pulls/{pull_number}",
-		{
-			owner: context.repoInfo.owner,
-			repo: context.repoInfo.name,
-			pull_number: pullNumber,
-			headers: { accept: "application/vnd.github.diff" },
-		},
-	);
-	const diffText = typeof response.data === "string" ? response.data : "";
-	if (!diffText) {
-		throw new TransientJobError("GitHub returned an empty diff for this pull request.");
-	}
+	const diffText = await fetchPullRequestDiff(context.octokit, context.repoInfo, pullNumber, {
+		onEmpty: (message) => new TransientJobError(message),
+	});
 	return parseDiff(diffText);
+}
+
+function prepareReviewPayload(
+	context: CodingJobContext,
+	pullRequest: { head: { sha: string } },
+	parsed: ReviewResult,
+	diffIndex: DiffIndex,
+): PreparedReviewPayload {
+	const normalized = normalizeFindings(parsed, diffIndex, context.config.review.maxFindings);
+	const event = decideReviewEvent(
+		parsed,
+		normalized.inline,
+		context.config.review.requestChangesOn,
+		context.config.review.allowApprove,
+	);
+	const body = buildReviewBody(
+		parsed.summary,
+		normalized.inline,
+		normalized.demoted,
+		pullRequest.head.sha,
+	);
+	const comments = commentsForReview(normalized.inline);
+	return { normalized, event, body, comments };
+}
+
+async function verifyReviewPullRequestCurrent(
+	context: CodingJobContext,
+	request: ReviewJobRequest,
+	pullRequest: { number: number; head: { sha: string } },
+): Promise<JobOutcome | null> {
+	const { owner, name: repo } = context.repoInfo;
+	const { data: latestPullRequest } = await context.octokit.pulls.get({
+		owner,
+		repo,
+		pull_number: pullRequest.number,
+	});
+	if (!isPullRequestOpen(latestPullRequest)) {
+		if (request.auto) {
+			return skippedOutcome("The pull request was closed or merged while it was being reviewed.");
+		}
+		assertPullRequestOpen(latestPullRequest);
+	}
+	if (latestPullRequest.head.sha !== pullRequest.head.sha) {
+		if (request.auto) {
+			return skippedOutcome("The pull request head changed while it was being reviewed.");
+		}
+		throw new TransientJobError("The pull request head changed while PiG was reviewing it; retrying.");
+	}
+	return null;
+}
+
+async function submitPullRequestReview(
+	context: CodingJobContext,
+	pullRequest: { number: number; head: { sha: string } },
+	payload: PreparedReviewPayload,
+): Promise<string> {
+	const { owner, name: repo } = context.repoInfo;
+	try {
+		const review = await context.octokit.pulls.createReview({
+			owner,
+			repo,
+			pull_number: pullRequest.number,
+			commit_id: pullRequest.head.sha,
+			body: payload.body,
+			event: payload.event,
+			comments: payload.comments,
+		});
+		return review.data.html_url;
+	} catch (error) {
+		if ((error as { status?: number }).status !== 422 || payload.comments.length === 0) {
+			throw error;
+		}
+		context.logger.warn("Inline review comments were rejected; retrying as a single review body", {
+			error,
+		});
+		const fallbackSections = payload.normalized.inline.map(
+			(finding) =>
+				`#### \`${finding.path}:${finding.line}\` (${severityLabel(finding.severity)})\n\n${finding.body}`,
+		);
+		const review = await context.octokit.pulls.createReview({
+			owner,
+			repo,
+			pull_number: pullRequest.number,
+			commit_id: pullRequest.head.sha,
+			body: `${payload.body}\n\n### Inline findings\n\n${fallbackSections.join("\n\n")}`,
+			event: payload.event,
+			comments: [],
+		});
+		return review.data.html_url;
+	}
 }
 
 async function finalizeReview(
@@ -712,86 +897,24 @@ async function finalizeReview(
 	parsed: ReviewResult,
 	diffIndex: DiffIndex,
 ): Promise<JobOutcome> {
-	const { owner, name: repo } = context.repoInfo;
-
-	const normalized = normalizeFindings(
-		parsed,
-		diffIndex,
-		context.config.review.maxFindings,
-	);
-	const event = decideReviewEvent(
-		parsed,
-		normalized.inline,
-		context.config.review.requestChangesOn,
-		context.config.review.allowApprove,
-	);
-	const body = buildReviewBody(parsed.summary, normalized.inline, normalized.demoted, pullRequest.head.sha);
-	const comments = commentsForReview(normalized.inline);
-
-	const { data: latestPullRequest } = await context.octokit.pulls.get({
-		owner,
-		repo,
-		pull_number: pullRequest.number,
-	});
-	if (latestPullRequest.state !== "open" || latestPullRequest.merged) {
-		if (request.auto) {
-			return skippedOutcome("The pull request was closed or merged while it was being reviewed.");
-		}
-		throw new PermanentJobError("This pull request is closed or merged.");
-	}
-	if (latestPullRequest.head.sha !== pullRequest.head.sha) {
-		if (request.auto) {
-			return skippedOutcome("The pull request head changed while it was being reviewed.");
-		}
-		throw new TransientJobError("The pull request head changed while PiG was reviewing it; retrying.");
-	}
+	const payload = prepareReviewPayload(context, pullRequest, parsed, diffIndex);
+	const staleOutcome = await verifyReviewPullRequestCurrent(context, request, pullRequest);
+	if (staleOutcome) return staleOutcome;
 
 	context.signal.throwIfAborted();
-	let reviewUrl: string;
-	try {
-		const review = await context.octokit.pulls.createReview({
-			owner,
-			repo,
-			pull_number: pullRequest.number,
-			commit_id: pullRequest.head.sha,
-			body,
-			event,
-			comments,
-		});
-		reviewUrl = review.data.html_url;
-	} catch (error) {
-		if ((error as { status?: number }).status !== 422 || comments.length === 0) {
-			throw error;
-		}
-		context.logger.warn("Inline review comments were rejected; retrying as a single review body", {
-			error,
-		});
-		const fallbackSections = normalized.inline.map((finding) => {
-			return `#### \`${finding.path}:${finding.line}\` (${severityLabel(finding.severity)})\n\n${finding.body}`;
-		});
-		const review = await context.octokit.pulls.createReview({
-			owner,
-			repo,
-			pull_number: pullRequest.number,
-			commit_id: pullRequest.head.sha,
-			body: `${body}\n\n### Inline findings\n\n${fallbackSections.join("\n\n")}`,
-			event,
-			comments: [],
-		});
-		reviewUrl = review.data.html_url;
-	}
+	const reviewUrl = await submitPullRequestReview(context, pullRequest, payload);
 	await context.crashHooks?.afterReviewBeforeCheckpoint?.({
 		reviewUrl,
 		headSha: pullRequest.head.sha,
 	});
 
-	const summary = `Reviewed pull request #${pullRequest.number}: ${normalized.inline.length} inline finding${normalized.inline.length === 1 ? "" : "s"}, ${normalized.demoted.length} not posted inline.`;
+	const summary = `Reviewed pull request #${pullRequest.number}: ${payload.normalized.inline.length} inline finding${payload.normalized.inline.length === 1 ? "" : "s"}, ${payload.normalized.demoted.length} not posted inline.`;
 	const result = {
 		reviewUrl,
 		headSha: pullRequest.head.sha,
-		event,
-		findings: normalized.inline.length,
-		demoted: normalized.demoted.length,
+		event: payload.event,
+		findings: payload.normalized.inline.length,
+		demoted: payload.normalized.demoted.length,
 		pullNumber: pullRequest.number,
 	};
 	await context.setCheckpoint({ ...result, summary });

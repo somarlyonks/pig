@@ -1,4 +1,3 @@
-import type { GitHubClient } from "../github/app.ts";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import {
 	extractJsonObject,
@@ -15,6 +14,7 @@ import type {
 } from "../jobs/brief.ts";
 import type { AgentRunResult } from "../jobs/context.ts";
 import { PermanentJobError } from "../jobs/errors.ts";
+import { fetchPullRequestDiff, settleCall, unwrapSettled } from "../jobs/plumbing.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
 import { isCheckoutPathError } from "./repo-workspace.ts";
 import type { JobWorkspace } from "./workspace.ts";
@@ -39,24 +39,6 @@ const MAX_DIFF_PROMPT_BYTES = 512 * 1024;
 
 function modelRef(options: BriefRunnerOptions): ModelRef {
 	return { provider: options.model.provider, modelId: options.model.id };
-}
-
-async function fetchPullRequestDiff(
-	octokit: GitHubClient,
-	repoInfo: BriefRunnerOptions["repoInfo"],
-	pullNumber: number,
-): Promise<string> {
-	const response = await octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
-		owner: repoInfo.owner,
-		repo: repoInfo.name,
-		pull_number: pullNumber,
-		headers: { accept: "application/vnd.github.diff" },
-	});
-	const diff = typeof response.data === "string" ? response.data : "";
-	if (!diff) {
-		throw new Error("GitHub returned an empty diff for this pull request.");
-	}
-	return diff;
 }
 
 /**
@@ -92,25 +74,22 @@ export class LocalBriefRunner implements BriefRunner {
 
 	async prepareReview(input: ReviewPreparationInput): Promise<ReviewPreparation> {
 		const { options } = this;
-		const [diffResult, checkoutResult] = await Promise.allSettled([
+		const diffPromise = settleCall(() =>
 			fetchPullRequestDiff(options.octokit, options.repoInfo, input.prNumber),
+		);
+		const checkoutPromise = settleCall(() =>
 			this.workspace.prepareCheckout({
 				ref: `pull/${input.prNumber}/head`,
 				detached: true,
 				depth: 10,
 			}),
-		]);
-		if (diffResult.status === "rejected") {
-			throw diffResult.reason;
-		}
-		const diffText = diffResult.value;
+		);
+		await Promise.all([diffPromise, checkoutPromise]);
+		const diffText = await unwrapSettled(diffPromise);
 		if (Buffer.byteLength(diffText, "utf8") > MAX_DIFF_PARSE_BYTES) {
 			return { status: "diff_too_large" };
 		}
-		if (checkoutResult.status === "rejected") {
-			throw checkoutResult.reason;
-		}
-		const { repoDir } = checkoutResult.value;
+		const { repoDir } = await unwrapSettled(checkoutPromise);
 		const diffIndex = parseDiff(diffText);
 		const changedFiles = input.changedFiles ?? extractChangedFiles(diffIndex, input.maxFiles);
 		const diffForPrompt = truncateDiff(diffText, MAX_DIFF_PROMPT_BYTES);
