@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { Harness } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../src/config.ts";
 import type { PigApp } from "../src/durable/runtime-types.ts";
+import { parsePageLimit } from "../src/http-api.ts";
 import type { JobDetail, JobSummary } from "../src/jobs/context.ts";
 import type { Logger } from "../src/logger.ts";
 import { startHttpServer, type RunningServer } from "../src/server.ts";
@@ -354,4 +355,81 @@ test("looks up a job by dispatch key", async () => {
 	} finally {
 		await running.close();
 	}
+});
+
+test("rejects wrong HTTP methods on /api/dispatch and /api/jobs and malformed dispatch JSON", async () => {
+	let lookupCalls = 0;
+	let listCalls = 0;
+	let getCalls = 0;
+	const app = fakeApp({
+		getJobByCommandKey: async () => {
+			lookupCalls += 1;
+			return null;
+		},
+		listJobs: async () => {
+			listCalls += 1;
+			return [];
+		},
+		getJob: async () => {
+			getCalls += 1;
+			return null;
+		},
+	});
+	const { running, baseUrl } = await startApp(app);
+	try {
+		for (const method of ["GET", "PUT", "DELETE"]) {
+			const res = await fetch(`${baseUrl}/api/dispatch`, {
+				method,
+				headers: { authorization: "Bearer admin-token" },
+			});
+			assert.equal(res.status, 405);
+			assert.deepEqual(await res.json(), { error: "method not allowed" });
+		}
+
+		const malformed = await fetch(`${baseUrl}/api/dispatch`, {
+			method: "POST",
+			headers: {
+				authorization: "Bearer admin-token",
+				"content-type": "application/json",
+			},
+			body: "{not-json",
+		});
+		assert.equal(malformed.status, 400);
+		assert.deepEqual(await malformed.json(), { error: "invalid JSON body" });
+
+		for (const path of [
+			"/api/jobs?dispatchKey=k1",
+			"/api/jobs?repo=acme/app",
+			"/api/jobs/7",
+		]) {
+			for (const method of ["POST", "DELETE"]) {
+				const res = await fetch(`${baseUrl}${path}`, {
+					method,
+					headers: { authorization: "Bearer admin-token" },
+				});
+				assert.equal(res.status, 405);
+				assert.deepEqual(await res.json(), { error: "method not allowed" });
+			}
+		}
+
+		assert.equal(lookupCalls, 0);
+		assert.equal(listCalls, 0);
+		assert.equal(getCalls, 0);
+	} finally {
+		await running.close();
+	}
+});
+
+test("parsePageLimit clamps valid integers to 1..100 and falls back to 20", () => {
+	assert.equal(parsePageLimit(null), 20);
+	assert.equal(parsePageLimit(undefined), 20);
+	assert.equal(parsePageLimit(""), 20);
+	assert.equal(parsePageLimit("0"), 20);
+	assert.equal(parsePageLimit("-5"), 20);
+	assert.equal(parsePageLimit("abc"), 20);
+	assert.equal(parsePageLimit("1.5"), 20);
+	assert.equal(parsePageLimit("1"), 1);
+	assert.equal(parsePageLimit("50"), 50);
+	assert.equal(parsePageLimit("100"), 100);
+	assert.equal(parsePageLimit("500"), 100);
 });

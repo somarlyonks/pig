@@ -14,11 +14,6 @@ export function tokenEquals(provided: string, expected: string): boolean {
 	return difference === 0;
 }
 
-export function bearerEquals(authorization: string | null | undefined, expected: string): boolean {
-	if (!authorization?.startsWith("Bearer ")) return false;
-	return tokenEquals(authorization.slice("Bearer ".length).trim(), expected);
-}
-
 /** Length-hiding constant-time string comparison via SHA-256 digests. */
 export async function constantTimeEquals(provided: string, expected: string): Promise<boolean> {
 	const [aBuf, bBuf] = await Promise.all([
