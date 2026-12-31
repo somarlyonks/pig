@@ -1,34 +1,27 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { Logger } from "../../logger.ts";
-import {
-	MAX_INBOUND_MEDIA_ITEMS,
-	normalizeInbound,
-	type IlinkInboundMessage,
-	type IlinkMediaRef,
-} from "../messages.ts";
-import { IlinkApiError, IlinkClient, type IlinkCredentials } from "../protocol.ts";
-import { isAllowedPeer, type IlinkCredentialsInput, type IlinkRelayState } from "../contracts.ts";
-import type { IlinkOutboxItem } from "../sender.ts";
-import { ILINK_SIGNATURE_HEADER, ILINK_TIMESTAMP_HEADER, verifyIlinkRequest } from "../signing.ts";
-import {
-	detectMediaFormat,
-	downloadAndDecryptMedia,
-	extractRawMedia,
-	randomMediaKey,
-} from "./media-crypto.ts";
-import { WorkerClientError, type IlinkWorkerClient } from "./worker-client.ts";
-import { asRecord } from "../../json.ts";
-import { sleep } from "../../sleep.ts";
 import { errorMessage } from "../../error-text.ts";
+import type { Logger } from "../../logger.ts";
+import { sleep } from "../../sleep.ts";
+import { isAllowedPeer, type IlinkCredentialsInput, type IlinkRelayState } from "../contracts.ts";
+import { normalizeInbound } from "../messages.ts";
+import { IlinkApiError } from "../protocol.ts";
+import { startRelayHttpServer } from "./http-server.ts";
+import {
+	bridgeInboundMedia,
+	normalizeMediaConcurrency,
+	type InboundMediaEntry,
+} from "./media-bridge.ts";
+import { OutboxSignal } from "./outbox-signal.ts";
+import { RelaySessionState, type RelayStatus } from "./session-state.ts";
+import { WorkerClientError, type IlinkWorkerClient } from "./worker-client.ts";
 
-const MAX_BODY_BYTES = 64 * 1024;
-const MAX_TEXT_LENGTH = 4_000;
-const TYPING_TICKET_TTL_MS = 10 * 60_000;
+export type { RelayStatus } from "./session-state.ts";
+
 const MIN_LONG_POLL_MS = 5_000;
 const MAX_LONG_POLL_MS = 120_000;
+const DEFAULT_LONG_POLL_MS = 35_000;
 const DEFAULT_MAX_IDLE_REFRESH_MS = 10 * 60_000;
 const DEFAULT_MIN_EMPTY_POLL_MS = 1_000;
-const DEFAULT_MEDIA_CONCURRENCY = 4;
+export const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
 
 export interface RelayOptions {
 	/** Set to `null` in zero-port outbound mode to skip opening an HTTP listener. */
@@ -57,15 +50,6 @@ export interface RelayOptions {
 	mediaConcurrency?: number;
 }
 
-export interface RelayStatus {
-	status: IlinkRelayState["status"] | "starting";
-	transport: "inbound" | "outbound" | "unknown";
-	polls: number;
-	batches: number;
-	outboxDelivered: number;
-	lastError: string | null;
-}
-
 export interface RunningRelay {
 	port: number | null;
 	status(): RelayStatus;
@@ -73,79 +57,23 @@ export interface RunningRelay {
 	close(): Promise<void>;
 }
 
-class RelayHttpError extends Error {
-	readonly status: number;
-
-	constructor(status: number, message: string) {
-		super(message);
-		this.status = status;
-	}
-}
-
-function sendJson(response: ServerResponse, status: number, body: unknown): void {
-	const text = JSON.stringify(body);
-	response.writeHead(status, {
-		"content-type": "application/json; charset=utf-8",
-		"content-length": Buffer.byteLength(text),
-	});
-	response.end(text);
-}
-
-async function readBody(request: IncomingMessage): Promise<string> {
-	const chunks: Buffer[] = [];
-	let size = 0;
-	for await (const chunk of request) {
-		const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-		size += buffer.length;
-		if (size > MAX_BODY_BYTES) throw new RelayHttpError(413, "request body too large");
-		chunks.push(buffer);
-	}
-	return Buffer.concat(chunks).toString("utf8");
-}
-
-function parseObject(text: string): Record<string, unknown> {
-	try {
-		const record = asRecord(JSON.parse(text));
-		if (record) return record;
-	} catch {
-		// fall through
-	}
-	throw new RelayHttpError(400, "JSON object required");
-}
-
-function requiredString(body: Record<string, unknown>, key: string, max: number): string {
-	const value = body[key];
-	if (typeof value !== "string" || value === "" || value.length > max) {
-		throw new RelayHttpError(400, `${key} is required`);
-	}
-	return value;
-}
-
 function clampLongPollMs(value: number): number {
-	if (!Number.isFinite(value)) return 35_000;
+	if (!Number.isFinite(value)) return DEFAULT_LONG_POLL_MS;
 	return Math.min(MAX_LONG_POLL_MS, Math.max(MIN_LONG_POLL_MS, value));
 }
 
-async function runWithConcurrency<T>(
-	items: readonly T[],
-	limit: number,
-	worker: (item: T) => Promise<void>,
-): Promise<void> {
-	if (items.length === 0) return;
-	let nextIndex = 0;
-	const concurrency = Math.min(Math.max(1, limit), items.length);
-	await Promise.all(
-		Array.from({ length: concurrency }, async () => {
-			while (nextIndex < items.length) {
-				const currentIndex = nextIndex;
-				nextIndex += 1;
-				const item = items[currentIndex];
-				if (item !== undefined) {
-					await worker(item);
-				}
-			}
-		}),
-	);
+/**
+ * Computes the next exponential backoff delay in milliseconds, starting from
+ * `initialMs` and doubling up to `maxBackoffMs`.
+ */
+export function nextExponentialBackoffMs(
+	currentBackoffMs: number,
+	maxBackoffMs: number,
+	initialMs = DEFAULT_INITIAL_BACKOFF_MS,
+): number {
+	const safeMax = Math.max(0, maxBackoffMs);
+	const next = currentBackoffMs <= 0 ? initialMs : currentBackoffMs * 2;
+	return Math.min(safeMax, next);
 }
 
 /**
@@ -170,238 +98,39 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 	const outboxWaitMs = options.outboxWaitMs ?? 20_000;
 	const minEmptyPollMs = options.minEmptyPollMs ?? DEFAULT_MIN_EMPTY_POLL_MS;
 	const maxBackoffMs = options.maxBackoffMs ?? 30_000;
-	const mediaConcurrency = Math.max(
-		1,
-		Math.floor(
-			options.mediaConcurrency !== undefined && Number.isFinite(options.mediaConcurrency)
-				? options.mediaConcurrency
-				: DEFAULT_MEDIA_CONCURRENCY,
-		),
-	);
+	const mediaConcurrency = normalizeMediaConcurrency(options.mediaConcurrency);
+
 	const stop = new AbortController();
-	const typingTickets = new Map<string, { ticket: string; at: number }>();
-	const latestContextTokens = new Map<string, string>();
-	let announcedToken: string | null = null;
-	const status: RelayStatus = {
-		status: "starting",
-		transport: "unknown",
-		polls: 0,
-		batches: 0,
-		outboxDelivered: 0,
-		lastError: null,
-	};
-	let state: IlinkRelayState | null = null;
-	let persistedCursor = "";
-	let pollCursor = "";
-	let lastRefreshAt = 0;
-	let longPollMs = 35_000;
+	const outboxSignal = new OutboxSignal({ signal: stop.signal, now });
 	let idleDelayMs = idleRefreshMs;
-	let inFlightRefresh: Promise<IlinkRelayState> | null = null;
-	let outboxActiveTurns = 0;
-	let outboxNextWakeAt: number | null = null;
-	let outboxWorkEpoch = 0;
-	let outboxSignalVersion = 0;
-	const outboxWaiters = new Set<() => void>();
+	const session = new RelaySessionState({
+		worker,
+		logger,
+		now,
+		...(options.fetch ? { fetch: options.fetch } : {}),
+		...(options.channelVersion ? { channelVersion: options.channelVersion } : {}),
+		onActivity: (activeTurns, nextWakeAt, fallbackActive, syncOptions) => {
+			outboxSignal.sync(activeTurns, nextWakeAt, fallbackActive, syncOptions);
+		},
+		onSessionExpired: () => {
+			idleDelayMs = idleRefreshMs;
+		},
+	});
 
-	function wakeOutbox(): void {
-		outboxSignalVersion += 1;
-		for (const wake of [...outboxWaiters]) wake();
-		outboxWaiters.clear();
-	}
-
-	function syncOutboxActivity(
-		activeTurns: number | undefined,
-		nextWakeAt: number | null | undefined,
-		fallbackActive = 0,
-		options?: { bumpEpoch?: boolean; expectedEpoch?: number },
-	): void {
-		const nextActive = typeof activeTurns === "number" ? activeTurns : fallbackActive;
-		const nextWake = typeof nextWakeAt === "number" ? nextWakeAt : null;
-		if (options?.bumpEpoch && nextActive > 0) {
-			outboxWorkEpoch += 1;
-		}
-		// Never let an older outbox poll/ack overwrite fresher work admitted concurrently.
-		if (
-			options?.expectedEpoch !== undefined &&
-			options.expectedEpoch !== outboxWorkEpoch &&
-			(nextActive <= 0 || nextWake !== null)
-		) {
-			return;
-		}
-		const changed = nextActive !== outboxActiveTurns || nextWake !== outboxNextWakeAt;
-		outboxActiveTurns = nextActive;
-		outboxNextWakeAt = nextWake;
-		if (changed || nextActive > 0) wakeOutbox();
-	}
-
-	function waitForOutboxSignal(timeoutMs: number | null): Promise<void> {
-		const version = outboxSignalVersion;
-		return new Promise((resolve) => {
-			if (stop.signal.aborted || outboxSignalVersion !== version) {
-				resolve();
-				return;
-			}
-			let timer: ReturnType<typeof setTimeout> | null = null;
-			const done = () => {
-				if (timer !== null) clearTimeout(timer);
-				outboxWaiters.delete(done);
-				stop.signal.removeEventListener("abort", done);
-				resolve();
-			};
-			if (timeoutMs !== null) {
-				timer = setTimeout(done, Math.max(0, timeoutMs));
-			}
-			outboxWaiters.add(done);
-			stop.signal.addEventListener("abort", done, { once: true });
-		});
-	}
-
-	function clientFor(credentials: IlinkCredentials): IlinkClient {
-		return IlinkClient.withCredentials(credentials, {
-			...(options.fetch ? { fetch: options.fetch } : {}),
-			...(options.channelVersion ? { channelVersion: options.channelVersion } : {}),
-		});
-	}
-
-	async function refreshState(): Promise<IlinkRelayState> {
-		if (inFlightRefresh) return inFlightRefresh;
-		inFlightRefresh = (async () => {
-			const next = await worker.state();
-			const tokenChanged = state?.credentials?.botToken !== next.credentials?.botToken;
-			if (tokenChanged) {
-				typingTickets.clear();
-				latestContextTokens.clear();
-				announcedToken = null;
-				if (next.credentials) {
-					logger.info("Using iLink credentials from the durable host", {
-						botId: next.credentials.botId,
-						transport: next.transport,
-						mediaEnabled: next.mediaEnabled,
-					});
-				}
-			}
-			if (state === null || tokenChanged || next.cursor !== persistedCursor) {
-				persistedCursor = next.cursor;
-				pollCursor = next.cursor;
-			}
-			state = next;
-			status.status = next.status;
-			status.transport = next.transport;
-			lastRefreshAt = now();
-			syncOutboxActivity(next.activeTurns, next.nextWakeAt, 0, { bumpEpoch: true });
-			return next;
-		})().finally(() => {
-			inFlightRefresh = null;
-		});
-		return inFlightRefresh;
-	}
-
-	async function markExpired(reason: string): Promise<void> {
-		if (state) state = { ...state, status: "expired" };
-		status.status = "expired";
-		idleDelayMs = idleRefreshMs;
-		syncOutboxActivity(0, null);
-		logger.warn("iLink session expired; run the login command again", { reason });
-		try {
-			await worker.postStatus("expired", reason.slice(0, 500));
-		} catch (error) {
-			logger.warn("Could not report the expired session", { error: errorMessage(error) });
-		}
-	}
-
-	function activeCredentials(): IlinkCredentialsInput | null {
-		return state?.status === "active" && state.credentials ? state.credentials : null;
-	}
-
-	async function bridgeInboundMedia(
-		entries: ReadonlyArray<{
-			raw: Parameters<typeof extractRawMedia>[0];
-			message: IlinkInboundMessage;
-		}>,
+	async function pollOnce(
+		credentials: IlinkCredentialsInput,
+		current: IlinkRelayState,
+		longPollMs: number,
+		onLongPollMs: (ms: number) => void,
 	): Promise<void> {
-		const tasks: Array<{
-			messageId: string;
-			descriptor: ReturnType<typeof extractRawMedia>[number];
-			attachmentIndex: number;
-			slots: Array<IlinkMediaRef | null>;
-		}> = [];
-		const perMessageSlots: Array<{
-			message: IlinkInboundMessage;
-			slots: Array<IlinkMediaRef | null>;
-		}> = [];
-
-		for (const { raw, message } of entries) {
-			const descriptors = extractRawMedia(raw).slice(0, MAX_INBOUND_MEDIA_ITEMS);
-			if (descriptors.length === 0) continue;
-			const slots: Array<IlinkMediaRef | null> = Array.from(
-				{ length: descriptors.length },
-				() => null,
-			);
-			perMessageSlots.push({ message, slots });
-			for (const [attachmentIndex, descriptor] of descriptors.entries()) {
-				tasks.push({
-					messageId: message.messageId,
-					descriptor,
-					attachmentIndex,
-					slots,
-				});
-			}
-		}
-
-		await runWithConcurrency(tasks, mediaConcurrency, async (task) => {
-			if (stop.signal.aborted) return;
-			try {
-				const plaintext = await downloadAndDecryptMedia(task.descriptor, {
-					...(options.cdnBaseUrl ? { cdnBaseUrl: options.cdnBaseUrl } : {}),
-					...(options.fetch ? { fetch: options.fetch } : {}),
-					signal: stop.signal,
-				});
-				const format = detectMediaFormat(
-					plaintext,
-					task.descriptor.kind,
-					task.descriptor.fileName,
-				);
-				const uploaded = await worker.putMedia(
-					randomMediaKey(task.attachmentIndex, format.ext),
-					plaintext,
-					format.contentType,
-				);
-				task.slots[task.attachmentIndex] = {
-					key: uploaded.key,
-					kind: task.descriptor.kind,
-					fileName: task.descriptor.fileName,
-					contentType: format.contentType,
-					size: uploaded.size,
-				};
-			} catch (error) {
-				if (stop.signal.aborted) return;
-				logger.warn("Could not bridge inbound iLink media; keeping text placeholder", {
-					messageId: task.messageId,
-					kind: task.descriptor.kind,
-					error: errorMessage(error),
-				});
-			}
-		});
-
-		for (const { message, slots } of perMessageSlots) {
-			const media = slots.filter((ref): ref is IlinkMediaRef => ref !== null);
-			if (media.length > 0) message.media = media;
-		}
-	}
-
-	async function pollOnce(credentials: IlinkCredentialsInput, current: IlinkRelayState): Promise<void> {
 		const startedAt = now();
-		const updates = await clientFor(credentials).getUpdates(
-			pollCursor,
-			stop.signal,
-			longPollMs,
-		);
-		longPollMs = clampLongPollMs(updates.longPollMs);
-		status.polls += 1;
-		const normalizedEntries: Array<{
-			raw: Parameters<typeof extractRawMedia>[0];
-			message: IlinkInboundMessage;
-		}> = [];
+		const updates = await session
+			.clientFor(credentials)
+			.getUpdates(session.currentPollCursor(), stop.signal, longPollMs);
+		onLongPollMs(clampLongPollMs(updates.longPollMs));
+		session.recordPoll();
+
+		const normalizedEntries: InboundMediaEntry[] = [];
 		for (const raw of updates.messages) {
 			const normalized = normalizeInbound(raw, now());
 			if (normalized.kind !== "message") {
@@ -410,138 +139,91 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 			}
 			const message = normalized.message;
 			if (message.contextToken) {
-				latestContextTokens.set(message.fromUserId, message.contextToken);
+				session.recordContextToken(message.fromUserId, message.contextToken);
 			}
 			normalizedEntries.push({ raw, message });
 		}
+
 		if (current.mediaEnabled && normalizedEntries.length > 0) {
 			const authorizedEntries = normalizedEntries.filter(({ message }) =>
-				isAllowedPeer(message.fromUserId, current.allowedUsers ?? null, credentials.ownerUserId ?? null),
+				isAllowedPeer(
+					message.fromUserId,
+					current.allowedUsers ?? null,
+					credentials.ownerUserId ?? null,
+				),
 			);
 			if (authorizedEntries.length > 0) {
-				await bridgeInboundMedia(authorizedEntries);
+				await bridgeInboundMedia(authorizedEntries, {
+					putMedia: (key, bytes, contentType) => worker.putMedia(key, bytes, contentType),
+					logger,
+					signal: stop.signal,
+					mediaConcurrency,
+					...(options.cdnBaseUrl ? { cdnBaseUrl: options.cdnBaseUrl } : {}),
+					...(options.fetch ? { fetch: options.fetch } : {}),
+				});
 				if (stop.signal.aborted) return;
 			}
 		}
+
 		const messages = normalizedEntries.map((entry) => entry.message);
 		if (messages.length === 0) {
 			// Keep cursor progress in memory when a poll brings no messages so an
 			// idle DO never wakes up just to write an empty cursor advance.
-			pollCursor = updates.cursor;
+			session.advancePollCursor(updates.cursor);
 			const elapsed = now() - startedAt;
 			if (minEmptyPollMs > 0 && elapsed < minEmptyPollMs) {
 				await sleep(minEmptyPollMs - elapsed, stop.signal);
 			}
 			return;
 		}
+
 		const ack = await worker.postUpdates({
-			cursor: persistedCursor,
+			cursor: session.currentPersistedCursor(),
 			nextCursor: updates.cursor,
 			messages,
 		});
-		status.batches += 1;
-		persistedCursor = ack.cursor;
-		pollCursor = ack.cursor;
-		state = { ...current, cursor: ack.cursor };
-		syncOutboxActivity(ack.activeTurns, ack.nextWakeAt, ack.admitted > 0 ? 1 : 0, {
+		session.commitBatch(current, ack.cursor, ack.cursorAccepted);
+		outboxSignal.sync(ack.activeTurns, ack.nextWakeAt, ack.admitted > 0 ? 1 : 0, {
 			bumpEpoch: true,
 		});
-		if (!ack.cursorAccepted) {
-			logger.warn("The durable host holds a different cursor; adopting it and refreshing state");
-			lastRefreshAt = 0;
-		}
 	}
 
 	async function pollLoop(): Promise<void> {
 		let backoffMs = 0;
+		let longPollMs = DEFAULT_LONG_POLL_MS;
 		while (!stop.signal.aborted) {
 			try {
-				const current =
-					state === null ||
-					lastRefreshAt === 0 ||
-					(stateRefreshMs !== null && now() - lastRefreshAt >= stateRefreshMs)
-						? await refreshState()
-						: state;
-				const credentials = activeCredentials();
+				const current = await session.ensureState(stateRefreshMs);
+				const credentials = session.activeCredentials();
 				if (!credentials) {
 					await sleep(idleDelayMs, stop.signal);
 					idleDelayMs = Math.min(maxIdleRefreshMs, idleDelayMs * 2);
-					lastRefreshAt = 0;
+					session.invalidateRefresh();
 					continue;
 				}
 				idleDelayMs = idleRefreshMs;
-				if (announcedToken !== credentials.botToken) {
-					announcedToken = credentials.botToken;
-					try {
-						await clientFor(credentials).notifyStart(stop.signal);
-					} catch (error) {
-						if (stop.signal.aborted) break;
-						if (error instanceof IlinkApiError && error.sessionExpired) {
-							await markExpired(error.message);
-							continue;
-						}
-						logger.debug("iLink notifystart failed; continuing to poll", {
-							error: errorMessage(error),
-						});
-					}
-				}
-				await pollOnce(credentials, current);
+				const announced = await session.ensureAnnounced(credentials, stop.signal);
+				if (!announced) continue;
+				await pollOnce(credentials, current, longPollMs, (nextLongPollMs) => {
+					longPollMs = nextLongPollMs;
+				});
 				backoffMs = 0;
-				status.lastError = null;
+				session.setLastError(null);
 			} catch (error) {
 				if (stop.signal.aborted) break;
-				status.lastError = errorMessage(error);
+				const message = errorMessage(error);
+				session.setLastError(message);
 				if (error instanceof IlinkApiError && error.sessionExpired) {
-					await markExpired(error.message);
+					await session.markExpired(error.message);
 					continue;
 				}
-				backoffMs = Math.min(maxBackoffMs, backoffMs === 0 ? 1_000 : backoffMs * 2);
+				backoffMs = nextExponentialBackoffMs(backoffMs, maxBackoffMs);
 				logger.warn("iLink relay poll failed; backing off", {
-					error: status.lastError,
+					error: message,
 					backoffMs,
 				});
 				await sleep(backoffMs, stop.signal);
 			}
-		}
-	}
-
-	async function typingTicket(client: IlinkClient, peerId: string, contextToken: string): Promise<string | null> {
-		const cached = typingTickets.get(peerId);
-		if (cached && now() - cached.at < TYPING_TICKET_TTL_MS) return cached.ticket;
-		const ticket = await client.getTypingTicket(peerId, contextToken);
-		if (ticket) typingTickets.set(peerId, { ticket, at: now() });
-		return ticket;
-	}
-
-	async function deliverOutboxItem(item: IlinkOutboxItem): Promise<void> {
-		const credentials = activeCredentials();
-		if (!credentials) {
-			throw new RelayHttpError(503, "iLink account is not active");
-		}
-		const client = clientFor(credentials);
-		try {
-			if (item.kind === "text") {
-				await client.sendText({
-					toUserId: item.delivery.peerId,
-					contextToken: item.delivery.contextToken,
-					text: item.delivery.text,
-					clientId: item.delivery.clientId,
-					latestContextToken: () => latestContextTokens.get(item.delivery.peerId) ?? null,
-				});
-				status.outboxDelivered += 1;
-				return;
-			}
-			const ticket = await typingTicket(client, item.update.peerId, item.update.contextToken);
-			if (ticket) await client.sendTyping(item.update.peerId, ticket, item.update.typing);
-		} catch (error) {
-			if (error instanceof IlinkApiError) {
-				if (error.sessionExpired) {
-					await markExpired(error.message);
-					throw new RelayHttpError(503, error.message);
-				}
-				throw new RelayHttpError(502, error.message);
-			}
-			throw new RelayHttpError(502, errorMessage(error));
 		}
 	}
 
@@ -555,49 +237,39 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		let backoffMs = 0;
 		while (!stop.signal.aborted) {
 			try {
-				if (
-					state === null ||
-					state.transport !== "outbound" ||
-					!activeCredentials() ||
-					outboxActiveTurns <= 0
-				) {
+				if (!session.isOutboundActive() || !outboxSignal.hasActiveTurns()) {
 					backoffMs = 0;
-					await waitForOutboxSignal(null);
+					await outboxSignal.wait(null);
 					continue;
 				}
-				if (outboxNextWakeAt !== null) {
-					const delayMs = outboxNextWakeAt - now();
-					if (delayMs > 0) {
-						await waitForOutboxSignal(delayMs + 100);
-						continue;
-					}
-					outboxNextWakeAt = null;
+				if (await outboxSignal.waitUntilDue()) {
+					continue;
 				}
-				const pollEpoch = outboxWorkEpoch;
+				const syncPollResult = outboxSignal.captureSync();
 				const poll = await worker.pollOutbox(outboxWaitMs, stop.signal);
 				if (!poll.item) {
-					syncOutboxActivity(poll.activeTurns, poll.nextWakeAt, 1, { expectedEpoch: pollEpoch });
+					syncPollResult(poll.activeTurns, poll.nextWakeAt, 1);
 					backoffMs = 0;
 					continue;
 				}
 				let deliveryError: string | null = null;
 				try {
-					await deliverOutboxItem(poll.item);
+					await session.deliverOutboxItem(poll.item);
 				} catch (error) {
 					deliveryError = errorMessage(error);
 				}
-				const ackEpoch = outboxWorkEpoch;
+				const syncAckResult = outboxSignal.captureSync();
 				const ack = await worker.ackOutbox(poll.item.id, deliveryError, true);
-				syncOutboxActivity(ack.activeTurns, ack.nextWakeAt, 1, { expectedEpoch: ackEpoch });
+				syncAckResult(ack.activeTurns, ack.nextWakeAt, 1);
 				backoffMs = 0;
 			} catch (error) {
 				if (stop.signal.aborted) break;
 				if (error instanceof WorkerClientError && error.status === 404) {
-					syncOutboxActivity(0, null);
-					lastRefreshAt = 0;
+					outboxSignal.clear();
+					session.invalidateRefresh();
 					continue;
 				}
-				backoffMs = Math.min(maxBackoffMs, backoffMs === 0 ? 1_000 : backoffMs * 2);
+				backoffMs = nextExponentialBackoffMs(backoffMs, maxBackoffMs);
 				logger.warn("iLink outbox poll failed; backing off", {
 					error: errorMessage(error),
 					backoffMs,
@@ -607,101 +279,39 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		}
 	}
 
-	async function handleInboundHttp(path: string, body: Record<string, unknown>): Promise<unknown> {
-		if (state === null) {
-			try {
-				await refreshState();
-			} catch (error) {
-				throw new RelayHttpError(503, `could not load iLink state: ${errorMessage(error)}`);
-			}
-		}
-		const peerId = requiredString(body, "peerId", 200);
-		const contextToken = requiredString(body, "contextToken", 4096);
-		if (path === "/send") {
-			await deliverOutboxItem({
-				id: "http",
-				kind: "text",
-				delivery: {
-					peerId,
-					contextToken,
-					text: requiredString(body, "text", MAX_TEXT_LENGTH),
-					clientId: requiredString(body, "clientId", 200),
-				},
-			});
-			return { ok: true };
-		}
-		await deliverOutboxItem({
-			id: "http",
-			kind: "typing",
-			update: { peerId, contextToken, typing: body.typing === true },
-		});
-		return { ok: true };
-	}
-
-	let server: Server | null = null;
-	let port: number | null = null;
-	if (options.port !== null) {
-		const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-			const path = request.url ?? "/";
-			if (request.method === "GET" && path === "/healthz") {
-				sendJson(response, 200, { ok: true, ...status });
-				return;
-			}
-			if (request.method !== "POST" || (path !== "/send" && path !== "/typing")) {
-				throw new RelayHttpError(404, "not found");
-			}
-			const text = await readBody(request);
-			const verified = await verifyIlinkRequest(options.secret, {
-				method: "POST",
-				path,
-				body: text,
-				timestamp: request.headers[ILINK_TIMESTAMP_HEADER]?.toString() ?? null,
-				signature: request.headers[ILINK_SIGNATURE_HEADER]?.toString() ?? null,
-				now: now(),
-			});
-			if (!verified) throw new RelayHttpError(401, "invalid signature");
-			sendJson(response, 200, await handleInboundHttp(path, parseObject(text)));
-		};
-
-		server = createServer((request, response) => {
-			handle(request, response).catch((error) => {
-				const statusCode = error instanceof RelayHttpError ? error.status : 500;
-				if (statusCode >= 500) logger.warn("Relay request failed", { error: errorMessage(error) });
-				if (!response.headersSent) sendJson(response, statusCode, { error: errorMessage(error) });
-			});
-		});
-		const listenPort = options.port;
-		await new Promise<void>((resolve, reject) => {
-			server!.once("error", reject);
-			server!.listen(listenPort, options.host ?? "0.0.0.0", () => {
-				server!.off("error", reject);
-				resolve();
-			});
-		});
-		const address = server.address();
-		port = typeof address === "object" && address ? address.port : listenPort;
-	}
+	const httpServer =
+		options.port !== null
+			? await startRelayHttpServer({
+					port: options.port,
+					...(options.host !== undefined ? { host: options.host } : {}),
+					secret: options.secret,
+					logger,
+					now,
+					status: () => session.statusSnapshot(),
+					ensureStateLoaded: async () => {
+						if (session.currentState() === null) {
+							await session.refreshState();
+						}
+					},
+					deliverOutboxItem: (item) => session.deliverOutboxItem(item),
+				})
+			: null;
 
 	const poll = pollLoop();
 	const outbox = outboxLoop();
 
 	return {
-		port,
-		status: () => ({ ...status }),
+		port: httpServer?.port ?? null,
+		status: () => session.statusSnapshot(),
 		refreshState: async () => {
-			await refreshState();
+			await session.refreshState();
 		},
 		close: async () => {
 			stop.abort();
 			await Promise.all([poll, outbox]);
-			const credentials = activeCredentials();
-			if (credentials && announcedToken === credentials.botToken) {
-				await clientFor(credentials)
-					.notifyStop()
-					.catch(() => {});
-			}
-			if (server) {
-				await new Promise<void>((resolve) => server.close(() => resolve()));
+			await session.notifyStopIfAnnounced();
+			if (httpServer) {
+				await httpServer.close();
 			}
 		},
 	};
