@@ -9,14 +9,39 @@ import {
 	type Tx,
 } from "@earendil-works/pi-durable";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { AgentRunOptions, AgentRunResult } from "../jobs/context.ts";
 import type { Logger } from "../logger.ts";
 import { JobDoc } from "./docs.ts";
+import type { PromptCacheMetrics } from "./prompt-cache.ts";
 import {
 	describeTurnFailure,
 	runConversationTurn,
 } from "./conversation-run.ts";
 import { errorMessage } from "../error-text.ts";
+
+export type AgentToolSet = "work" | "review";
+
+export interface AgentRunOptions {
+	cwd: string;
+	prompt: string;
+	tools: AgentToolSet;
+	timeoutMs: number;
+	/** Overrides the default turn budget for this tool set. */
+	maxTurns?: number;
+	signal: AbortSignal;
+	onLog?: (message: string) => void;
+}
+
+export type AgentRunStatus = "done" | "failed" | "timeout" | "aborted";
+
+export interface AgentRunResult {
+	status: AgentRunStatus;
+	finalText: string;
+	error: string | null;
+	retryable: boolean;
+	/** Why the run ended when it did not finish, e.g. `turn_limit`. */
+	reason?: string;
+	cacheMetrics?: PromptCacheMetrics;
+}
 
 export interface DurableAgentConfig {
 	harness: Harness;

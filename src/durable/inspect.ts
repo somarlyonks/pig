@@ -4,7 +4,7 @@ import type {
 	JobDetail,
 	JobSummary,
 	JobSummaryStatus,
-} from "../jobs/context.ts";
+} from "../jobs/read-model.ts";
 import type { JobRequest } from "../jobs/types.ts";
 import { repoKey } from "../repositories.ts";
 import { commandDocKey } from "./admission.ts";

@@ -9,9 +9,11 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/provid
 import { MemoryStorage, type TaskId } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../src/config.ts";
 import { runGit } from "../src/git.ts";
-import { createLocalBriefRunner } from "../src/durable/local-brief.ts";
+import {
+	createLocalBriefRunner,
+	type LocalBriefRunnerOptions,
+} from "../src/durable/local-brief.ts";
 import { createLocalWorkspace } from "../src/durable/local-workspace.ts";
-import type { BriefRunnerOptions } from "../src/jobs/brief.ts";
 import type { JobWorkspace } from "../src/durable/workspace.ts";
 import {
 	RunnerBridge,
@@ -49,8 +51,8 @@ function localBriefOptions(options: {
 	taskId: TaskId;
 	attempt: number;
 	octokit?: Octokit;
-	repoInfo?: BriefRunnerOptions["repoInfo"];
-}): BriefRunnerOptions {
+	repoInfo?: LocalBriefRunnerOptions["repoInfo"];
+}): LocalBriefRunnerOptions {
 	return {
 		logger: silentLogger(),
 		harness: {} as never,
@@ -83,9 +85,7 @@ function localBriefOptions(options: {
 		workspace: options.workspace,
 		context: {} as never,
 		remoteUrl: options.remoteUrl,
-		getGitToken: async () => "fake-token",
 		addEvent: async () => {},
-		recordCacheMetrics: async () => {},
 	};
 }
 

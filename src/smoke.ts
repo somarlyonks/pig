@@ -1,4 +1,4 @@
-import type { JobDetail } from "./jobs/context.ts";
+import type { JobDetail } from "./jobs/read-model.ts";
 import { signWebhookPayload } from "./webhooks/sign.ts";
 
 export interface SmokeOptions {

@@ -1,6 +1,6 @@
 import type { Harness, SessionEnd } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../config.ts";
-import type { JobDetail, JobSummary } from "../jobs/context.ts";
+import type { JobDetail, JobSummary } from "../jobs/read-model.ts";
 import type { DispatchPlanInput } from "../dispatch/plan.ts";
 import type { WebhookInput, WebhookResult } from "./admission.ts";
 

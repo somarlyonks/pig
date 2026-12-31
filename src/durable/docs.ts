@@ -1,6 +1,6 @@
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDocFamily } from "@earendil-works/pi-durable";
-import type { JobSummaryStatus } from "../jobs/context.ts";
+import type { JobSummaryStatus } from "../jobs/read-model.ts";
 import type { JobKind, JobOrigin } from "../jobs/types.ts";
 import type { PromptCacheMetrics } from "./prompt-cache.ts";
 

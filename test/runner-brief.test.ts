@@ -2121,9 +2121,7 @@ test("LocalBriefRunner clears pre-committed/stale .pig/review.json and RepoWorks
 			workspace,
 			context: BACKGROUND_CONTEXT,
 			remoteUrl: bare,
-			getGitToken: async () => "fake-token",
 			addEvent: async () => {},
-			recordCacheMetrics: async () => {},
 			runAgent: async () => ({
 				status: "done",
 				finalText: JSON.stringify({
@@ -2876,9 +2874,7 @@ test("LocalBriefRunner omits diffIndex on non-done/null-review runs and skips pu
 			workspace,
 			context: {} as never,
 			remoteUrl: "https://github.com/acme/app.git",
-			getGitToken: async () => "",
 			addEvent: async () => {},
-			recordCacheMetrics: async () => {},
 			runAgent: async () => ({
 				status: scenario.status,
 				finalText: scenario.finalText,
@@ -2956,9 +2952,7 @@ test("LocalBriefRunner omits diffIndex on non-done/null-review runs and skips pu
 		workspace,
 		context: {} as never,
 		remoteUrl: "https://github.com/acme/app.git",
-		getGitToken: async () => "",
 		addEvent: async () => {},
-		recordCacheMetrics: async () => {},
 		runAgent: async () => {
 			await workspace.writeFile(
 				".pig/review.json",

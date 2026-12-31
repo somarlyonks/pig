@@ -1,27 +1,14 @@
-import type { GitHubClient } from "../github/app.ts";
-import type { Context } from "@earendil-works/chord/context";
-import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { Extension, Harness, TaskId } from "@earendil-works/pi-durable";
-
 import type { DiffIndex } from "../diff.ts";
-import type { RepositoryInfo } from "../github/repo.ts";
-import type { Logger } from "../logger.ts";
 import { repoDigest } from "../repositories.ts";
-
-import type { JobWorkspace } from "../durable/workspace.ts";
 import { PermanentJobError, TransientJobError } from "./errors.ts";
-import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
 import type {
 	BriefModelSpec,
 	ReviewBriefChangedFile,
 	ReviewBriefRequest,
 	ReviewBriefResult,
-	RunnerBriefRequest,
-	RunnerBriefResult,
 	WorkBriefRequest,
 	WorkBriefResult,
 } from "../durable/runner-brief.ts";
-import type { AgentRunOptions, AgentRunResult } from "./context.ts";
 
 /**
  * The result of host-side review setup that has to happen before the review
@@ -54,15 +41,6 @@ export type ReviewPreparationInput = Pick<
 	changedFiles?: ReviewBriefChangedFile[];
 	maxFiles?: number;
 };
-
-/**
- * What a Durable Object needs from the coding runner: one brief, and its
- * cancellation. The runner reaches the Worker; the Worker never dials it.
- */
-export interface RunnerBriefTransport {
-	runBrief(brief: RunnerBriefRequest, signal?: AbortSignal): Promise<RunnerBriefResult>;
-	cancelBrief(briefId: string): Promise<unknown>;
-}
 
 /**
  * One coding attempt, wherever it executes. Handlers build the brief and the
@@ -100,39 +78,6 @@ export interface BriefRunner {
 export function briefIdFor(repo: string, jobId: string, attempt: number): string {
 	return `${repoDigest(repo)}-${jobId}:a${attempt}`;
 }
-
-/** Everything a host needs to build a `BriefRunner` for one job attempt. */
-export interface BriefRunnerOptions {
-	logger: Logger;
-	harness: Harness;
-	octokit: GitHubClient;
-	repoInfo: RepositoryInfo;
-	jobId: string;
-	taskId: TaskId;
-	attempt: number;
-	model: Model<Api>;
-	thinking: ModelThinkingLevel | null;
-	/** Per-kind agent instructions, so every host shares one definition. */
-	instructions: { work: string; review: string };
-	/** Coding tools; required only by a host that runs briefs in-process. */
-	toolExtensions?: { work: Extension; review: Extension };
-	/** The job checkout; required only by a host that runs briefs in-process. */
-	workspace: JobWorkspace | null;
-	context: Context;
-	remoteUrl: string;
-	getGitToken(): Promise<string>;
-	addEvent(level: string, message: string): Promise<void>;
-	recordCacheMetrics?(metrics: PromptCacheMetrics): Promise<void>;
-	/**
-	 * The agent loop to run for a brief. Defaults to one durable conversation in
-	 * this process; tests and embedders can substitute it.
-	 */
-	runAgent?(options: AgentRunOptions): Promise<AgentRunResult>;
-	/** Present only on hosts that execute briefs elsewhere. */
-	transport?: RunnerBriefTransport;
-}
-
-export type BriefRunnerFactory = (options: BriefRunnerOptions) => BriefRunner;
 
 /**
  * Turns a brief's normalized status into the error a handler must throw. A
