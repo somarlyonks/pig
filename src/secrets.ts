@@ -27,15 +27,17 @@ interface ScanCursor {
 
 /**
  * Single-pass Aho-Corasick prefix automaton with leftmost-longest match
- * semantics. Uses an ASCII jump table at the root so normal non-matching
- * throughput is O(text.length) with no per-position slicing or RegExp
- * alternation overhead.
+ * semantics. Uses an ASCII jump table at the root and inline single-child
+ * transitions so normal non-matching throughput is O(text.length) with no
+ * per-position slicing or RegExp alternation overhead.
  */
 class AhoCorasickAutomaton {
 	private readonly depth: Int32Array;
 	private readonly fail: Int32Array;
 	private readonly matchLen: Int32Array;
 	private readonly rootAscii: Int32Array;
+	private readonly singleChar: Int32Array;
+	private readonly singleNext: Int32Array;
 	private readonly edges: Array<Map<number, number> | null>;
 
 	private constructor(
@@ -43,12 +45,16 @@ class AhoCorasickAutomaton {
 		fail: Int32Array,
 		matchLen: Int32Array,
 		rootAscii: Int32Array,
+		singleChar: Int32Array,
+		singleNext: Int32Array,
 		edges: Array<Map<number, number> | null>,
 	) {
 		this.depth = depth;
 		this.fail = fail;
 		this.matchLen = matchLen;
 		this.rootAscii = rootAscii;
+		this.singleChar = singleChar;
+		this.singleNext = singleNext;
 		this.edges = edges;
 	}
 
@@ -61,23 +67,39 @@ class AhoCorasickAutomaton {
 
 		const depth: number[] = [0];
 		const matchLen: number[] = [0];
+		const singleChar: number[] = [-1];
+		const singleNext: number[] = [0];
 		const edges: Array<Map<number, number> | null> = [null];
 
 		const getOrCreateChild = (state: number, ch: number): number => {
-			let edgeMap = edges[state]!;
+			let next: number | undefined;
+			const edgeMap = edges[state]!;
 			if (edgeMap !== null) {
-				const existing = edgeMap.get(ch);
-				if (existing !== undefined) return existing;
-			} else {
-				edgeMap = new Map<number, number>();
-				edges[state] = edgeMap;
+				next = edgeMap.get(ch);
+			} else if (singleChar[state] === ch) {
+				next = singleNext[state]!;
 			}
+			if (next !== undefined) return next;
 
-			const next = depth.length;
+			next = depth.length;
 			depth.push(depth[state]! + 1);
 			matchLen.push(0);
+			singleChar.push(-1);
+			singleNext.push(0);
 			edges.push(null);
-			edgeMap.set(ch, next);
+			if (edgeMap !== null) {
+				edgeMap.set(ch, next);
+			} else if (singleChar[state] === -1) {
+				singleChar[state] = ch;
+				singleNext[state] = next;
+			} else {
+				edges[state] = new Map<number, number>([
+					[singleChar[state]!, singleNext[state]!],
+					[ch, next],
+				]);
+				singleChar[state] = -1;
+				singleNext[state] = 0;
+			}
 			return next;
 		};
 
@@ -96,41 +118,53 @@ class AhoCorasickAutomaton {
 		let head = 0;
 		let tail = 0;
 
+		const enqueueRootEdge = (ch: number, next: number) => {
+			if (ch < 128) rootAscii[ch] = next;
+			queue[tail] = next;
+			tail += 1;
+		};
+
 		const rootEdges = edges[0]!;
 		if (rootEdges !== null) {
-			for (const [ch, next] of rootEdges) {
-				if (ch < 128) rootAscii[ch] = next;
-				queue[tail] = next;
-				tail += 1;
-			}
+			for (const [ch, next] of rootEdges) enqueueRootEdge(ch, next);
+		} else if (singleChar[0] !== -1) {
+			enqueueRootEdge(singleChar[0]!, singleNext[0]!);
 		}
 
 		const lookup = (state: number, ch: number): number => {
 			if (state === 0) {
-				return ch < 128 ? rootAscii[ch]! : (edges[0]?.get(ch) ?? 0);
+				if (ch < 128) return rootAscii[ch]!;
+				if (singleChar[0] === ch) return singleNext[0]!;
+				return edges[0]?.get(ch) ?? 0;
 			}
+			if (singleChar[state] === ch) return singleNext[state]!;
 			return edges[state]?.get(ch) ?? -1;
+		};
+
+		const linkChild = (parentFail: number, ch: number, next: number) => {
+			let f = parentFail;
+			let target = lookup(f, ch);
+			while (target === -1) {
+				f = fail[f]!;
+				target = lookup(f, ch);
+			}
+			fail[next] = target;
+			if (matchLen[next] === 0) {
+				matchLen[next] = matchLen[target]!;
+			}
+			queue[tail] = next;
+			tail += 1;
 		};
 
 		while (head < tail) {
 			const state = queue[head]!;
 			head += 1;
-			const map = edges[state]!;
-			if (map === null) continue;
 			const parentFail = fail[state]!;
-			for (const [ch, next] of map) {
-				let f = parentFail;
-				let target = lookup(f, ch);
-				while (target === -1) {
-					f = fail[f]!;
-					target = lookup(f, ch);
-				}
-				fail[next] = target;
-				if (matchLen[next] === 0) {
-					matchLen[next] = matchLen[target]!;
-				}
-				queue[tail] = next;
-				tail += 1;
+			const map = edges[state]!;
+			if (map !== null) {
+				for (const [ch, next] of map) linkChild(parentFail, ch, next);
+			} else if (singleChar[state] !== -1) {
+				linkChild(parentFail, singleChar[state]!, singleNext[state]!);
 			}
 		}
 
@@ -139,17 +173,22 @@ class AhoCorasickAutomaton {
 			fail,
 			Int32Array.from(matchLen),
 			rootAscii,
+			Int32Array.from(singleChar),
+			Int32Array.from(singleNext),
 			edges,
 		);
 	}
 
 	private transition(state: number, ch: number): number {
 		while (state !== 0) {
+			if (this.singleChar[state] === ch) return this.singleNext[state]!;
 			const next = this.edges[state]?.get(ch);
 			if (next !== undefined) return next;
 			state = this.fail[state]!;
 		}
-		return ch < 128 ? this.rootAscii[ch]! : (this.edges[0]?.get(ch) ?? 0);
+		if (ch < 128) return this.rootAscii[ch]!;
+		if (this.singleChar[0] === ch) return this.singleNext[0]!;
+		return this.edges[0]?.get(ch) ?? 0;
 	}
 
 	/**
@@ -160,6 +199,8 @@ class AhoCorasickAutomaton {
 	scan(text: string, startIndex: number, cursor: ScanCursor | null): string {
 		const len = text.length;
 		const rootAscii = this.rootAscii;
+		const singleChar = this.singleChar;
+		const singleNext = this.singleNext;
 		const edges = this.edges;
 		const matchLen = this.matchLen;
 		const depth = this.depth;
@@ -186,7 +227,13 @@ class AhoCorasickAutomaton {
 		while (true) {
 			while (i < len) {
 				const ch = text.charCodeAt(i);
-				state = state === 0 && ch < 128 ? rootAscii[ch]! : this.transition(state, ch);
+				if (state === 0 && ch < 128) {
+					state = rootAscii[ch]!;
+				} else if (singleChar[state] === ch) {
+					state = singleNext[state]!;
+				} else {
+					state = this.transition(state, ch);
+				}
 
 				const pos = i + 1;
 				const mLen = matchLen[state]!;
@@ -198,7 +245,11 @@ class AhoCorasickAutomaton {
 					}
 				}
 
-				if (bestStart !== -1 && (pos - depth[state]! > bestStart || edges[state] === null)) {
+				if (
+					bestStart !== -1 &&
+					(pos - depth[state]! > bestStart ||
+						(singleChar[state] === -1 && edges[state] === null))
+				) {
 					parts = emitBestMatch();
 					continue;
 				}

@@ -127,9 +127,15 @@ test("SecretMasker preserves leftmost-longest semantics across overlapping, pref
 	streamAllSplits(nested, "abcd1234efghijkl", `${SECRET_MASK}ijkl`);
 	streamAllSplits(nested, "00abcd1234efZZ1234efghijkl99", `00${SECRET_MASK}efZZ${SECRET_MASK}99`);
 
-	// Non-ASCII / Unicode secrets split across chunk boundaries.
+	// Non-ASCII / Unicode secrets split across chunk boundaries (both multi-edge and single-edge root).
 	const unicode = new SecretMasker(["tok-αβγδ-9876", "κλμν-secret-42"]);
 	streamAllSplits(unicode, "auth=tok-αβγδ-9876 & κλμν-secret-42!", `auth=${SECRET_MASK} & ${SECRET_MASK}!`);
+	const singleUnicode = new SecretMasker(["κλμν-secret-42"]);
+	streamAllSplits(
+		singleUnicode,
+		"xxκλμν-secret-42yyκλμν-κλμν-secret-42zz",
+		`xx${SECRET_MASK}yyκλμν-${SECRET_MASK}zz`,
+	);
 });
 
 function buildSynthetic4096BitPem(): string {
