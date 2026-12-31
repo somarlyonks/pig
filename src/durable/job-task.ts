@@ -1,4 +1,3 @@
-import type { GitHubClient } from "../github/app.ts";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai/models";
@@ -15,22 +14,20 @@ import {
 import type { AppConfig } from "../config.ts";
 import { fetchRepository, splitRepository, type RepositoryInfo } from "../github/repo.ts";
 import type { RepoConfigLoader } from "../github/repo-config.ts";
-import type { GitHubClients } from "../github/app.ts";
+import type { GitHubClient, GitHubClients } from "../github/app.ts";
+import {
+	createInstallationTokenProvider,
+	type InstallationTokenResponse,
+} from "../github/auth.ts";
 import type { JobRequest } from "../jobs/types.ts";
 import type {
 	AgentSettings,
 	CodingJobContext,
 	JobInfo,
 	JobOutcome,
-	JobSummary,
 	OrchestrationContext,
 } from "../jobs/context.ts";
-import {
-	briefIdFor,
-	type BriefRunner,
-	type BriefRunnerFactory,
-	type RunnerBriefTransport,
-} from "../jobs/brief.ts";
+import { briefIdFor } from "../jobs/brief.ts";
 import {
 	PermanentJobError,
 	toJobError,
@@ -51,7 +48,7 @@ import {
 	type JobDocValue,
 	type RepoJobIndexEntry,
 } from "./docs.ts";
-import type { JobWorkspace, WorkspaceFactory } from "./workspace.ts";
+import type { JobWorkspace } from "./workspace.ts";
 import { jobTaskNameFor, type CodingHost } from "./coding-host.ts";
 import { createRemoteBriefRunner } from "./remote-brief.ts";
 import type { JobCrashHooks } from "./crash-hooks.ts";
@@ -66,6 +63,7 @@ import {
 	patchRepoJobIndex,
 	readJobDoc,
 	resolvedJobKind,
+	type RepoJobIndexPatch,
 } from "./job-docs.ts";
 import { repoKey } from "../repositories.ts";
 import { ProgressComment } from "./progress.ts";
@@ -85,6 +83,10 @@ export type JobTaskDefinition = Task<
 	object
 >;
 
+type JobTask = RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>;
+type JobRuntime = TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>;
+type JobTransition = Awaited<ReturnType<Parameters<JobRuntime["commit"]>[0]>>;
+
 export interface JobTaskDeps {
 	config: AppConfig;
 	logger: Logger;
@@ -92,7 +94,6 @@ export interface JobTaskDeps {
 	configLoader: RepoConfigLoader;
 	models: Models;
 	harness: Harness;
-	listJobs(repo: string, limit: number): Promise<JobSummary[]>;
 	cancelRepoJobs(repo: string, exceptTaskId: TaskId): Promise<{ cancelled: number; running: number }>;
 	/** Where this host runs coding briefs; also what names the task. */
 	coding: CodingHost;
@@ -100,30 +101,31 @@ export interface JobTaskDeps {
 	crashHooks?: JobCrashHooks;
 }
 
-async function getInstallationToken(
-	deps: JobTaskDeps,
-	cache: Map<number, { token: string; expiresAt: number }>,
-	installationId: number,
-): Promise<string> {
-	const cached = cache.get(installationId);
-	if (cached && cached.expiresAt > Date.now() + 5 * 60_000) {
-		return cached.token;
+type InstallationTokenLookup = (installationId: number) => Promise<string>;
+
+function createInstallationTokenLookup(clients: GitHubClients): InstallationTokenLookup {
+	if (clients.installationToken) {
+		const lookup = clients.installationToken.bind(clients);
+		return (installationId) => lookup(installationId);
 	}
-	const response = await deps.clients.app.request(
-		"POST /app/installations/{installation_id}/access_tokens",
-		{ installation_id: installationId },
-	);
-	const data = response.data as { token?: unknown; expires_at?: unknown };
-	if (typeof data.token !== "string" || data.token === "") {
-		throw new Error("GitHub did not return an installation token.");
-	}
-	const expiresAt =
-		typeof data.expires_at === "string" ? Date.parse(data.expires_at) : Number.NaN;
-	cache.set(installationId, {
-		token: data.token,
-		expiresAt: Number.isFinite(expiresAt) ? expiresAt : Date.now() + 50 * 60_000,
-	});
-	return data.token;
+	const fallbackProviders = new Map<number, () => Promise<string>>();
+	return (installationId) => {
+		let provider = fallbackProviders.get(installationId);
+		if (!provider) {
+			provider = createInstallationTokenProvider({
+				installationId,
+				exchangeToken: async (id) => {
+					const response = await clients.app.request<InstallationTokenResponse>(
+						"POST /app/installations/{installation_id}/access_tokens",
+						{ installation_id: id },
+					);
+					return response.data;
+				},
+			});
+			fallbackProviders.set(installationId, provider);
+		}
+		return provider();
+	};
 }
 
 interface ResolvedJobSettings {
@@ -216,10 +218,48 @@ function progressIssueNumber(request: JobRequest, checkpoint: JsonValue | null):
 	return null;
 }
 
+async function mutateJobDoc(
+	taskId: TaskId,
+	runtime: JobRuntime,
+	context: Context,
+	mutate: (doc: JobDocValue) => void,
+): Promise<void> {
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(JobDoc, jobKey(taskId), null);
+		mutate(doc);
+		doc.updatedAt = runtime.now();
+		return undefined;
+	}, context);
+}
+
+async function commitJobUpdate(
+	task: JobTask,
+	runtime: JobRuntime,
+	context: Context,
+	update: {
+		doc?: (doc: JobDocValue) => void;
+		index: RepoJobIndexPatch | ((doc: JobDocValue) => RepoJobIndexPatch);
+		transition?: (current: JobTask) => JobTransition;
+	},
+): Promise<void> {
+	await runtime.commit(async (tx, current) => {
+		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+		if (update.doc) {
+			update.doc(doc);
+			doc.updatedAt = runtime.now();
+		}
+		const patch = typeof update.index === "function" ? update.index(doc) : update.index;
+		await patchRepoJobIndex(tx, task.input.repo, task.id, patch, () =>
+			fallbackIndexEntry(task, doc),
+		);
+		return update.transition ? update.transition(current) : undefined;
+	}, context);
+}
+
 function createProgress(
 	deps: JobTaskDeps,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	task: JobTask,
+	runtime: JobRuntime,
 	context: Context,
 	jobDoc: JobDocValue,
 ): ProgressComment {
@@ -230,49 +270,30 @@ function createProgress(
 		issueNumber: progressIssueNumber(task.input.request, jobDoc.checkpoint),
 		initialId: jobDoc.progressCommentId,
 		logger: deps.logger,
-		onCreated: async (id) => {
-			await runtime.commit(async (tx) => {
-				const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+		onCreated: (id) =>
+			mutateJobDoc(task.id, runtime, context, (doc) => {
 				doc.progressCommentId = id;
-				doc.updatedAt = runtime.now();
-				return undefined;
-			}, context);
-		},
+			}),
 	});
 }
 
-async function recordReply(
-	deps: JobTaskDeps,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
-	context: Context,
-	text: string,
-): Promise<void> {
-	await runtime.commit(async (tx) => {
-		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-		doc.reply = text.slice(0, 20_000);
-		doc.updatedAt = runtime.now();
-		return undefined;
-	}, context);
-}
-
 async function deliverOutcome(
-	deps: JobTaskDeps,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	task: JobTask,
+	runtime: JobRuntime,
 	context: Context,
-	progress: ProgressComment | null,
+	progress: ProgressComment,
 	text: string,
 ): Promise<void> {
-	const delivered = progress ? await progress.update(text) : false;
-	if (!delivered) {
-		await recordReply(deps, task, runtime, context, text);
+	if (!(await progress.update(text))) {
+		await mutateJobDoc(task.id, runtime, context, (doc) => {
+			doc.reply = text.slice(0, 20_000);
+		});
 	}
 }
 
 async function prepareJob(
 	deps: JobTaskDeps,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
+	task: JobTask,
 	progress: ProgressComment,
 	jobDoc: JobDocValue,
 ): Promise<PreparedJob> {
@@ -323,8 +344,8 @@ async function prepareJob(
 
 function buildBaseContext(
 	deps: JobTaskDeps,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	task: JobTask,
+	runtime: JobRuntime,
 	context: Context,
 	prepared: PreparedJob,
 	progress: ProgressComment,
@@ -332,9 +353,8 @@ function buildBaseContext(
 ): OrchestrationContext {
 	const input = task.input;
 	const state = task.state.checkpoint;
-	const jobId = jobKey(task.id);
 	const info: JobInfo = {
-		id: jobId,
+		id: jobKey(task.id),
 		installationId: input.installationId,
 		repo: input.repo,
 		kind: request.kind,
@@ -354,33 +374,22 @@ function buildBaseContext(
 		signal: runtime.signal,
 		checkpoint: prepared.jobDoc.checkpoint,
 		async setCheckpoint(value) {
-			await runtime.commit(async (tx) => {
-				const doc = await tx.doc(JobDoc, jobId, null);
+			await mutateJobDoc(task.id, runtime, context, (doc) => {
 				doc.checkpoint = value as JsonValue;
-				doc.updatedAt = runtime.now();
-				return undefined;
-			}, context);
+			});
 			base.checkpoint = value;
-		},
-		updateProgress: async (text) => {
-			await progress.update(text);
 		},
 		setProgressAnchor: (issueNumber) => progress.setIssueNumber(issueNumber),
 		cancelRepositoryJobs: () => deps.cancelRepoJobs(input.repo, task.id),
-		listJobs: (limit) => deps.listJobs(input.repo, limit),
 		addEvent: async (level, message) => {
 			if (level === "debug") {
 				deps.logger.debug(message);
 				return;
 			}
-			await runtime.commit(async (tx) => {
-				const doc = await tx.doc(JobDoc, jobId, null);
+			await mutateJobDoc(task.id, runtime, context, (doc) => {
 				doc.events = appendEvent(doc.events, message);
-				doc.updatedAt = runtime.now();
-				return undefined;
-			}, context);
+			});
 		},
-		now: () => runtime.now(),
 	};
 	return base;
 }
@@ -389,99 +398,69 @@ function runsCoding(deps: JobTaskDeps): boolean {
 	return deps.coding.kind !== "none";
 }
 
-/** The host's one coding path: an in-process brief, a remote brief, or none. */
-function briefRunnerFactoryFor(coding: CodingHost): BriefRunnerFactory | null {
-	if (coding.kind === "local") return coding.briefRunnerFactory;
-	if (coding.kind === "remote") return createRemoteBriefRunner;
-	return null;
-}
-
-function workspaceFactoryFor(coding: CodingHost): WorkspaceFactory | null {
-	return coding.kind === "local" ? coding.workspaceFactory : null;
-}
-
-function runnerTransportFor(coding: CodingHost): RunnerBriefTransport | null {
-	return coding.kind === "remote" ? coding.transport : null;
-}
-
-function buildBriefRunner(
+function openLocalWorkspace(
 	deps: JobTaskDeps,
-	tokens: Map<number, { token: string; expiresAt: number }>,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
-	context: Context,
-	prepared: PreparedJob,
-	workspace: JobWorkspace | null,
-	base: OrchestrationContext,
-): BriefRunner | null {
-	const factory = briefRunnerFactoryFor(deps.coding);
-	const model = prepared.resolvedModel;
-	if (!model || !factory) {
-		return null;
-	}
-	const jobId = jobKey(task.id);
-	const hasWebTools = Boolean(deps.config.deepseekApiKey || deps.config.exaApiKey);
-	const remote = deps.coding.kind === "remote";
-	return factory({
-		logger: deps.logger,
-		harness: deps.harness,
-		octokit: prepared.octokit,
-		repoInfo: prepared.repoInfo,
-		jobId,
+	getGitToken: InstallationTokenLookup,
+	task: JobTask,
+	signal: AbortSignal,
+): Promise<JobWorkspace> | JobWorkspace | null {
+	if (deps.coding.kind !== "local") return null;
+	return deps.coding.workspaceFactory({
+		config: deps.config,
+		input: task.input,
 		taskId: task.id,
 		attempt: task.state.checkpoint.attempt,
-		model,
-		thinking: prepared.settings.thinking,
-		instructions: {
-			work: jobInstructions("work", hasWebTools && !remote),
-			review: jobInstructions("review", hasWebTools && !remote),
-		},
-		...(deps.coding.kind === "local"
-			? { toolExtensions: deps.coding.toolExtensions }
-			: {}),
-		workspace,
-		context,
-		remoteUrl:
-			(deps.coding.kind === "remote"
-				? deps.coding.remoteUrlForRepo?.(task.input.repo)
-				: undefined) ?? `https://github.com/${task.input.repo}.git`,
-		getGitToken: () => getInstallationToken(deps, tokens, task.input.installationId),
-		addEvent: base.addEvent,
-		recordCacheMetrics: async (metrics) => {
-			await runtime.commit(async (tx) => {
-				const doc = await tx.doc(JobDoc, jobId, null);
-				doc.cacheMetrics = metrics;
-				doc.updatedAt = runtime.now();
-				return undefined;
-			}, context);
-		},
-		...(deps.coding.kind === "remote" ? { transport: deps.coding.transport } : {}),
+		signal,
+		getGitToken: () => getGitToken(task.input.installationId),
 	});
 }
 
 function buildCodingContext(
 	base: OrchestrationContext,
 	deps: JobTaskDeps,
-	tokens: Map<number, { token: string; expiresAt: number }>,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	getGitToken: InstallationTokenLookup,
+	task: JobTask,
+	runtime: JobRuntime,
 	context: Context,
 	prepared: PreparedJob,
 	workspace: JobWorkspace | null,
 ): CodingJobContext {
-	const brief = buildBriefRunner(
-		deps,
-		tokens,
-		task,
-		runtime,
-		context,
-		prepared,
-		workspace,
-		base,
-	);
-	if (!brief) {
+	const model = prepared.resolvedModel;
+	const coding = deps.coding;
+	if (!model || coding.kind === "none") {
 		throw new PermanentJobError("No model is configured for this repository.");
 	}
+	const factory = coding.kind === "remote" ? createRemoteBriefRunner : coding.briefRunnerFactory;
+	const hasWebTools = Boolean(deps.config.deepseekApiKey || deps.config.exaApiKey);
+	const localWebTools = hasWebTools && coding.kind !== "remote";
+	const brief = factory({
+		logger: deps.logger,
+		harness: deps.harness,
+		octokit: prepared.octokit,
+		repoInfo: prepared.repoInfo,
+		jobId: jobKey(task.id),
+		taskId: task.id,
+		attempt: task.state.checkpoint.attempt,
+		model,
+		thinking: prepared.settings.thinking,
+		instructions: {
+			work: jobInstructions("work", localWebTools),
+			review: jobInstructions("review", localWebTools),
+		},
+		...(coding.kind === "local" ? { toolExtensions: coding.toolExtensions } : {}),
+		workspace,
+		context,
+		remoteUrl:
+			(coding.kind === "remote" ? coding.remoteUrlForRepo?.(task.input.repo) : undefined) ??
+			`https://github.com/${task.input.repo}.git`,
+		getGitToken: () => getGitToken(task.input.installationId),
+		addEvent: base.addEvent,
+		recordCacheMetrics: (metrics) =>
+			mutateJobDoc(task.id, runtime, context, (doc) => {
+				doc.cacheMetrics = metrics;
+			}),
+		...(coding.kind === "remote" ? { transport: coding.transport } : {}),
+	});
 	return {
 		...base,
 		settings: prepared.settings,
@@ -492,9 +471,9 @@ function buildCodingContext(
 
 async function runHandler(
 	deps: JobTaskDeps,
-	tokens: Map<number, { token: string; expiresAt: number }>,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	getGitToken: InstallationTokenLookup,
+	task: JobTask,
+	runtime: JobRuntime,
 	context: Context,
 	prepared: PreparedJob,
 	progress: ProgressComment,
@@ -520,7 +499,7 @@ async function runHandler(
 	const coding = buildCodingContext(
 		base,
 		deps,
-		tokens,
+		getGitToken,
 		task,
 		runtime,
 		context,
@@ -531,7 +510,7 @@ async function runHandler(
 }
 
 function fallbackIndexEntry(
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
+	task: JobTask,
 	doc: Pick<JobDocValue, "attempt" | "summary" | "error" | "resolvedIntent">,
 ): RepoJobIndexEntry {
 	return {
@@ -549,11 +528,11 @@ function fallbackIndexEntry(
 
 async function handleFailure(
 	deps: JobTaskDeps,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	task: JobTask,
+	runtime: JobRuntime,
 	context: Context,
 	error: unknown,
-	progress: ProgressComment | null,
+	progress: ProgressComment,
 	workspace: JobWorkspace | null,
 ): Promise<void> {
 	const state = task.state.checkpoint;
@@ -573,7 +552,6 @@ async function handleFailure(
 		const until = runtime.now() + backoffForAttempt(state.attempt);
 		if (shouldReportFailure(input.request)) {
 			await deliverOutcome(
-				deps,
 				task,
 				runtime,
 				context,
@@ -581,20 +559,14 @@ async function handleFailure(
 				`PiG hit a temporary problem and will retry (attempt ${nextAttempt}/${input.maxAttempts}).`,
 			);
 		}
-		await runtime.commit(async (tx, current) => {
-			const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-			doc.status = "queued";
-			doc.attempt = nextAttempt;
-			doc.error = message;
-			doc.updatedAt = runtime.now();
-			await patchRepoJobIndex(
-				tx,
-				input.repo,
-				task.id,
-				{ status: "sleeping", attempts: nextAttempt, error: message },
-				() => fallbackIndexEntry(task, doc),
-			);
-			return {
+		await commitJobUpdate(task, runtime, context, {
+			doc: (doc) => {
+				doc.status = "queued";
+				doc.attempt = nextAttempt;
+				doc.error = message;
+			},
+			index: { status: "sleeping", attempts: nextAttempt, error: message },
+			transition: (current) => ({
 				status: "sleeping",
 				until,
 				checkpoint: {
@@ -603,32 +575,26 @@ async function handleFailure(
 					attempt: nextAttempt,
 					...(current.state.checkpoint.chained ? { chained: true } : {}),
 				},
-			};
-		}, context);
+			}),
+		});
 		return;
 	}
 
 	const failureText = `PiG could not complete this request: ${message}`;
 	if (shouldReportFailure(input.request)) {
-		await deliverOutcome(deps, task, runtime, context, progress, failureText);
+		await deliverOutcome(task, runtime, context, progress, failureText);
 	}
-	await runtime.commit(async (tx) => {
-		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-		doc.status = "failed";
-		doc.error = message;
-		doc.updatedAt = runtime.now();
-		await patchRepoJobIndex(
-			tx,
-			input.repo,
-			task.id,
-			{ status: "failed", error: message },
-			() => fallbackIndexEntry(task, doc),
-		);
-		return {
+	await commitJobUpdate(task, runtime, context, {
+		doc: (doc) => {
+			doc.status = "failed";
+			doc.error = message;
+		},
+		index: { status: "failed", error: message },
+		transition: () => ({
 			status: "terminal",
 			outcome: { status: "failed", error: { message } },
-		};
-	}, context);
+		}),
+	});
 	await cleanupJobWorkspace(workspace, deps.logger);
 }
 
@@ -644,58 +610,57 @@ async function cleanupJobWorkspace(
 	}
 }
 
+async function persistResolvedIntent(
+	task: JobTask,
+	runtime: JobRuntime,
+	context: Context,
+	resolvedIntent: JsonValue,
+): Promise<void> {
+	await commitJobUpdate(task, runtime, context, {
+		doc: (doc) => {
+			doc.resolvedIntent = resolvedIntent;
+		},
+		index: (doc) => ({ kind: resolvedJobKind(task.input, doc.resolvedIntent) }),
+	});
+}
+
 async function runPhase(
 	deps: JobTaskDeps,
-	tokens: Map<number, { token: string; expiresAt: number }>,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	getGitToken: InstallationTokenLookup,
+	task: JobTask,
+	runtime: JobRuntime,
 	context: Context,
 ): Promise<void> {
 	const state = task.state.checkpoint;
 	if (state.previousTaskId !== null) {
 		const previous = await runtime.getTask(state.previousTaskId as TaskId, context);
 		if (previous && previous.state.status !== "terminal") {
-			await runtime.commit(async (tx) => {
-				const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-				await patchRepoJobIndex(
-					tx,
-					task.input.repo,
-					task.id,
-					{ status: "waiting" },
-					() => fallbackIndexEntry(task, doc),
-				);
-				return {
+			await commitJobUpdate(task, runtime, context, {
+				index: { status: "waiting" },
+				transition: () => ({
 					status: "waiting",
 					on: [state.previousTaskId as TaskId],
 					policy: "allSettled",
 					checkpoint: { ...state, previousTaskId: null },
-				};
-			}, context);
+				}),
+			});
 			return;
 		}
 	}
 
-	await runtime.commit(async (tx) => {
-		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-		doc.status = "running";
-		doc.attempt = state.attempt;
-		doc.updatedAt = runtime.now();
-		await patchRepoJobIndex(
-			tx,
-			task.input.repo,
-			task.id,
-			{ status: "running", attempts: state.attempt },
-			() => fallbackIndexEntry(task, doc),
-		);
-		return undefined;
-	}, context);
+	await commitJobUpdate(task, runtime, context, {
+		doc: (doc) => {
+			doc.status = "running";
+			doc.attempt = state.attempt;
+		},
+		index: { status: "running", attempts: state.attempt },
+	});
 
 	const jobDoc = await readJobDoc(deps.harness, task.id, context);
 	const progress = createProgress(deps, task, runtime, context, jobDoc);
-	let prepared: PreparedJob | null = null;
 	let workspace: JobWorkspace | null = null;
 	try {
-		prepared = await prepareJob(deps, task, progress, jobDoc);
+		const prepared = await prepareJob(deps, task, progress, jobDoc);
 		const requested = task.input.request;
 		let request = requested;
 		if (requested.kind === "intent") {
@@ -746,55 +711,38 @@ async function runPhase(
 							previousTaskId: null,
 							chained: true,
 						};
-						if (previous && previous.state.status !== "terminal") {
+						const mustWait = Boolean(previous && previous.state.status !== "terminal");
+						if (mustWait) {
 							waited = true;
 							doc.status = "queued";
-							await patchRepoJobIndex(
-								tx,
-								task.input.repo,
-								task.id,
-								{
-									kind: resolvedJobKind(task.input, doc.resolvedIntent),
-									status: "waiting",
-								},
-								() => fallbackIndexEntry(task, doc),
-							);
-							return {
-								status: "waiting",
-								on: [predecessor as TaskId],
-								policy: "allSettled",
-								checkpoint: nextCheckpoint,
-							};
 						}
 						await patchRepoJobIndex(
 							tx,
 							task.input.repo,
 							task.id,
-							{ kind: resolvedJobKind(task.input, doc.resolvedIntent) },
+							{
+								kind: resolvedJobKind(task.input, doc.resolvedIntent),
+								...(mustWait ? { status: "waiting" } : {}),
+							},
 							() => fallbackIndexEntry(task, doc),
 						);
-						return {
-							status: "running",
-							checkpoint: nextCheckpoint,
-						};
+						return mustWait
+							? {
+									status: "waiting",
+									on: [predecessor as TaskId],
+									policy: "allSettled",
+									checkpoint: nextCheckpoint,
+								}
+							: {
+									status: "running",
+									checkpoint: nextCheckpoint,
+								};
 					}, context);
 					if (waited) {
 						return;
 					}
 				} else if (resolvedNow !== null) {
-					await runtime.commit(async (tx) => {
-						const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-						doc.resolvedIntent = resolvedNow;
-						doc.updatedAt = runtime.now();
-						await patchRepoJobIndex(
-							tx,
-							task.input.repo,
-							task.id,
-							{ kind: resolvedJobKind(task.input, doc.resolvedIntent) },
-							() => fallbackIndexEntry(task, doc),
-						);
-						return undefined;
-					}, context);
+					await persistResolvedIntent(task, runtime, context, resolvedNow);
 				}
 				if (shouldAck(request)) {
 					await progress.update(ackText(request));
@@ -805,40 +753,18 @@ async function runPhase(
 					prepared.resolvedModel = resolved.model;
 				}
 			} else if (resolvedNow !== null) {
-				await runtime.commit(async (tx) => {
-					const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-					doc.resolvedIntent = resolvedNow;
-					doc.updatedAt = runtime.now();
-					await patchRepoJobIndex(
-						tx,
-						task.input.repo,
-						task.id,
-						{ kind: resolvedJobKind(task.input, doc.resolvedIntent) },
-						() => fallbackIndexEntry(task, doc),
-					);
-					return undefined;
-				}, context);
+				await persistResolvedIntent(task, runtime, context, resolvedNow);
 			}
 		}
-		const workspaceFactory = workspaceFactoryFor(deps.coding);
-		if (
-			(request.kind === "work" || request.kind === "review") &&
-			workspaceFactory &&
-			runsCoding(deps)
-		) {
-			workspace = await workspaceFactory({
-				config: deps.config,
-				input: task.input,
-				taskId: task.id,
-				attempt: state.attempt,
-				signal: runtime.signal,
-				getGitToken: () =>
-					getInstallationToken(deps, tokens, task.input.installationId),
-			});
+		if (request.kind === "work" || request.kind === "review") {
+			const pendingWorkspace = openLocalWorkspace(deps, getGitToken, task, runtime.signal);
+			if (pendingWorkspace) {
+				workspace = await pendingWorkspace;
+			}
 		}
 		const outcome = await runHandler(
 			deps,
-			tokens,
+			getGitToken,
 			task,
 			runtime,
 			context,
@@ -851,30 +777,24 @@ async function runPhase(
 			return;
 		}
 		if (outcome.comment !== null) {
-			await deliverOutcome(deps, task, runtime, context, progress, outcome.comment);
+			await deliverOutcome(task, runtime, context, progress, outcome.comment);
 		}
 		const result: JobTaskResult = {
 			summary: outcome.summary,
 			result: outcome.result as Record<string, JsonValue>,
 		};
-		await runtime.commit(async (tx) => {
-			const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-			doc.status = "succeeded";
-			doc.summary = outcome.summary;
-			doc.error = null;
-			doc.updatedAt = runtime.now();
-			await patchRepoJobIndex(
-				tx,
-				task.input.repo,
-				task.id,
-				{ status: "succeeded", summary: outcome.summary, error: null },
-				() => fallbackIndexEntry(task, doc),
-			);
-			return {
+		await commitJobUpdate(task, runtime, context, {
+			doc: (doc) => {
+				doc.status = "succeeded";
+				doc.summary = outcome.summary;
+				doc.error = null;
+			},
+			index: { status: "succeeded", summary: outcome.summary, error: null },
+			transition: () => ({
 				status: "terminal",
 				outcome: { status: "completed", result },
-			};
-		}, context);
+			}),
+		});
 		deps.logger.info("Job succeeded", {
 			jobId: jobKey(task.id),
 			repo: task.input.repo,
@@ -895,9 +815,9 @@ async function runPhase(
 
 async function abortPhase(
 	deps: JobTaskDeps,
-	tokens: Map<number, { token: string; expiresAt: number }>,
-	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
-	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	getGitToken: InstallationTokenLookup,
+	task: JobTask,
+	runtime: JobRuntime,
 	context: Context,
 ): Promise<void> {
 	const input = task.input;
@@ -915,36 +835,16 @@ async function abortPhase(
 			});
 		}
 	}
-	const resolvedIntentKind =
-		typeof (jobDoc.resolvedIntent as { kind?: unknown } | null)?.kind === "string"
-			? (jobDoc.resolvedIntent as { kind: string }).kind
-			: null;
-	if (
-		runsCoding(deps) &&
-		(input.request.kind === "work" ||
-			input.request.kind === "review" ||
-			resolvedIntentKind === "work" ||
-			resolvedIntentKind === "review")
-	) {
-		const transport = runnerTransportFor(deps.coding);
-		const workspaceFactory = workspaceFactoryFor(deps.coding);
-		if (transport) {
+	const kind = resolvedJobKind(input, jobDoc.resolvedIntent);
+	if (kind === "work" || kind === "review") {
+		if (deps.coding.kind === "remote") {
 			// One attempt runs one brief, so one cancellation is the whole fan-out.
 			const briefId = briefIdFor(input.repo, jobKey(task.id), task.state.checkpoint.attempt);
-			await Promise.allSettled([transport.cancelBrief(briefId)]);
-		}
-		if (!transport && workspaceFactory) {
+			await Promise.allSettled([deps.coding.transport.cancelBrief(briefId)]);
+		} else if (deps.coding.kind === "local") {
 			try {
-				const workspace = await workspaceFactory({
-					config: deps.config,
-					input,
-					taskId: task.id,
-					attempt: task.state.checkpoint.attempt,
-					signal: runtime.signal,
-					getGitToken: () =>
-						getInstallationToken(deps, tokens, input.installationId),
-				});
-				await workspace.cleanup();
+				const workspace = await openLocalWorkspace(deps, getGitToken, task, runtime.signal);
+				await workspace?.cleanup();
 			} catch (error) {
 				deps.logger.warn("Could not clean up the cancelled job workspace", { error });
 			}
@@ -958,28 +858,22 @@ async function abortPhase(
 	} catch (error) {
 		deps.logger.warn("Could not post the cancellation comment", { error });
 	}
-	await runtime.commit(async (tx) => {
-		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-		doc.status = "cancelled";
-		doc.error = "Cancelled by request";
-		doc.updatedAt = runtime.now();
-		await patchRepoJobIndex(
-			tx,
-			input.repo,
-			task.id,
-			{ status: "cancelled", error: "Cancelled by request" },
-			() => fallbackIndexEntry(task, doc),
-		);
-		return {
+	await commitJobUpdate(task, runtime, context, {
+		doc: (doc) => {
+			doc.status = "cancelled";
+			doc.error = "Cancelled by request";
+		},
+		index: { status: "cancelled", error: "Cancelled by request" },
+		transition: () => ({
 			status: "terminal",
 			outcome: { status: "aborted", reason: "cancelled" },
-		};
-	}, context);
+		}),
+	});
 	deps.logger.info("Job cancelled", { jobId: jobKey(task.id), repo: input.repo });
 }
 
 export function createJobTask(deps: JobTaskDeps): JobTaskDefinition {
-	const tokens = new Map<number, { token: string; expiresAt: number }>();
+	const getGitToken = createInstallationTokenLookup(deps.clients);
 	return defineTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>({
 		name: jobTaskNameFor(deps.coding),
 		version: 1,
@@ -989,8 +883,8 @@ export function createJobTask(deps: JobTaskDeps): JobTaskDefinition {
 			attempt: 1,
 		}),
 		phases: {
-			run: (task, runtime, context) => runPhase(deps, tokens, task, runtime, context),
+			run: (task, runtime, context) => runPhase(deps, getGitToken, task, runtime, context),
 		},
-		abort: (task, runtime, context) => abortPhase(deps, tokens, task, runtime, context),
+		abort: (task, runtime, context) => abortPhase(deps, getGitToken, task, runtime, context),
 	});
 }

@@ -3,6 +3,7 @@ import type { ReviewResult, WorkResult } from "../agent/contract.ts";
 import type { DiffFile, DiffIndex } from "../diff.ts";
 import type { PromptCacheMetrics } from "./prompt-cache.ts";
 import type { WorkTarget } from "../jobs/types.ts";
+import { errorMessage } from "../error-text.ts";
 
 /**
  * Serializable model metadata passed inside a runner brief so the runner can
@@ -52,6 +53,9 @@ export function serializeBriefModel(
 export type DiffLineRange = [start: number, end: number];
 export type SerializedDiffLines = DiffLineRange[] | number[];
 export type DiffIndexFormat = "flat" | "ranges";
+
+/** Maximum unified diff size parsed in-process or on a runner (5 MiB). */
+export const MAX_DIFF_PARSE_BYTES = 5 * 1024 * 1024;
 
 /**
  * Upper bound on total expanded line entries across a single `SerializedDiffIndex`.
@@ -297,7 +301,20 @@ export function reviewBriefResult(briefId: string): ReviewBriefResult {
 	};
 }
 
+/** Returns a failed work brief result if the brief targets the default branch. */
+export function defaultBranchRefusal(brief: WorkBriefRequest): WorkBriefResult | null {
+	if (brief.localBranch !== brief.defaultBranch) return null;
+	return {
+		...workBriefResult(brief.briefId),
+		status: "failed",
+		error: "Refusing to work directly on the repository default branch.",
+	};
+}
+
 /** The result of a canceled brief, in the shape its kind promises. */
+export function cancelledBriefResult(brief: ReviewBriefRequest): ReviewBriefResult;
+export function cancelledBriefResult(brief: WorkBriefRequest): WorkBriefResult;
+export function cancelledBriefResult(brief: RunnerBriefRequest): RunnerBriefResult;
 export function cancelledBriefResult(brief: RunnerBriefRequest): RunnerBriefResult {
 	if (brief.kind === "review") {
 		return {
@@ -311,4 +328,78 @@ export function cancelledBriefResult(brief: RunnerBriefRequest): RunnerBriefResu
 		status: "aborted",
 		error: "The work brief was cancelled.",
 	};
+}
+
+export function incompleteBriefResult<T extends ReviewBriefResult | WorkBriefResult>(
+	base: T,
+	run: {
+		status: "done" | "failed" | "timeout" | "aborted";
+		reason?: string | undefined;
+		error: string | null;
+		retryable: boolean;
+		finalText: string;
+		cacheMetrics?: PromptCacheMetrics | undefined;
+	},
+): T {
+	return {
+		...base,
+		status: run.status,
+		...(run.reason ? { reason: run.reason } : {}),
+		error: run.error,
+		retryable: run.retryable,
+		finalText: run.finalText,
+		...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
+	};
+}
+
+export function caughtBriefResult<T extends ReviewBriefResult | WorkBriefResult>(
+	base: T,
+	params: {
+		aborted: boolean;
+		abortedMessage?: string;
+		error: unknown;
+		retryable: boolean;
+	},
+): T {
+	if (params.aborted) {
+		return {
+			...base,
+			status: "aborted",
+			error: params.abortedMessage ?? `The ${base.kind} brief was cancelled.`,
+		};
+	}
+	return {
+		...base,
+		status: "failed",
+		error: errorMessage(params.error),
+		retryable: params.retryable,
+	};
+}
+
+export function formatReviewContextJson(pr: {
+	prNumber: number;
+	title: string;
+	body: string;
+	author: string;
+	baseRef: string;
+	baseSha: string;
+	headRef: string;
+	headSha: string;
+	changedFiles: ReviewBriefChangedFile[];
+}): string {
+	return JSON.stringify(
+		{
+			number: pr.prNumber,
+			title: pr.title,
+			body: pr.body.slice(0, 20_000),
+			author: pr.author,
+			base: pr.baseRef,
+			baseSha: pr.baseSha,
+			head: pr.headRef,
+			headSha: pr.headSha,
+			changedFiles: pr.changedFiles,
+		},
+		null,
+		2,
+	);
 }

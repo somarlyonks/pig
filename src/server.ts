@@ -113,11 +113,14 @@ export function startHttpServer(options: HttpServerOptions): Promise<RunningServ
 			return;
 		}
 
+		const requireAdmin = (): boolean => {
+			if (isAdmin(request, options.config.adminToken)) return true;
+			sendJson(response, options.config.adminToken ? 401 : 404, { error: "not found" });
+			return false;
+		};
+
 		if (request.method === "GET" && url.pathname === "/api/capabilities") {
-			if (!isAdmin(request, options.config.adminToken)) {
-				sendJson(response, options.config.adminToken ? 401 : 404, { error: "not found" });
-				return;
-			}
+			if (!requireAdmin()) return;
 			sendJson(response, 200, {
 				worker: { name: "PiG", version: options.version },
 				capabilities: PIG_CAPABILITIES,
@@ -126,10 +129,7 @@ export function startHttpServer(options: HttpServerOptions): Promise<RunningServ
 		}
 
 		if (request.method === "POST" && url.pathname === "/api/dispatch") {
-			if (!isAdmin(request, options.config.adminToken)) {
-				sendJson(response, options.config.adminToken ? 401 : 404, { error: "not found" });
-				return;
-			}
+			if (!requireAdmin()) return;
 			const rawBody = await readRawBody(request, MAX_BODY_BYTES);
 			if (!rawBody) {
 				sendJson(response, 413, { error: "payload too large" });
@@ -153,10 +153,7 @@ export function startHttpServer(options: HttpServerOptions): Promise<RunningServ
 		}
 
 		if (url.pathname === "/api/jobs" && url.searchParams.get("dispatchKey") !== null) {
-			if (!isAdmin(request, options.config.adminToken)) {
-				sendJson(response, options.config.adminToken ? 401 : 404, { error: "not found" });
-				return;
-			}
+			if (!requireAdmin()) return;
 			const dispatchKey = url.searchParams.get("dispatchKey");
 			if (!isValidDispatchKey(dispatchKey)) {
 				sendJson(response, 400, { error: "invalid dispatchKey" });
@@ -177,10 +174,7 @@ export function startHttpServer(options: HttpServerOptions): Promise<RunningServ
 			request.method === "GET" &&
 			(url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/"))
 		) {
-			if (!isAdmin(request, options.config.adminToken)) {
-				sendJson(response, options.config.adminToken ? 401 : 404, { error: "not found" });
-				return;
-			}
+			if (!requireAdmin()) return;
 			if (url.pathname === "/api/jobs") {
 				const repo = url.searchParams.get("repo");
 				if (!repo) {

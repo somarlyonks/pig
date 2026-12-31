@@ -13,21 +13,34 @@ export function isCheckoutPathError(error: unknown): boolean {
 	if (error instanceof CheckoutPathError) {
 		return true;
 	}
-	if (typeof error === "object" && error !== null) {
-		const code = (error as NodeJS.ErrnoException).code;
-		return code === "ELOOP" || code === "ENOTDIR";
-	}
-	return false;
+	const code = errorCode(error);
+	return code === "ELOOP" || code === "ENOTDIR";
 }
 
-function rootPrefixFor(realRoot: string): string {
+export function rootPrefixFor(realRoot: string): string {
 	return realRoot.endsWith(sep) ? realRoot : realRoot + sep;
 }
 
-function assertWithinRoot(candidate: string, rootPrefix: string, originalPath: string): void {
+export function assertWithinRoot(
+	candidate: string,
+	rootPrefix: string,
+	originalPath: string,
+): void {
 	if (!candidate.startsWith(rootPrefix)) {
 		throw new CheckoutPathError(`Workspace path escapes the checkout: ${originalPath}`);
 	}
+}
+
+export async function assertNonSymlinkWithinRoot(
+	candidate: string,
+	stat: { isSymbolicLink(): boolean },
+	rootPrefix: string,
+	originalPath: string,
+): Promise<void> {
+	if (stat.isSymbolicLink()) {
+		throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${originalPath}`);
+	}
+	assertWithinRoot(await realpath(candidate), rootPrefix, originalPath);
 }
 
 const MAX_SYMLINK_HOPS = 40;
@@ -44,7 +57,7 @@ function isWithinRoot(realRoot: string, targetPath: string): boolean {
 	);
 }
 
-function errorCode(error: unknown): string | undefined {
+export function errorCode(error: unknown): string | undefined {
 	if (error && typeof error === "object" && "code" in error) {
 		const code = (error as { code?: unknown }).code;
 		return typeof code === "string" ? code : undefined;
@@ -52,7 +65,7 @@ function errorCode(error: unknown): string | undefined {
 	return undefined;
 }
 
-function isMissingPathError(error: unknown): boolean {
+export function isMissingPathError(error: unknown): boolean {
 	const code = errorCode(error);
 	return code === "ENOENT" || code === "ENOTDIR";
 }
@@ -91,7 +104,7 @@ interface ResolvedCheckoutPath {
  * before processing any subsequent `..` segment. Returns the resolved path and
  * `realpath(rootDir)` or `null` if invalid, cyclic, or escaping.
  */
-async function resolveCheckoutPath(
+async function resolveNameiPath(
 	rootDir: string,
 	rawPath: string,
 ): Promise<ResolvedCheckoutPath | null> {
@@ -194,7 +207,7 @@ async function resolveCheckoutPath(
  * resolve outside the checkout.
  */
 export async function isPathInsideCheckout(rootDir: string, rawPath: string): Promise<boolean> {
-	return (await resolveCheckoutPath(rootDir, rawPath)) !== null;
+	return (await resolveNameiPath(rootDir, rawPath)) !== null;
 }
 
 /**
@@ -206,7 +219,7 @@ export async function isSafeReviewWriteTarget(rootDir: string, rawPath: string):
 	if (rawPath.includes("\\")) {
 		return false;
 	}
-	const resolved = await resolveCheckoutPath(rootDir, rawPath);
+	const resolved = await resolveNameiPath(rootDir, rawPath);
 	if (resolved === null || !resolved.rootExists) {
 		return false;
 	}
@@ -218,35 +231,21 @@ export async function isSafeReviewWriteTarget(rootDir: string, rawPath: string):
 		return false;
 	}
 
-	try {
-		const pigStats = await lstat(pigDir);
-		if (pigStats.isSymbolicLink() || !pigStats.isDirectory()) {
-			return false;
+	const isSafeOptionalEntry = async (target: string, kind: "dir" | "file"): Promise<boolean> => {
+		try {
+			const stats = await lstat(target);
+			const okType = kind === "dir" ? stats.isDirectory() : stats.isFile();
+			if (stats.isSymbolicLink() || !okType) return false;
+			return isWithinRoot(realRoot, await realpath(target));
+		} catch (error) {
+			return errorCode(error) === "ENOENT";
 		}
-		if (!isWithinRoot(realRoot, await realpath(pigDir))) {
-			return false;
-		}
-	} catch (error) {
-		if (errorCode(error) !== "ENOENT") {
-			return false;
-		}
-	}
+	};
 
-	try {
-		const reviewStats = await lstat(reviewFile);
-		if (reviewStats.isSymbolicLink() || !reviewStats.isFile()) {
-			return false;
-		}
-		if (!isWithinRoot(realRoot, await realpath(reviewFile))) {
-			return false;
-		}
-	} catch (error) {
-		if (errorCode(error) !== "ENOENT") {
-			return false;
-		}
-	}
-
-	return true;
+	return (
+		(await isSafeOptionalEntry(pigDir, "dir")) &&
+		(await isSafeOptionalEntry(reviewFile, "file"))
+	);
 }
 
 export interface SafeCheckoutParent {
@@ -293,10 +292,7 @@ export async function assertSafeCheckoutParents(
 			throw error;
 		}
 
-		if (stat.isSymbolicLink()) {
-			throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
-		}
-		assertWithinRoot(await realpath(current), rootPrefix, path);
+		await assertNonSymlinkWithinRoot(current, stat, rootPrefix, path);
 	}
 
 	return {
@@ -332,7 +328,7 @@ export async function removeCheckoutPath(repoDir: string, path: string): Promise
 		try {
 			await unlink(target);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			if (errorCode(error) !== "ENOENT") {
 				throw error;
 			}
 		}

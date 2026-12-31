@@ -108,13 +108,9 @@ export async function runDurableAgent(
 		},
 	});
 	if (turn.kind !== "done") {
-		const failure = describeTurnFailure(turn, { who: "Pi", what: "this request" });
 		return {
-			status: failure.status,
+			...describeTurnFailure(turn, { who: "Pi", what: "this request" }),
 			finalText: "",
-			error: failure.error,
-			retryable: failure.retryable,
-			...(failure.reason ? { reason: failure.reason } : {}),
 		};
 	}
 

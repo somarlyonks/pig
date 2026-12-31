@@ -212,23 +212,12 @@ export async function admitWebhook<S extends { phase: string }, R>(
 		deps.servedRepos ?? [],
 	);
 
-	if (plan.kind === "ignore") {
-		deps.logger.info("Webhook admitted", {
-			event: input.event,
-			deliveryId: input.deliveryId,
-			taskId: null,
-			ignored: plan.reason,
-			duplicate: false,
-		});
-		return {
-			status: 202,
-			body: { ...accepted(false, null), ignored: plan.reason },
-		};
-	}
-
-	const decision = deps.filterAdmission
-		? deps.filterAdmission(plan.admission)
-		: plan.admission;
+	const decision: AdmissionDecision =
+		plan.kind === "ignore"
+			? plan
+			: deps.filterAdmission
+				? deps.filterAdmission(plan.admission)
+				: plan.admission;
 
 	if (isIgnoredDecision(decision)) {
 		deps.logger.info("Webhook admitted", {

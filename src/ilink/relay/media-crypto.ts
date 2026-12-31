@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { readBoundedRequestBody } from "../../bounded-body.ts";
 import {
 	ILINK_DEFAULT_CDN_URL,
 	IlinkItemType,
@@ -86,67 +87,65 @@ export function ilinkCdnDownloadUrl(
 }
 
 function descriptorFromItem(item: IlinkRawItem): RawMediaDescriptor | null {
-	if (item.type === IlinkItemType.image) {
-		const param = item.image_item?.media?.encrypt_query_param?.trim() || null;
-		const fullUrl = item.image_item?.media?.full_url?.trim() || null;
-		const keyRaw = item.image_item?.aeskey ?? item.image_item?.media?.aes_key;
-		const aesKey = keyRaw ? parseIlinkAesKey(keyRaw) : null;
-		if ((!param && !fullUrl) || (keyRaw && !aesKey)) return null;
-		return {
-			kind: "image",
-			encryptQueryParam: param,
-			fullUrl,
-			aesKey,
-			fileName: null,
-			contentType: "image/jpeg",
-		};
+	let spec: {
+		kind: string;
+		media: { encrypt_query_param?: string; full_url?: string; aes_key?: string } | undefined;
+		keyRaw: string | undefined;
+		fileName: string | null;
+		contentType: string;
+	};
+	switch (item.type) {
+		case IlinkItemType.image:
+			spec = {
+				kind: "image",
+				media: item.image_item?.media,
+				keyRaw: item.image_item?.aeskey ?? item.image_item?.media?.aes_key,
+				fileName: null,
+				contentType: "image/jpeg",
+			};
+			break;
+		case IlinkItemType.voice:
+			spec = {
+				kind: "voice",
+				media: item.voice_item?.media,
+				keyRaw: item.voice_item?.media?.aes_key,
+				fileName: null,
+				contentType: "audio/silk",
+			};
+			break;
+		case IlinkItemType.file:
+			spec = {
+				kind: "file",
+				media: item.file_item?.media,
+				keyRaw: item.file_item?.media?.aes_key,
+				fileName: item.file_item?.file_name?.trim() || null,
+				contentType: "application/octet-stream",
+			};
+			break;
+		case IlinkItemType.video:
+			spec = {
+				kind: "video",
+				media: item.video_item?.media,
+				keyRaw: item.video_item?.media?.aes_key,
+				fileName: null,
+				contentType: "video/mp4",
+			};
+			break;
+		default:
+			return null;
 	}
-	if (item.type === IlinkItemType.voice) {
-		const param = item.voice_item?.media?.encrypt_query_param?.trim() || null;
-		const fullUrl = item.voice_item?.media?.full_url?.trim() || null;
-		const keyRaw = item.voice_item?.media?.aes_key;
-		const aesKey = keyRaw ? parseIlinkAesKey(keyRaw) : null;
-		if ((!param && !fullUrl) || (keyRaw && !aesKey)) return null;
-		return {
-			kind: "voice",
-			encryptQueryParam: param,
-			fullUrl,
-			aesKey,
-			fileName: null,
-			contentType: "audio/silk",
-		};
-	}
-	if (item.type === IlinkItemType.file) {
-		const param = item.file_item?.media?.encrypt_query_param?.trim() || null;
-		const fullUrl = item.file_item?.media?.full_url?.trim() || null;
-		const keyRaw = item.file_item?.media?.aes_key;
-		const aesKey = keyRaw ? parseIlinkAesKey(keyRaw) : null;
-		if ((!param && !fullUrl) || (keyRaw && !aesKey)) return null;
-		return {
-			kind: "file",
-			encryptQueryParam: param,
-			fullUrl,
-			aesKey,
-			fileName: item.file_item?.file_name?.trim() || null,
-			contentType: "application/octet-stream",
-		};
-	}
-	if (item.type === IlinkItemType.video) {
-		const param = item.video_item?.media?.encrypt_query_param?.trim() || null;
-		const fullUrl = item.video_item?.media?.full_url?.trim() || null;
-		const keyRaw = item.video_item?.media?.aes_key;
-		const aesKey = keyRaw ? parseIlinkAesKey(keyRaw) : null;
-		if ((!param && !fullUrl) || (keyRaw && !aesKey)) return null;
-		return {
-			kind: "video",
-			encryptQueryParam: param,
-			fullUrl,
-			aesKey,
-			fileName: null,
-			contentType: "video/mp4",
-		};
-	}
-	return null;
+	const encryptQueryParam = spec.media?.encrypt_query_param?.trim() || null;
+	const fullUrl = spec.media?.full_url?.trim() || null;
+	const aesKey = spec.keyRaw ? parseIlinkAesKey(spec.keyRaw) : null;
+	if ((!encryptQueryParam && !fullUrl) || (spec.keyRaw && !aesKey)) return null;
+	return {
+		kind: spec.kind,
+		encryptQueryParam,
+		fullUrl,
+		aesKey,
+		fileName: spec.fileName,
+		contentType: spec.contentType,
+	};
 }
 
 export function extractRawMedia(raw: IlinkRawMessage): RawMediaDescriptor[] {
@@ -211,41 +210,6 @@ export function randomMediaKey(index: number, ext: string): string {
 	return `${randomBytes(16).toString("hex")}-${index}.${safeExt}`;
 }
 
-async function readBoundedResponse(
-	response: Response,
-	maxBytes: number,
-	onOverflow: () => void,
-): Promise<Uint8Array> {
-	if (!response.body) {
-		const payload = new Uint8Array(await response.arrayBuffer());
-		if (payload.byteLength > maxBytes) {
-			onOverflow();
-			throw new Error(`iLink CDN media exceeds maximum size (${payload.byteLength} > ${maxBytes} bytes)`);
-		}
-		return payload;
-	}
-	const reader = response.body.getReader();
-	const chunks: Uint8Array[] = [];
-	let totalBytes = 0;
-	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (!value || value.byteLength === 0) continue;
-			totalBytes += value.byteLength;
-			if (totalBytes > maxBytes) {
-				await reader.cancel().catch(() => {});
-				onOverflow();
-				throw new Error(`iLink CDN media exceeds maximum size (> ${maxBytes} bytes)`);
-			}
-			chunks.push(value);
-		}
-	} finally {
-		reader.releaseLock();
-	}
-	return Buffer.concat(chunks, totalBytes);
-}
-
 export async function downloadAndDecryptMedia(
 	descriptor: RawMediaDescriptor,
 	options: { cdnBaseUrl?: string; fetch?: typeof fetch; signal?: AbortSignal; maxBytes?: number } = {},
@@ -296,19 +260,14 @@ export async function downloadAndDecryptMedia(
 			await response.body?.cancel().catch(() => {});
 			throw new Error(`CDN download failed (${response.status})`);
 		}
-		const contentLengthHeader = response.headers.get("content-length");
-		if (contentLengthHeader !== null && contentLengthHeader.trim() !== "") {
-			const contentLength = Number(contentLengthHeader);
-			if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-				await response.body?.cancel().catch(() => {});
-				controller.abort();
-				throw new Error(
-					`iLink CDN media exceeds maximum size (${contentLength} > ${maxBytes} bytes)`,
-				);
-			}
+		const body = await readBoundedRequestBody(response, maxBytes);
+		if (!body.ok) {
+			controller.abort();
+			throw new Error(`iLink CDN media exceeds maximum size (> ${maxBytes} bytes)`);
 		}
-		const payload = await readBoundedResponse(response, maxBytes, () => controller.abort());
-		return descriptor.aesKey ? decryptIlinkMedia(payload, descriptor.aesKey) : Buffer.from(payload);
+		return descriptor.aesKey
+			? decryptIlinkMedia(new Uint8Array(body.buffer), descriptor.aesKey)
+			: Buffer.from(body.buffer);
 	} finally {
 		options.signal?.removeEventListener("abort", onAbort);
 	}

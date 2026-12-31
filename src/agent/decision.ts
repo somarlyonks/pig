@@ -157,32 +157,37 @@ export function interpretSubqDecision(
 	const probabilities = parseProbabilities(intentAnswer?.["probabilities"]);
 	const needsCodeChange = asUnitProbability(gateAnswer?.["noul"]);
 
+	const result = (kind: DecisionIntentKind): DecisionClassification => ({
+		kind,
+		confidence,
+		needsCodeChange,
+		probabilities,
+	});
+
 	if (!VALID_INTENTS.has(rawChoice)) {
-		return { kind: "reply", confidence, needsCodeChange, probabilities };
+		return result("reply");
 	}
 
 	const choice = rawChoice as DecisionIntentKind;
 	if (choice === "work") {
-		if (commentText.trim() === "") {
-			return { kind: "reply", confidence, needsCodeChange, probabilities };
+		if (
+			commentText.trim() === "" ||
+			(confidence !== null && confidence < WORK_CONFIDENCE_THRESHOLD) ||
+			(needsCodeChange !== null && needsCodeChange < WORK_GATE_THRESHOLD)
+		) {
+			return result("reply");
 		}
-		if (confidence !== null && confidence < WORK_CONFIDENCE_THRESHOLD) {
-			return { kind: "reply", confidence, needsCodeChange, probabilities };
-		}
-		if (needsCodeChange !== null && needsCodeChange < WORK_GATE_THRESHOLD) {
-			return { kind: "reply", confidence, needsCodeChange, probabilities };
-		}
-		return { kind: "work", confidence, needsCodeChange, probabilities };
+		return result("work");
 	}
 
 	if (choice === "review" || choice === "cancel" || choice === "help") {
 		if (confidence !== null && confidence < ACTION_CONFIDENCE_THRESHOLD) {
-			return { kind: "reply", confidence, needsCodeChange, probabilities };
+			return result("reply");
 		}
-		return { kind: choice, confidence, needsCodeChange, probabilities };
+		return result(choice);
 	}
 
-	return { kind: "reply", confidence, needsCodeChange, probabilities };
+	return result("reply");
 }
 
 function isRetryableStatus(status: number): boolean {

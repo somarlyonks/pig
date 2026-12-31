@@ -95,12 +95,9 @@ export interface OrchestrationContext {
 	signal: AbortSignal;
 	checkpoint: unknown;
 	setCheckpoint(value: unknown): Promise<void>;
-	updateProgress(text: string): Promise<void>;
 	setProgressAnchor(issueNumber: number): void;
 	cancelRepositoryJobs(): Promise<{ cancelled: number; running: number }>;
-	listJobs(limit: number): Promise<JobSummary[]>;
 	addEvent(level: string, message: string): Promise<void>;
-	now(): number;
 }
 
 export interface CodingJobContext extends OrchestrationContext {

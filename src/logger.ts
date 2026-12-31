@@ -26,23 +26,20 @@ function serializeField(value: unknown): unknown {
 	return value;
 }
 
-export function createLogger(level: LogLevel, baseFields: Record<string, unknown> = {}): Logger {
+function createSinkLogger(
+	level: LogLevel,
+	baseFields: Record<string, unknown>,
+	emit: (entryLevel: LogLevel, message: string, suffix: string) => void,
+): Logger {
 	const threshold = LEVEL_ORDER[level];
 	const write = (entryLevel: LogLevel, message: string, fields?: Record<string, unknown>) => {
-		if (LEVEL_ORDER[entryLevel] < threshold) {
-			return;
-		}
+		if (LEVEL_ORDER[entryLevel] < threshold) return;
 		const merged = { ...baseFields, ...fields };
 		const serialized = Object.fromEntries(
 			Object.entries(merged).map(([key, value]) => [key, serializeField(value)]),
 		);
 		const suffix = Object.keys(serialized).length > 0 ? ` ${JSON.stringify(serialized)}` : "";
-		const line = `${new Date().toISOString()} ${entryLevel.toUpperCase().padEnd(5)} ${message}${suffix}\n`;
-		if (entryLevel === "warn" || entryLevel === "error") {
-			process.stderr.write(line);
-		} else {
-			process.stdout.write(line);
-		}
+		emit(entryLevel, message, suffix);
 	};
 
 	return {
@@ -50,8 +47,28 @@ export function createLogger(level: LogLevel, baseFields: Record<string, unknown
 		info: (message, fields) => write("info", message, fields),
 		warn: (message, fields) => write("warn", message, fields),
 		error: (message, fields) => write("error", message, fields),
-		child: (fields) => createLogger(level, { ...baseFields, ...fields }),
+		child: (fields) => createSinkLogger(level, { ...baseFields, ...fields }, emit),
 	};
+}
+
+export function createLogger(level: LogLevel, baseFields: Record<string, unknown> = {}): Logger {
+	return createSinkLogger(level, baseFields, (entryLevel, message, suffix) => {
+		const line = `${new Date().toISOString()} ${entryLevel.toUpperCase().padEnd(5)} ${message}${suffix}\n`;
+		if (entryLevel === "warn" || entryLevel === "error") process.stderr.write(line);
+		else process.stdout.write(line);
+	});
+}
+
+export function createConsoleLogger(
+	level: LogLevel,
+	baseFields: Record<string, unknown> = {},
+): Logger {
+	return createSinkLogger(level, baseFields, (entryLevel, message, suffix) => {
+		const line = `${entryLevel.toUpperCase()} ${message}${suffix}`;
+		if (entryLevel === "error") console.error(line);
+		else if (entryLevel === "warn") console.warn(line);
+		else console.log(line);
+	});
 }
 
 export function isLogLevel(value: string | undefined): value is LogLevel {

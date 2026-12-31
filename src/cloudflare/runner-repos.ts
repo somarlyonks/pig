@@ -1,11 +1,11 @@
-import { parseServedRepos, type AppConfig } from "../config.ts";
+import type { AppConfig } from "../config.ts";
+import { parseServedRepos } from "../env-config.ts";
 import { createGitHubClients, type GitHubClients } from "../github/app.ts";
 import { resolveServedRepos, type ServedRepos } from "../github/served-repos.ts";
-import type { Logger } from "../logger.ts";
+import { createConsoleLogger, type Logger } from "../logger.ts";
 import { cloudflareConfig } from "./config.ts";
 import type { CloudflareEnv } from "./env.ts";
-import { createConsoleLogger } from "./logger.ts";
-import { bearerEquals } from "./tokens.ts";
+import { bearerEquals } from "../webcrypto-auth.ts";
 
 /** Enumerating installations is a handful of HTTPS calls; a runner asks once a minute. */
 const CACHE_MS = 60_000;

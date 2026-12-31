@@ -34,7 +34,7 @@ Tests use `node --test` with Node's TypeScript type stripping. Import source fil
 - `src/git.ts` — host Git operations, askpass lifecycle, workflow guard, config reset.
 - `src/diff.ts` — pure helpers with unit tests.
 - `src/secrets.ts` — tool-output and streaming secret masking (Workers- and Node-safe).
-- `src/search.ts`, `src/scopes.ts` — Node-only checkout-bounded `grep`/`find` and Linux `systemd-run --user --scope` cgroup wrapping (never imported by `src/cloudflare/`).
+- `src/search.ts` — Node-only checkout-bounded `grep`/`find` (never imported by `src/cloudflare/`).
 - `spec/`, `scripts/tlc.ts` — TLA+ models (`OutboundRunner`, `IlinkOutbox`, `JobChain`) and TLC runner.
 
 ## Project skills

@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
 import { errorMessage } from "../error-text.ts";
+import { asRecord } from "../json.ts";
 
 export const DEEPSEEK_TOOLS_BASE_URL = "https://api.deepseek.com";
 export const EXA_API_BASE_URL = "https://api.exa.ai";
@@ -174,15 +175,13 @@ function extractErrorDetail(text: string, statusText: string): string {
 	const trimmed = text.trim();
 	if (trimmed !== "") {
 		try {
-			const parsed: unknown = JSON.parse(trimmed);
-			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-				const record = parsed as { message?: unknown; error?: unknown };
+			const record = asRecord(JSON.parse(trimmed));
+			if (record) {
 				const topMessage = asString(record.message);
 				if (topMessage) return topMessage.slice(0, 300);
-				if (record.error && typeof record.error === "object" && !Array.isArray(record.error)) {
-					const nested = asString((record.error as { message?: unknown }).message);
-					if (nested) return nested.slice(0, 300);
-				}
+				const nestedError = asRecord(record.error);
+				const nested = asString(nestedError?.message);
+				if (nested) return nested.slice(0, 300);
 				const stringError = asString(record.error);
 				if (stringError) return stringError.slice(0, 300);
 			}
@@ -194,19 +193,21 @@ function extractErrorDetail(text: string, statusText: string): string {
 	return statusText || "unknown error";
 }
 
-async function postJson(options: {
-	label: string;
-	baseUrl: string;
-	path: string;
-	headers: Record<string, string>;
-	body: Record<string, unknown>;
-	maxAttempts: number;
-	fetchImpl: typeof fetch;
-	sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
-	signal: AbortSignal | undefined;
-}): Promise<Record<string, unknown>> {
-	const { label, baseUrl, path, headers, body, maxAttempts, fetchImpl, sleepImpl, signal } =
-		options;
+async function postJson(
+	client: ClientConfig,
+	backend: WebToolsBackend,
+	path: string,
+	body: Record<string, unknown>,
+	signal: AbortSignal | undefined,
+): Promise<Record<string, unknown>> {
+	const isDeepSeek = backend === "deepseek";
+	const label = isDeepSeek ? "DeepSeek" : "Exa";
+	const baseUrl = isDeepSeek ? client.deepseekBaseUrl : client.exaBaseUrl;
+	const headers: Record<string, string> = isDeepSeek
+		? { authorization: `Bearer ${client.deepseekApiKey!}` }
+		: { "x-api-key": client.exaApiKey! };
+	const maxAttempts = isDeepSeek ? DEEPSEEK_MAX_ATTEMPTS : EXA_MAX_ATTEMPTS;
+	const { fetchImpl, sleepImpl } = client;
 	const serializedBody = JSON.stringify(body);
 
 	for (let attempt = 0; ; attempt += 1) {
@@ -243,10 +244,11 @@ async function postJson(options: {
 			} catch {
 				throw new Error(`${label} ${path} returned non-JSON`);
 			}
-			if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+			const record = asRecord(parsed);
+			if (!record) {
 				throw new Error(`${label} ${path} returned unexpected JSON`);
 			}
-			return parsed as Record<string, unknown>;
+			return record;
 		}
 
 		if (
@@ -353,17 +355,7 @@ async function searchDeepSeek(
 	};
 	if (input.oriQuestion) payload.ori_question = input.oriQuestion;
 
-	const data = await postJson({
-		label: "DeepSeek",
-		baseUrl: client.deepseekBaseUrl,
-		path: "/v1/tools/search",
-		headers: { authorization: `Bearer ${client.deepseekApiKey!}` },
-		body: payload,
-		maxAttempts: DEEPSEEK_MAX_ATTEMPTS,
-		fetchImpl: client.fetchImpl,
-		sleepImpl: client.sleepImpl,
-		signal,
-	});
+	const data = await postJson(client, "deepseek", "/v1/tools/search", payload, signal);
 	if (!Array.isArray(data.results)) {
 		throw new Error("DeepSeek /v1/tools/search returned an invalid results payload.");
 	}
@@ -397,17 +389,7 @@ async function searchExa(
 			? { highlights: true, text: { maxCharacters: MAX_ITEM_CONTENT_CHARS } }
 			: { highlights: true },
 	};
-	const data = await postJson({
-		label: "Exa",
-		baseUrl: client.exaBaseUrl,
-		path: "/search",
-		headers: { "x-api-key": client.exaApiKey! },
-		body: payload,
-		maxAttempts: EXA_MAX_ATTEMPTS,
-		fetchImpl: client.fetchImpl,
-		sleepImpl: client.sleepImpl,
-		signal,
-	});
+	const data = await postJson(client, "exa", "/search", payload, signal);
 	if (!Array.isArray(data.results)) {
 		throw new Error("Exa /search returned an invalid results payload.");
 	}
@@ -440,17 +422,7 @@ async function fetchDeepSeek(
 	url: string,
 	signal: AbortSignal | undefined,
 ): Promise<FetchPage> {
-	const data = await postJson({
-		label: "DeepSeek",
-		baseUrl: client.deepseekBaseUrl,
-		path: "/v1/tools/fetch",
-		headers: { authorization: `Bearer ${client.deepseekApiKey!}` },
-		body: { url },
-		maxAttempts: DEEPSEEK_MAX_ATTEMPTS,
-		fetchImpl: client.fetchImpl,
-		sleepImpl: client.sleepImpl,
-		signal,
-	});
+	const data = await postJson(client, "deepseek", "/v1/tools/fetch", { url }, signal);
 	const titleValid =
 		data.title === undefined || data.title === null || typeof data.title === "string";
 	if (!titleValid || typeof data.content !== "string") {
@@ -467,17 +439,13 @@ async function fetchExa(
 	url: string,
 	signal: AbortSignal | undefined,
 ): Promise<FetchPage> {
-	const data = await postJson({
-		label: "Exa",
-		baseUrl: client.exaBaseUrl,
-		path: "/contents",
-		headers: { "x-api-key": client.exaApiKey! },
-		body: { urls: [url], text: { maxCharacters: EXA_MAX_PAGE_CHARS } },
-		maxAttempts: EXA_MAX_ATTEMPTS,
-		fetchImpl: client.fetchImpl,
-		sleepImpl: client.sleepImpl,
+	const data = await postJson(
+		client,
+		"exa",
+		"/contents",
+		{ urls: [url], text: { maxCharacters: EXA_MAX_PAGE_CHARS } },
 		signal,
-	});
+	);
 	const results = Array.isArray(data.results) ? data.results : [];
 	const first =
 		results[0] && typeof results[0] === "object"

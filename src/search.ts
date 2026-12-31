@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { access, lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { delimiter, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { isSafeRepositoryPath } from "./diff.ts";
 import { errorMessage } from "./error-text.ts";
 import { buildShellEnvironment } from "./shell-env.ts";
+import { runSpawnStream } from "./spawn-stream.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -67,41 +68,32 @@ async function findBinary(name: string, pathEnv: string): Promise<string | null>
 }
 
 let cachedPath: string | undefined;
-let cachedRg: Promise<string | null> | undefined;
-let cachedFd: Promise<string | null> | undefined;
-let cachedGit: Promise<string | null> | undefined;
+const binaryCache = new Map<string, Promise<string | null>>();
 
-function ensureBinaryCache(): string {
+function findCachedBinary(...names: string[]): Promise<string | null> {
 	const currentPath = process.env.PATH ?? "";
 	if (cachedPath !== currentPath) {
 		cachedPath = currentPath;
-		cachedRg = undefined;
-		cachedFd = undefined;
-		cachedGit = undefined;
+		binaryCache.clear();
 	}
-	return currentPath;
-}
-
-async function rgPath(): Promise<string | null> {
-	const currentPath = ensureBinaryCache();
-	if (cachedRg === undefined) cachedRg = findBinary("rg", currentPath);
-	return cachedRg;
-}
-
-async function fdPath(): Promise<string | null> {
-	const currentPath = ensureBinaryCache();
-	if (cachedFd === undefined) {
-		cachedFd = (async () =>
-			(await findBinary("fd", currentPath)) ?? (await findBinary("fdfind", currentPath)))();
+	const key = names[0]!;
+	let lookup = binaryCache.get(key);
+	if (lookup === undefined) {
+		lookup = (async () => {
+			for (const name of names) {
+				const found = await findBinary(name, currentPath);
+				if (found) return found;
+			}
+			return null;
+		})();
+		binaryCache.set(key, lookup);
 	}
-	return cachedFd;
+	return lookup;
 }
 
-async function gitPath(): Promise<string | null> {
-	const currentPath = ensureBinaryCache();
-	if (cachedGit === undefined) cachedGit = findBinary("git", currentPath);
-	return cachedGit;
-}
+const rgPath = () => findCachedBinary("rg");
+const fdPath = () => findCachedBinary("fd", "fdfind");
+const gitPath = () => findCachedBinary("git");
 
 async function resolveSearchRoot(
 	repoDir: string,
@@ -210,21 +202,58 @@ function truncateOutputLine(raw: string): string {
 	return raw.length > MAX_LINE_CHARS ? `${raw.slice(0, MAX_LINE_CHARS)}…` : raw;
 }
 
-function capOutputLines(lines: string[], limit: number): { output: string; count: number; truncated: boolean } {
+function createGrepOutputBudget(limit: number) {
 	const kept: string[] = [];
 	let bytes = 0;
-	let truncated = lines.length > limit;
-	for (const raw of lines.slice(0, limit)) {
-		const line = truncateOutputLine(raw);
-		const lineBytes = Buffer.byteLength(line, "utf8") + 1;
-		if (bytes + lineBytes > MAX_OUTPUT_BYTES) {
-			truncated = true;
-			break;
-		}
-		kept.push(line);
-		bytes += lineBytes;
+	let truncated = false;
+	return {
+		get matches() {
+			return kept.length;
+		},
+		push(raw: string): boolean {
+			if (raw === "") return true;
+			if (kept.length >= limit) {
+				truncated = true;
+				return false;
+			}
+			const line = truncateOutputLine(raw);
+			const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+			if (bytes + lineBytes > MAX_OUTPUT_BYTES) {
+				truncated = true;
+				return false;
+			}
+			kept.push(line);
+			bytes += lineBytes;
+			return true;
+		},
+		result(forceTruncated = false): GrepResult {
+			return {
+				output: kept.join("\n"),
+				matches: kept.length,
+				truncated: forceTruncated || truncated,
+			};
+		},
+	};
+}
+
+async function collectWalkedFiles(
+	rootReal: string,
+	target: string,
+	maxFiles: number,
+	glob?: string,
+): Promise<{ files: string[]; truncated: boolean }> {
+	const files: string[] = [];
+	let truncated = false;
+	if ((await lstat(target)).isFile()) {
+		files.push(relative(rootReal, target).replace(/\\/g, "/"));
+	} else {
+		truncated = await walkFiles(rootReal, target, files, maxFiles);
 	}
-	return { output: kept.join("\n"), count: kept.length, truncated };
+	const globMatcher = glob ? compileGlobMatcher(glob) : null;
+	return {
+		files: globMatcher ? files.filter(globMatcher) : files,
+		truncated,
+	};
 }
 
 type RipgrepStreamOutcome =
@@ -232,118 +261,38 @@ type RipgrepStreamOutcome =
 	| { kind: "error"; message: string }
 	| { kind: "fallback" };
 
-function runRipgrepStream(
+async function runRipgrepStream(
 	rg: string,
 	args: string[],
 	cwd: string,
 	limit: number,
 	timeoutMs = SEARCH_TIMEOUT_MS,
 ): Promise<RipgrepStreamOutcome> {
-	return new Promise((resolveOutcome) => {
-		const child = spawn(rg, args, {
-			cwd,
-			env: buildShellEnvironment(),
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+	const decoder = new StringDecoder("utf8");
+	const budget = createGrepOutputBudget(limit);
+	let pendingLine = "";
+	let stopped = false;
 
-		const decoder = new StringDecoder("utf8");
-		const kept: string[] = [];
-		let outputBytes = 0;
-		let truncated = false;
-		let pendingLine = "";
-		let stoppedEarly = false;
-		let timedOut = false;
-		let settled = false;
+	const processLine = (raw: string, stop?: () => void) => {
+		if (stopped || raw === "") return;
+		if (!budget.push(raw)) {
+			stopped = true;
+			stop?.();
+		}
+	};
 
-		const stderrChunks: Buffer[] = [];
-		let stderrBytes = 0;
-
-		let timeoutTimer: NodeJS.Timeout | undefined;
-		let killTimer: NodeJS.Timeout | undefined;
-
-		const clearTimers = () => {
-			if (timeoutTimer) {
-				clearTimeout(timeoutTimer);
-				timeoutTimer = undefined;
-			}
-			if (killTimer) {
-				clearTimeout(killTimer);
-				killTimer = undefined;
-			}
-		};
-
-		const settle = (outcome: RipgrepStreamOutcome) => {
-			if (settled) return;
-			settled = true;
-			clearTimers();
-			resolveOutcome(outcome);
-		};
-
-		const terminateChild = () => {
-			if (child.exitCode !== null || child.signalCode !== null) return;
-			try {
-				child.kill("SIGTERM");
-			} catch {
-				// Process may have already exited.
-			}
-			if (!killTimer) {
-				killTimer = setTimeout(() => {
-					if (child.exitCode === null && child.signalCode === null) {
-						try {
-							child.kill("SIGKILL");
-						} catch {
-							// Process may have already exited.
-						}
-					}
-				}, RG_SIGKILL_GRACE_MS);
-				killTimer.unref();
-			}
-		};
-
-		const stopEarly = () => {
-			if (stoppedEarly) return;
-			stoppedEarly = true;
-			truncated = true;
-			if (timeoutTimer) {
-				clearTimeout(timeoutTimer);
-				timeoutTimer = undefined;
-			}
-			child.stdout.destroy();
-			terminateChild();
-		};
-
-		const processLine = (raw: string) => {
-			if (stoppedEarly || raw === "") return;
-			if (kept.length >= limit) {
-				stopEarly();
-				return;
-			}
-			const line = truncateOutputLine(raw);
-			const lineBytes = Buffer.byteLength(line, "utf8") + 1;
-			if (outputBytes + lineBytes > MAX_OUTPUT_BYTES) {
-				stopEarly();
-				return;
-			}
-			kept.push(line);
-			outputBytes += lineBytes;
-		};
-
-		timeoutTimer = setTimeout(() => {
-			if (stoppedEarly || settled) return;
-			timedOut = true;
-			child.stdout.destroy();
-			terminateChild();
-		}, timeoutMs);
-		timeoutTimer.unref();
-
-		child.stdout.on("error", () => {});
-		child.stderr.on("error", () => {});
-
-		child.stdout.on("data", (chunk: Buffer) => {
-			if (stoppedEarly || timedOut) return;
+	const res = await runSpawnStream({
+		command: rg,
+		args,
+		cwd,
+		env: buildShellEnvironment(),
+		timeoutMs,
+		maxStderrBytes: RG_STDERR_MAX_BYTES,
+		sigkillGraceMs: RG_SIGKILL_GRACE_MS,
+		onStdoutChunk: (chunk, stop) => {
 			pendingLine += decoder.write(chunk);
 			let start = 0;
-			while (!stoppedEarly) {
+			while (!stopped) {
 				const nl = pendingLine.indexOf("\n", start);
 				if (nl === -1) break;
 				const raw =
@@ -351,61 +300,34 @@ function runRipgrepStream(
 						? pendingLine.slice(start, nl - 1)
 						: pendingLine.slice(start, nl);
 				start = nl + 1;
-				processLine(raw);
+				processLine(raw, stop);
 			}
-			pendingLine = stoppedEarly ? "" : pendingLine.slice(start);
-		});
-
-		child.stderr.on("data", (chunk: Buffer) => {
-			if (stderrBytes >= RG_STDERR_MAX_BYTES) return;
-			const remaining = RG_STDERR_MAX_BYTES - stderrBytes;
-			const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-			stderrChunks.push(slice);
-			stderrBytes += slice.length;
-		});
-
-		child.on("error", () => {
-			settle({ kind: "fallback" });
-		});
-
-		child.on("close", (code) => {
-			if (stoppedEarly) {
-				settle({
-					kind: "ok",
-					result: { output: kept.join("\n"), matches: kept.length, truncated: true },
-				});
-				return;
-			}
-			if (timedOut) {
-				settle({ kind: "fallback" });
-				return;
-			}
-			if (code === 0) {
-				pendingLine += decoder.end();
-				if (pendingLine !== "") {
-					const raw = pendingLine.endsWith("\r") ? pendingLine.slice(0, -1) : pendingLine;
-					processLine(raw);
-					pendingLine = "";
-				}
-				settle({
-					kind: "ok",
-					result: { output: kept.join("\n"), matches: kept.length, truncated },
-				});
-				return;
-			}
-			if (code === 1) {
-				settle({ kind: "ok", result: { output: "", matches: 0, truncated: false } });
-				return;
-			}
-			// Exit code 2 means invalid regex or search error; surface cleanly.
-			const stderrText = Buffer.concat(stderrChunks, stderrBytes).toString("utf8").trim();
-			if (code === 2 && stderrText !== "") {
-				settle({ kind: "error", message: stderrText.slice(0, 500) });
-				return;
-			}
-			settle({ kind: "fallback" });
-		});
+			pendingLine = stopped ? "" : pendingLine.slice(start);
+		},
 	});
+
+	if (res.stoppedEarly) {
+		return { kind: "ok", result: budget.result(true) };
+	}
+	if (res.spawnError || res.timedOut) {
+		return { kind: "fallback" };
+	}
+	if (res.code === 0) {
+		pendingLine += decoder.end();
+		if (pendingLine !== "") {
+			processLine(pendingLine.endsWith("\r") ? pendingLine.slice(0, -1) : pendingLine);
+		}
+		return { kind: "ok", result: budget.result() };
+	}
+	if (res.code === 1) {
+		return { kind: "ok", result: { output: "", matches: 0, truncated: false } };
+	}
+	// Exit code 2 means invalid regex or search error; surface cleanly.
+	const stderrText = res.stderr.trim();
+	if (res.code === 2 && stderrText !== "") {
+		return { kind: "error", message: stderrText.slice(0, 500) };
+	}
+	return { kind: "fallback" };
 }
 
 /**
@@ -449,120 +371,76 @@ export async function grepRepository(repoDir: string, options: GrepOptions): Pro
 	} catch (error) {
 		throw new Error(`Invalid regex pattern: ${errorMessage(error)}`);
 	}
-	const files: string[] = [];
-	const targetStat = await lstat(target);
-	if (targetStat.isFile()) {
-		files.push(relative(rootReal, target).replace(/\\/g, "/"));
-	} else {
-		await walkFiles(rootReal, target, files, 5_000);
-	}
-	const globMatcher = options.glob ? compileGlobMatcher(options.glob) : null;
-	const candidates = globMatcher ? files.filter(globMatcher) : files;
-	const hits: string[] = [];
-	let truncated = false;
-	for (let i = 0; i < candidates.length && !truncated; i += FS_BATCH_CONCURRENCY) {
-		const batch = candidates.slice(i, i + FS_BATCH_CONCURRENCY);
-		const remainingBudget = limit + 1 - hits.length;
-		const batchEntries = await Promise.all(
-			batch.map(async (rel): Promise<{ rel: string; full: string } | null> => {
-				const full = join(rootReal, rel);
-				try {
-					const stats = await lstat(full);
-					if (
-						stats.isSymbolicLink() ||
-						!stats.isFile() ||
-						stats.size > MAX_FALLBACK_FILE_BYTES
-					) {
-						return null;
-					}
-					return { rel, full };
-				} catch {
-					return null;
-				}
-			}),
-		);
+	const { files: candidates } = await collectWalkedFiles(rootReal, target, 5_000, options.glob);
+	const budget = createGrepOutputBudget(limit);
+	let stopAtIndex = candidates.length;
+	let nextIndex = 0;
+	let committedIndex = 0;
+	const completed = new Map<number, string[]>();
 
-		let stopAtIndex = batchEntries.length;
-		let nextIndex = 0;
-		let committedIndex = 0;
-		let committedHits = 0;
-		const completed: Array<string[] | undefined> = new Array(batchEntries.length);
-
-		const advanceCommitted = () => {
-			while (committedIndex < stopAtIndex && completed[committedIndex] !== undefined) {
-				committedHits += completed[committedIndex]!.length;
-				committedIndex += 1;
-				if (committedHits >= remainingBudget) {
-					stopAtIndex = committedIndex;
-					break;
-				}
-			}
-		};
-
-		const workerCount = Math.min(GREP_READ_CONCURRENCY, batchEntries.length);
-		await Promise.all(
-			Array.from({ length: workerCount }, async () => {
-				while (nextIndex < stopAtIndex) {
-					const batchIdx = nextIndex;
-					nextIndex += 1;
-					const entry = batchEntries[batchIdx];
-					if (!entry || batchIdx >= stopAtIndex) {
-						completed[batchIdx] = [];
-						advanceCommitted();
-						continue;
-					}
-					let content: string;
-					try {
-						const buf = await readFile(entry.full);
-						if (batchIdx >= stopAtIndex || buf.includes(0)) {
-							completed[batchIdx] = [];
-							advanceCommitted();
-							continue;
-						}
-						content = buf.toString("utf8");
-					} catch {
-						completed[batchIdx] = [];
-						advanceCommitted();
-						continue;
-					}
-					const fileBudget = Math.max(1, remainingBudget - committedHits);
-					const fileHits: string[] = [];
-					const lines = content.split(/\r?\n/);
-					for (let idx = 0; idx < lines.length; idx += 1) {
-						const line = lines[idx]!;
-						if (matcher.test(line)) {
-							fileHits.push(`${entry.rel}:${idx + 1}:${line}`);
-							if (fileHits.length >= fileBudget) {
-								if (batchIdx + 1 < stopAtIndex) stopAtIndex = batchIdx + 1;
-								break;
-							}
-						}
-					}
-					completed[batchIdx] = fileHits;
-					advanceCommitted();
-				}
-			}),
-		);
-
-		for (let batchIdx = 0; batchIdx < stopAtIndex; batchIdx += 1) {
-			const fileHits = completed[batchIdx];
-			if (!fileHits) continue;
+	const advanceCommitted = () => {
+		while (committedIndex < stopAtIndex) {
+			const fileHits = completed.get(committedIndex);
+			if (fileHits === undefined) break;
+			completed.delete(committedIndex);
+			committedIndex += 1;
 			for (const hit of fileHits) {
-				hits.push(hit);
-				if (hits.length > limit) {
-					truncated = true;
+				if (!budget.push(hit)) {
+					stopAtIndex = committedIndex;
+					return;
+				}
+			}
+		}
+	};
+
+	const scanFile = async (idx: number, rel: string | undefined): Promise<string[]> => {
+		if (!rel || idx >= stopAtIndex) return [];
+		let content: string;
+		try {
+			const full = join(rootReal, rel);
+			const stats = await lstat(full);
+			if (
+				idx >= stopAtIndex ||
+				stats.isSymbolicLink() ||
+				!stats.isFile() ||
+				stats.size > MAX_FALLBACK_FILE_BYTES
+			) {
+				return [];
+			}
+			const buf = await readFile(full);
+			if (idx >= stopAtIndex || buf.includes(0)) return [];
+			content = buf.toString("utf8");
+		} catch {
+			return [];
+		}
+		const fileBudget = Math.max(1, limit + 1 - budget.matches);
+		const fileHits: string[] = [];
+		const lines = content.split(/\r?\n/);
+		for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+			const line = lines[lineIdx]!;
+			if (matcher.test(line)) {
+				fileHits.push(`${rel}:${lineIdx + 1}:${line}`);
+				if (fileHits.length >= fileBudget) {
+					if (idx + 1 < stopAtIndex) stopAtIndex = idx + 1;
 					break;
 				}
 			}
-			if (truncated) break;
 		}
-	}
-	const capped = capOutputLines(hits, limit);
-	return {
-		output: capped.output,
-		matches: capped.count,
-		truncated: truncated || capped.truncated,
+		return fileHits;
 	};
+
+	const workerCount = Math.min(GREP_READ_CONCURRENCY, candidates.length);
+	await Promise.all(
+		Array.from({ length: workerCount }, async () => {
+			while (nextIndex < stopAtIndex) {
+				const idx = nextIndex;
+				nextIndex += 1;
+				completed.set(idx, await scanFile(idx, candidates[idx]));
+				advanceCommitted();
+			}
+		}),
+	);
+	return budget.result();
 }
 
 export function buildFdArgs(options: {
@@ -730,16 +608,12 @@ export async function findRepositoryFiles(repoDir: string, options: FindOptions 
 		}
 	}
 
-	const all: string[] = [];
-	const targetStat = await lstat(target);
-	let walkTruncated = false;
-	if (targetStat.isFile()) {
-		all.push(relative(rootReal, target).replace(/\\/g, "/"));
-	} else {
-		walkTruncated = await walkFiles(rootReal, target, all, 10_000);
-	}
-	const globMatcher = options.pattern ? compileGlobMatcher(options.pattern) : null;
-	const filtered = globMatcher ? all.filter(globMatcher) : all;
+	const { files: filtered, truncated: walkTruncated } = await collectWalkedFiles(
+		rootReal,
+		target,
+		10_000,
+		options.pattern,
+	);
 	const truncated = walkTruncated || filtered.length > limit;
 	return { files: filtered.slice(0, limit), truncated };
 }

@@ -106,7 +106,6 @@ export async function createPigRuntime(
 		models,
 		harness,
 		coding: codingHost,
-		listJobs: (repo, limit) => listJobsForRepo(harness, taskName, repo, limit),
 		cancelRepoJobs: (repo, except) =>
 			cancelJobsForRepo(harness, taskName, repo, except),
 		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),

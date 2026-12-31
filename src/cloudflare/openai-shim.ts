@@ -1,4 +1,5 @@
 import { SseDecoder } from "@earendil-works/pi-ai/utils/sse";
+import { asRecord } from "../json.ts";
 
 const DEFAULT_BASE_URL = "https://api.openai.com/v1";
 
@@ -74,7 +75,7 @@ export class APIError extends OpenAIError {
 		this.requestID = headers?.get("x-request-id");
 		this.error = error;
 		this.body = options?.body;
-		const data = isRecord(error) ? error : undefined;
+		const data = asRecord(error);
 		this.code = data?.["code"];
 		this.param = data?.["param"];
 		this.type = data?.["type"];
@@ -85,8 +86,7 @@ export class APIError extends OpenAIError {
 		error: unknown,
 		message: string | undefined,
 	): string {
-		const errorRecord = isRecord(error) ? error : undefined;
-		const nestedMessage = errorRecord?.["message"];
+		const nestedMessage = asRecord(error)?.["message"];
 		const msg = nestedMessage
 			? typeof nestedMessage === "string"
 				? nestedMessage
@@ -169,10 +169,6 @@ function guardUnimplemented<T extends object>(target: T, prefix: string): T {
 	});
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function isPlainNonEmptyObject(value: unknown): value is Record<string, unknown> {
 	if (typeof value !== "object" || value === null) {
 		return false;
@@ -241,8 +237,8 @@ async function buildStatusError(response: Response): Promise<APIError> {
 		rawBody = error instanceof Error ? error.message : String(error);
 	}
 	const parsed = safeJsonParse(rawBody);
-	const unwrappedError =
-		isRecord(parsed) && parsed["error"] != null ? parsed["error"] : parsed;
+	const record = asRecord(parsed);
+	const unwrappedError = record && record["error"] != null ? record["error"] : parsed;
 	const hasPlainErrorObject = isPlainNonEmptyObject(unwrappedError);
 	const errorPayload = hasPlainErrorObject ? unwrappedError : undefined;
 	// Keep `body` undefined when `error` is a plain non-empty JSON object so
@@ -297,13 +293,15 @@ function createSseStream(
 							{ cause },
 						);
 					}
-					if (event.event === "error") {
+					const record = asRecord(parsed);
+					if (event.event === "error" || record?.["error"]) {
 						const payload =
-							isRecord(parsed) && parsed["error"] != null ? parsed["error"] : parsed;
+							event.event === "error"
+								? record && record["error"] != null
+									? record["error"]
+									: parsed
+								: record!["error"];
 						throw new APIError(undefined, payload, undefined, response.headers);
-					}
-					if (isRecord(parsed) && parsed["error"]) {
-						throw new APIError(undefined, parsed["error"], undefined, response.headers);
 					}
 					items.push(parsed);
 				}
@@ -325,24 +323,11 @@ function createSseStream(
 						throw error;
 					}
 					const { done, value } = result;
-					if (done) {
-						const trailing = processEvents(decoder.end());
-						for (const item of trailing.items) {
-							yield item;
-						}
-						if (trailing.done) {
-							receivedDone = true;
-						}
-						finished = true;
-						break;
-					}
-					if (value) {
-						const batch = processEvents(decoder.push(value));
-						for (const item of batch.items) {
-							yield item;
-						}
-						if (batch.done) {
-							receivedDone = true;
+					if (done || value) {
+						const batch = processEvents(done ? decoder.end() : decoder.push(value!));
+						yield* batch.items;
+						if (batch.done) receivedDone = true;
+						if (done || batch.done) {
 							finished = true;
 							break;
 						}
@@ -422,21 +407,13 @@ export class OpenAI {
 		const completions: ChatCompletionsResource = guardUnimplemented(
 			{
 				create: (params, requestOptions) =>
-					this.#createChatCompletion(params, requestOptions),
+					wrapResponsePromise(this.#executeChatCompletion(params, requestOptions)),
 			},
 			"client.chat.completions",
 		);
 		this.chat = guardUnimplemented({ completions }, "client.chat");
 
 		return guardUnimplemented(this, "client");
-	}
-
-	#createChatCompletion(
-		params: Record<string, unknown>,
-		requestOptions?: ChatCompletionRequestOptions,
-	): APIResponsePromise<unknown> {
-		const rawPromise = this.#executeChatCompletion(params, requestOptions);
-		return wrapResponsePromise(rawPromise);
 	}
 
 	async #executeChatCompletion(

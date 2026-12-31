@@ -217,12 +217,9 @@ test("work job recovers cleanly from a crash between pushBranch and checkpoint c
 				setCheckpoint: async (value) => {
 					checkpoint = value;
 				},
-				updateProgress: async () => {},
 				setProgressAnchor: () => {},
 				cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
-				listJobs: async () => [],
 				addEvent: async () => {},
-				now: () => Date.now(),
 				settings: { model: null, thinking: null, timeoutMs: 30_000 },
 				brief: createLocalBriefRunner({
 					...localBriefOptions({
@@ -379,12 +376,9 @@ test("review job recovers from crash between createReview and checkpoint without
 				setCheckpoint: async (value) => {
 					checkpoint = value;
 				},
-				updateProgress: async () => {},
 				setProgressAnchor: () => {},
 				cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
-				listJobs: async () => [],
 				addEvent: async () => {},
-				now: () => Date.now(),
 				settings: { model: null, thinking: null, timeoutMs: 30_000 },
 				brief: createLocalBriefRunner({
 					...localBriefOptions({

@@ -1,7 +1,6 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { extractJsonObject } from "../agent/contract.ts";
-import { asRecord } from "../json.ts";
 
 export type ResolvedIntent =
 	| { kind: "work"; instructions: string }
@@ -119,37 +118,16 @@ function combineIntentSignal(signal?: AbortSignal, timeoutMs = DEFAULT_INTENT_TI
 	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-export async function resolveIntent(
+async function completeIntentText(
 	options: IntentOptions,
 	input: { model: Model<Api>; text: string; context: IntentContext },
-): Promise<ResolvedIntent> {
-	const signal = combineIntentSignal(options.signal, options.timeoutMs);
-	const message = await options.models.complete(
-		input.model,
-		{
-			systemPrompt: SYSTEM_PROMPT,
-			messages: [
-				{ role: "user", content: userPrompt(input.text, input.context), timestamp: options.now() },
-			],
-		},
-		{ signal },
-	);
-	const text = (message.content ?? [])
-		.filter((part) => part.type === "text")
-		.map((part) => (part as { text: string }).text)
-		.join("\n");
-	return parseIntent(asRecord(extractJsonObject(text)), input.text);
-}
-
-export async function generateIntentReply(
-	options: IntentOptions,
-	input: { model: Model<Api>; text: string; context: IntentContext },
+	systemPrompt: string,
 ): Promise<string> {
 	const signal = combineIntentSignal(options.signal, options.timeoutMs);
 	const message = await options.models.complete(
 		input.model,
 		{
-			systemPrompt: REPLY_SYSTEM_PROMPT.replaceAll("<bot>", input.context.appSlug),
+			systemPrompt,
 			messages: [
 				{ role: "user", content: userPrompt(input.text, input.context), timestamp: options.now() },
 			],
@@ -159,7 +137,25 @@ export async function generateIntentReply(
 	return (message.content ?? [])
 		.filter((part) => part.type === "text")
 		.map((part) => (part as { text: string }).text)
-		.join("\n")
-		.trim()
-		.slice(0, 1500);
+		.join("\n");
+}
+
+export async function resolveIntent(
+	options: IntentOptions,
+	input: { model: Model<Api>; text: string; context: IntentContext },
+): Promise<ResolvedIntent> {
+	const text = await completeIntentText(options, input, SYSTEM_PROMPT);
+	return parseIntent(extractJsonObject(text), input.text);
+}
+
+export async function generateIntentReply(
+	options: IntentOptions,
+	input: { model: Model<Api>; text: string; context: IntentContext },
+): Promise<string> {
+	const text = await completeIntentText(
+		options,
+		input,
+		REPLY_SYSTEM_PROMPT.replaceAll("<bot>", input.context.appSlug),
+	);
+	return text.trim().slice(0, 1500);
 }

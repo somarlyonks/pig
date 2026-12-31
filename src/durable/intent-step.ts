@@ -8,6 +8,7 @@ import {
 	type IntentContext,
 	type ResolvedIntent,
 } from "../agent/intent.ts";
+import { asRecord } from "../json.ts";
 import type { Logger } from "../logger.ts";
 import type { JobRequest } from "../jobs/types.ts";
 import type { ModelGatewayConfig } from "./model-gateway.ts";
@@ -54,10 +55,8 @@ export function intentToRequest(base: MentionIntent, intent: ResolvedIntent): Jo
 }
 
 export function intentFromCheckpoint(value: unknown): ResolvedIntent | null {
-	if (value === null || typeof value !== "object" || Array.isArray(value)) {
-		return null;
-	}
-	const record = value as Record<string, unknown>;
+	const record = asRecord(value);
+	if (!record) return null;
 	const kind = typeof record["kind"] === "string" ? record["kind"].toLowerCase() : "";
 	switch (kind) {
 		case "work":
@@ -169,6 +168,16 @@ export async function resolveIntentForJob(options: {
 		options.decisionFetch,
 	);
 
+	const modelOptions = {
+		models: options.models,
+		now: options.now,
+		...(options.signal ? { signal: options.signal } : {}),
+	};
+	const resolved = (intent: ResolvedIntent): IntentResolution => ({
+		request: intentToRequest(options.request, intent),
+		resolved: intent,
+	});
+
 	if (decisionEndpoint) {
 		const decision = await classifyWithSubq(decisionEndpoint, {
 			text: options.request.text,
@@ -206,14 +215,11 @@ export async function resolveIntentForJob(options: {
 					});
 					intent = { kind: "reply", text: defaultReplyNotice(options.appSlug) };
 				} else {
-					const replyText = await generateIntentReply(
-						{
-							models: options.models,
-							now: options.now,
-							...(options.signal ? { signal: options.signal } : {}),
-						},
-						{ model, text: options.request.text, context },
-					);
+					const replyText = await generateIntentReply(modelOptions, {
+						model,
+						text: options.request.text,
+						context,
+					});
 					intent = {
 						kind: "reply",
 						text: replyText || defaultReplyNotice(options.appSlug),
@@ -222,7 +228,7 @@ export async function resolveIntentForJob(options: {
 				break;
 			}
 		}
-		return { request: intentToRequest(options.request, intent), resolved: intent };
+		return resolved(intent);
 	}
 
 	if (options.decisionModel) {
@@ -238,24 +244,17 @@ export async function resolveIntentForJob(options: {
 			repo: options.repo,
 			detail,
 		});
-		const intent: ResolvedIntent = {
+		return resolved({
 			kind: "reply",
 			text: "I cannot read free-form requests here because no model is configured for this repository. Use an explicit command such as `@pig help`, or `@pig fix <what to change>`.",
-		};
-		return { request: intentToRequest(options.request, intent), resolved: intent };
+		});
 	}
 
-	const intent = await resolveIntent(
-		{
-			models: options.models,
-			now: options.now,
-			...(options.signal ? { signal: options.signal } : {}),
-		},
-		{
+	return resolved(
+		await resolveIntent(modelOptions, {
 			model,
 			text: options.request.text,
 			context,
-		},
+		}),
 	);
-	return { request: intentToRequest(options.request, intent), resolved: intent };
 }

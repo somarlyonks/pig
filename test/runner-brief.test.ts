@@ -677,14 +677,11 @@ test("end-to-end review and work jobs run over the outbound RunnerBridge", async
 			signal: controller.signal,
 			checkpoint: null,
 			setCheckpoint: async () => {},
-			updateProgress: async () => {},
 			setProgressAnchor: () => {},
 			cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
-			listJobs: async () => [],
 			addEvent: async (_level, message) => {
 				events.push(message);
 			},
-			now: () => Date.now(),
 			settings: {
 				model: { provider: doModel.provider, modelId: doModel.id },
 				thinking: null,
@@ -699,9 +696,6 @@ test("end-to-end review and work jobs run over the outbound RunnerBridge", async
 					transport.runBrief(brief, signal) as Promise<
 						import("../src/durable/runner-brief.ts").WorkBriefResult
 					>,
-				cancelBrief: async (briefId) => {
-					await transport.cancelBrief(briefId);
-				},
 				getGitToken: async () => "fake-token",
 				remoteUrl: repo.bare,
 				model: serializeBriefModel(doModel, null),
@@ -1249,7 +1243,6 @@ test("SecretMasker.addTemporary reference-counts transient tokens and a brief tr
 	assert.equal(masker.mask("perm=permanent-secret-1234"), "perm=[secret]");
 
 	// A transport failure surfaces as the job error instead of a silently degraded review.
-	const cancelledBriefs: string[] = [];
 	const octokit = {
 		pulls: {
 			get: async () => ({
@@ -1308,12 +1301,9 @@ test("SecretMasker.addTemporary reference-counts transient tokens and a brief tr
 		signal: new AbortController().signal,
 		checkpoint: null,
 		setCheckpoint: async () => {},
-		updateProgress: async () => {},
 		setProgressAnchor: () => {},
 		cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
-		listJobs: async () => [],
 		addEvent: async () => {},
-		now: () => Date.now(),
 		settings: { model: { provider: "faux", modelId: "faux-1" }, thinking: null, timeoutMs: 30_000 },
 		brief: {
 			runReviewBrief: async () => {
@@ -1321,9 +1311,6 @@ test("SecretMasker.addTemporary reference-counts transient tokens and a brief tr
 			},
 			runWorkBrief: async () => {
 				throw new Error("unused");
-			},
-			cancelBrief: async (briefId) => {
-				cancelledBriefs.push(briefId);
 			},
 			getGitToken: async () => "fake",
 			remoteUrl: "https://example.invalid/repo.git",
@@ -1346,7 +1333,6 @@ test("SecretMasker.addTemporary reference-counts transient tokens and a brief tr
 	};
 
 	await assert.rejects(() => runReviewJob(context), /transient runner disconnect/);
-	assert.deepEqual(cancelledBriefs, []);
 });
 
 test("RunnerBriefRuntime enforces the maxConcurrentBriefs cap", async () => {
@@ -2609,12 +2595,9 @@ test("RunnerBriefRuntime negotiates diffIndexFormat (flat when omitted, ranges w
 			signal: new AbortController().signal,
 			checkpoint: null,
 			setCheckpoint: async () => {},
-			updateProgress: async () => {},
 			setProgressAnchor: () => {},
 			cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
-			listJobs: async () => [],
 			addEvent: async () => {},
-			now: () => Date.now(),
 			settings: {
 				model: { provider: fauxModel.provider, modelId: fauxModel.id },
 				thinking: null,
@@ -2637,7 +2620,6 @@ test("RunnerBriefRuntime negotiates diffIndexFormat (flat when omitted, ranges w
 				runWorkBrief: async () => {
 					throw new Error("unused");
 				},
-				cancelBrief: async () => {},
 				getGitToken: async () => "fake-token",
 				remoteUrl: repo.bare,
 				model: modelSpec,
@@ -3040,12 +3022,9 @@ test("LocalBriefRunner omits diffIndex on non-done/null-review runs and skips pu
 		signal: new AbortController().signal,
 		checkpoint: null,
 		setCheckpoint: async () => {},
-		updateProgress: async () => {},
 		setProgressAnchor: () => {},
 		cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
-		listJobs: async () => [],
 		addEvent: async () => {},
-		now: () => Date.now(),
 		settings: {
 			model: { provider: fauxModel.provider, modelId: fauxModel.id },
 			thinking: null,

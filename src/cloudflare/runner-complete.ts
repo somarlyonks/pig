@@ -1,30 +1,14 @@
 import { asRecord } from "../json.ts";
 import { isRepositoryName, repoKey } from "../repositories.ts";
-import { bearerEquals } from "./tokens.ts";
+import { json, requireRunnerBearer, type RepoNamespace } from "./http.ts";
 
 export interface RunnerForwardEnv<Id = unknown> {
 	PIG_RUNNER_TOKEN?: string | undefined;
-	REPOS: {
-		idFromName(name: string): Id;
-		get(id: Id): {
-			fetch(
-				input: string,
-				init?: {
-					method?: string;
-					headers?: Record<string, string>;
-					body?: RequestInit["body"];
-				},
-			): Promise<Response>;
-		};
-	};
+	REPOS: RepoNamespace<Id>;
 }
 
 export interface RunnerCompleteBridge {
 	complete(callId: string, result: unknown, error: string | null): Promise<boolean>;
-}
-
-function json(body: unknown, status = 200): Response {
-	return Response.json(body, { status });
 }
 
 /**
@@ -45,49 +29,31 @@ export async function handleRunner<Id>(
 	path: string,
 	url = new URL(request.url),
 ): Promise<Response> {
-	const expected = env.PIG_RUNNER_TOKEN?.trim();
-	if (!expected) return json({ error: "no runner is configured" }, 404);
-	if (!bearerEquals(request.headers.get("authorization"), expected)) {
-		return json({ error: "unauthorized" }, 401);
-	}
+	const denied = requireRunnerBearer(request, env.PIG_RUNNER_TOKEN);
+	if (denied) return denied;
 
 	const headerOrQueryRepo = url.searchParams.get("repo") ?? request.headers.get("x-pig-repo");
-	const contentType = request.headers.get("content-type") ?? "application/json";
-
-	if (headerOrQueryRepo !== null) {
-		if (!isRepositoryName(headerOrQueryRepo)) {
-			return json({ error: "repo must be owner/name" }, 400);
+	let repo: unknown = headerOrQueryRepo;
+	let body: RequestInit["body"] = request.body;
+	if (headerOrQueryRepo === null) {
+		const rawBody = await request.text();
+		body = rawBody;
+		try {
+			repo = (JSON.parse(rawBody) as { repo?: unknown } | null)?.repo;
+		} catch {
+			repo = null;
 		}
-		const normalizedRepo = repoKey(headerOrQueryRepo);
-		const stub = env.REPOS.get(env.REPOS.idFromName(normalizedRepo));
-		return stub.fetch(`https://pig-do${path}`, {
-			method: "POST",
-			headers: {
-				"content-type": contentType,
-				"x-pig-repo": normalizedRepo,
-			},
-			body: request.body,
-		});
 	}
-
-	const rawBody = await request.text();
-	let parsed: { repo?: unknown } | null = null;
-	try {
-		parsed = JSON.parse(rawBody) as { repo?: unknown } | null;
-	} catch {
-		parsed = null;
-	}
-	const repo = parsed?.repo;
 	if (!isRepositoryName(repo)) return json({ error: "repo must be owner/name" }, 400);
 	const normalizedRepo = repoKey(repo);
 	const stub = env.REPOS.get(env.REPOS.idFromName(normalizedRepo));
 	return stub.fetch(`https://pig-do${path}`, {
 		method: "POST",
 		headers: {
-			"content-type": contentType,
+			"content-type": request.headers.get("content-type") ?? "application/json",
 			"x-pig-repo": normalizedRepo,
 		},
-		body: rawBody,
+		body,
 	});
 }
 

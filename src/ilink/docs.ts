@@ -1,6 +1,11 @@
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineDocFamily, defineSignal, type Tx } from "@earendil-works/pi-durable";
 import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
+import {
+	backfillBoundedIndex,
+	patchBoundedIndex,
+	upsertBoundedIndex,
+} from "../durable/summary-index.ts";
 import type { IlinkMediaRef } from "./messages.ts";
 
 /** Wakes a turn sleeping in its coalesce window when text/command shortens or seals its deadline. */
@@ -202,49 +207,9 @@ export const IlinkTurnIndexDoc = defineDoc<IlinkTurnIndexValue>({
 
 function cloneTurnIndexEntry(entry: IlinkTurnIndexEntry): IlinkTurnIndexEntry {
 	return {
-		id: entry.id,
-		peerId: entry.peerId,
-		messageId: entry.messageId,
-		messageCount: entry.messageCount,
-		text: entry.text,
-		status: entry.status,
-		attempt: entry.attempt,
-		chunks: entry.chunks,
-		delivered: entry.delivered,
-		error: entry.error,
+		...entry,
 		cacheMetrics: entry.cacheMetrics ? { ...entry.cacheMetrics } : null,
-		receivedAt: entry.receivedAt,
-		updatedAt: entry.updatedAt,
 	};
-}
-
-function compareDescendingTurnId(a: { id: string }, b: { id: string }): number {
-	return Number(b.id) - Number(a.id);
-}
-
-function insertTurnIndexDescending(
-	entries: IlinkTurnIndexEntry[],
-	next: IlinkTurnIndexEntry,
-	maxEntries: number,
-): void {
-	const existingIndex = entries.findIndex((item) => item.id === next.id);
-	if (existingIndex >= 0) {
-		entries[existingIndex] = next;
-		return;
-	}
-	const nextId = Number(next.id);
-	if (entries.length >= maxEntries) {
-		const oldest = entries[entries.length - 1];
-		if (oldest && nextId < Number(oldest.id)) {
-			return;
-		}
-	}
-	let insertAt = entries.findIndex((item) => Number(item.id) < nextId);
-	if (insertAt < 0) insertAt = entries.length;
-	entries.splice(insertAt, 0, next);
-	if (entries.length > maxEntries) {
-		entries.splice(maxEntries);
-	}
 }
 
 export async function upsertIlinkTurnIndex(
@@ -253,10 +218,7 @@ export async function upsertIlinkTurnIndex(
 	options?: { markInitialized?: boolean },
 ): Promise<void> {
 	const index = await tx.doc(IlinkTurnIndexDoc);
-	if (options?.markInitialized) {
-		index.initialized = true;
-	}
-	insertTurnIndexDescending(index.entries, cloneTurnIndexEntry(entry), MAX_ILINK_TURN_INDEX_ENTRIES);
+	upsertBoundedIndex(index, entry, MAX_ILINK_TURN_INDEX_ENTRIES, cloneTurnIndexEntry, options);
 }
 
 export interface IlinkTurnIndexPatch {
@@ -281,32 +243,14 @@ export async function patchIlinkTurnIndex(
 	fallback?: () => IlinkTurnIndexEntry,
 ): Promise<void> {
 	const index = await tx.doc(IlinkTurnIndexDoc);
-	const id = turnDocKey(taskId);
-	const existing = index.entries.find((item) => item.id === id);
-	if (existing) {
-		if (patch.peerId !== undefined) existing.peerId = patch.peerId;
-		if (patch.messageId !== undefined) existing.messageId = patch.messageId;
-		if (patch.messageCount !== undefined) existing.messageCount = patch.messageCount;
-		if (patch.text !== undefined) existing.text = patch.text;
-		if (patch.status !== undefined) existing.status = patch.status;
-		if (patch.attempt !== undefined) existing.attempt = patch.attempt;
-		if (patch.chunks !== undefined) existing.chunks = patch.chunks;
-		if (patch.delivered !== undefined) existing.delivered = patch.delivered;
-		if (patch.error !== undefined) existing.error = patch.error;
-		if (patch.cacheMetrics !== undefined) {
-			existing.cacheMetrics = patch.cacheMetrics ? { ...patch.cacheMetrics } : null;
-		}
-		if (patch.receivedAt !== undefined) existing.receivedAt = patch.receivedAt;
-		if (patch.updatedAt !== undefined) existing.updatedAt = patch.updatedAt;
-		return;
-	}
-	if (fallback) {
-		insertTurnIndexDescending(
-			index.entries,
-			cloneTurnIndexEntry({ ...fallback(), ...patch, id }),
-			MAX_ILINK_TURN_INDEX_ENTRIES,
-		);
-	}
+	patchBoundedIndex(
+		index,
+		turnDocKey(taskId),
+		patch,
+		MAX_ILINK_TURN_INDEX_ENTRIES,
+		cloneTurnIndexEntry,
+		fallback,
+	);
 }
 
 export function isTerminalTurnStatus(status: IlinkTurnStatus): boolean {
@@ -318,23 +262,11 @@ export async function backfillIlinkTurnIndex(
 	entries: readonly IlinkTurnIndexEntry[],
 ): Promise<IlinkTurnIndexEntry[]> {
 	const index = await tx.doc(IlinkTurnIndexDoc);
-	if (index.initialized) {
-		return index.entries.map(cloneTurnIndexEntry);
-	}
-	const merged = new Map<string, IlinkTurnIndexEntry>();
-	for (const existing of index.entries) {
-		merged.set(existing.id, cloneTurnIndexEntry(existing));
-	}
-	for (const entry of entries) {
-		const existing = merged.get(entry.id);
-		if (!existing || (!isTerminalTurnStatus(existing.status) && isTerminalTurnStatus(entry.status))) {
-			merged.set(entry.id, cloneTurnIndexEntry(entry));
-		}
-	}
-	const sorted = [...merged.values()]
-		.sort(compareDescendingTurnId)
-		.slice(0, MAX_ILINK_TURN_INDEX_ENTRIES);
-	index.entries = sorted;
-	index.initialized = true;
-	return sorted;
+	return backfillBoundedIndex(
+		index,
+		entries,
+		MAX_ILINK_TURN_INDEX_ENTRIES,
+		cloneTurnIndexEntry,
+		isTerminalTurnStatus,
+	);
 }

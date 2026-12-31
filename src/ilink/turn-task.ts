@@ -9,10 +9,12 @@ import {
 	type Extension,
 	type Harness,
 	type ModelRef,
+	type NextTaskState,
 	type RunningTask,
 	type Task,
 	type TaskId,
 	type TaskRuntime,
+	type Tx,
 	type UserInput,
 } from "@earendil-works/pi-durable";
 import { runConversationTurn } from "../durable/conversation-run.ts";
@@ -27,7 +29,9 @@ import {
 	patchIlinkTurnIndex,
 	turnDocKey,
 	type IlinkTurnIndexEntry,
+	type IlinkTurnIndexPatch,
 	type IlinkTurnMessage,
+	type IlinkTurnStatus,
 	type IlinkTurnValue,
 } from "./docs.ts";
 import type { IlinkMediaStore } from "./http.ts";
@@ -175,10 +179,11 @@ function agentLabel(
 	return `${ref.provider}/${ref.modelId}|${thinking ?? ""}|${hashText(instructions)}|${extNames}`;
 }
 
-function fallbackTurnIndexEntry(
-	taskId: TaskId,
+export function buildIlinkTurnIndexEntry(
+	taskId: number | TaskId,
 	input: IlinkTurnInput,
-	doc: IlinkTurnValue,
+	doc: IlinkTurnValue | null | undefined,
+	statusOverride?: IlinkTurnStatus,
 ): IlinkTurnIndexEntry {
 	const messages = resolveBatchMessages(input, doc);
 	const combined = combineBatchMessages(messages);
@@ -188,38 +193,56 @@ function fallbackTurnIndexEntry(
 		messageId: input.messageId,
 		messageCount: messages.length,
 		text: combined.text.slice(0, 200),
-		status: doc.status,
-		attempt: doc.attempt,
-		chunks: doc.chunks,
-		delivered: doc.delivered,
-		error: doc.error,
-		cacheMetrics: doc.cacheMetrics,
+		status: statusOverride ?? doc?.status ?? "queued",
+		attempt: doc?.attempt ?? 1,
+		chunks: doc?.chunks ?? 0,
+		delivered: doc?.delivered ?? 0,
+		error: doc?.error ?? null,
+		cacheMetrics: doc?.cacheMetrics ?? null,
 		receivedAt: input.receivedAt,
-		updatedAt: doc.updatedAt,
+		updatedAt: doc?.updatedAt ?? 0,
 	};
 }
 
-async function commitTurn(
+type TurnNextState = NextTaskState<IlinkTurnCheckpoint, IlinkTurnResult> | undefined;
+
+async function commitTurnPatch(
 	runtime: Runtime,
 	context: Context,
 	task: RunningTask<IlinkTurnInput, IlinkTurnCheckpoint, IlinkTurnResult>,
-	update: (doc: IlinkTurnValue) => void,
+	options: {
+		patch?: Omit<IlinkTurnIndexPatch, "updatedAt">;
+		mutate?: (
+			tx: Tx,
+			doc: IlinkTurnValue,
+			nowMs: number,
+		) => Promise<void> | void;
+		transition?: (nowMs: number) => TurnNextState;
+	},
 ): Promise<void> {
 	await runtime.commit(async (tx) => {
 		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
-		update(doc);
-		doc.updatedAt = runtime.now();
+		const nowMs = runtime.now();
+		if (options.patch) {
+			const patch = options.patch;
+			if (patch.status !== undefined) doc.status = patch.status;
+			if (patch.attempt !== undefined) doc.attempt = patch.attempt;
+			if (patch.chunks !== undefined) doc.chunks = patch.chunks;
+			if (patch.delivered !== undefined) doc.delivered = patch.delivered;
+			if (patch.error !== undefined) doc.error = patch.error;
+			if (patch.cacheMetrics !== undefined) doc.cacheMetrics = patch.cacheMetrics;
+		}
+		if (options.mutate) {
+			await options.mutate(tx, doc, nowMs);
+		}
+		doc.updatedAt = nowMs;
 		await patchIlinkTurnIndex(
 			tx,
 			task.id,
-			{
-				chunks: doc.chunks,
-				delivered: doc.delivered,
-				updatedAt: doc.updatedAt,
-			},
-			() => fallbackTurnIndexEntry(task.id, task.input, doc),
+			{ ...options.patch, updatedAt: nowMs },
+			() => buildIlinkTurnIndexEntry(task.id, task.input, doc),
 		);
-		return undefined;
+		return options.transition?.(nowMs);
 	}, context);
 }
 
@@ -497,7 +520,7 @@ async function answerPhase(
 				tx,
 				task.id,
 				{ updatedAt: nowMs },
-				() => fallbackTurnIndexEntry(task.id, task.input, doc),
+				() => buildIlinkTurnIndexEntry(task.id, task.input, doc),
 			);
 			return {
 				status: "sleeping",
@@ -519,7 +542,7 @@ async function answerPhase(
 			tx,
 			task.id,
 			{ status: "answering", attempt: state.attempt, updatedAt: nowMs },
-			() => fallbackTurnIndexEntry(task.id, task.input, doc),
+			() => buildIlinkTurnIndexEntry(task.id, task.input, doc),
 		);
 		return undefined;
 	}, context);
@@ -541,22 +564,14 @@ async function answerPhase(
 			error: message,
 		});
 		if (state.attempt < deps.maxAnswerAttempts) {
-			await runtime.commit(async (tx) => {
-				const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
-				doc.error = message.slice(0, 2000);
-				doc.updatedAt = runtime.now();
-				await patchIlinkTurnIndex(
-					tx,
-					task.id,
-					{ error: doc.error, updatedAt: doc.updatedAt },
-					() => fallbackTurnIndexEntry(task.id, task.input, doc),
-				);
-				return {
+			await commitTurnPatch(runtime, context, task, {
+				patch: { error: message.slice(0, 2000) },
+				transition: (nowMs) => ({
 					status: "sleeping",
-					until: runtime.now() + deps.retryDelayMs(state.attempt),
+					until: nowMs + deps.retryDelayMs(state.attempt),
 					checkpoint: { phase: "answer", previousTaskId: null, attempt: state.attempt + 1 },
-				};
-			}, context);
+				}),
+			});
 			deps.onStateChange?.();
 			return;
 		}
@@ -565,28 +580,18 @@ async function answerPhase(
 	if (answer === null || runtime.signal.aborted) return;
 
 	const finalAnswer = answer;
-	await runtime.commit(async (tx) => {
-		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
-		doc.answer = finalAnswer.text;
-		if (finalAnswer.cacheMetrics) doc.cacheMetrics = finalAnswer.cacheMetrics;
-		doc.status = "delivering";
-		doc.attempt = 1;
-		doc.error = null;
-		doc.updatedAt = runtime.now();
-		await patchIlinkTurnIndex(
-			tx,
-			task.id,
-			{
-				status: "delivering",
-				attempt: 1,
-				error: null,
-				...(finalAnswer.cacheMetrics ? { cacheMetrics: finalAnswer.cacheMetrics } : {}),
-				updatedAt: doc.updatedAt,
-			},
-			() => fallbackTurnIndexEntry(task.id, task.input, doc),
-		);
-		return { status: "running", checkpoint: { phase: "deliver", attempt: 1 } };
-	}, context);
+	await commitTurnPatch(runtime, context, task, {
+		patch: {
+			status: "delivering",
+			attempt: 1,
+			error: null,
+			...(finalAnswer.cacheMetrics ? { cacheMetrics: finalAnswer.cacheMetrics } : {}),
+		},
+		mutate: (_tx, doc) => {
+			doc.answer = finalAnswer.text;
+		},
+		transition: () => ({ status: "running", checkpoint: { phase: "deliver", attempt: 1 } }),
+	});
 }
 
 async function failDelivery(
@@ -607,39 +612,21 @@ async function failDelivery(
 		error: message,
 	});
 	if (retryable && attempt < deps.maxDeliveryAttempts) {
-		await runtime.commit(async (tx) => {
-			const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
-			doc.attempt = attempt + 1;
-			doc.error = message;
-			doc.updatedAt = runtime.now();
-			await patchIlinkTurnIndex(
-				tx,
-				task.id,
-				{ attempt: attempt + 1, error: message, updatedAt: doc.updatedAt },
-				() => fallbackTurnIndexEntry(task.id, task.input, doc),
-			);
-			return {
+		await commitTurnPatch(runtime, context, task, {
+			patch: { attempt: attempt + 1, error: message },
+			transition: (nowMs) => ({
 				status: "sleeping",
-				until: runtime.now() + deps.retryDelayMs(attempt),
+				until: nowMs + deps.retryDelayMs(attempt),
 				checkpoint: { phase: "deliver", attempt: attempt + 1 },
-			};
-		}, context);
+			}),
+		});
 		deps.onStateChange?.();
 		return;
 	}
-	await runtime.commit(async (tx) => {
-		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
-		doc.status = "failed";
-		doc.error = message;
-		doc.updatedAt = runtime.now();
-		await patchIlinkTurnIndex(
-			tx,
-			task.id,
-			{ status: "failed", error: message, updatedAt: doc.updatedAt },
-			() => fallbackTurnIndexEntry(task.id, task.input, doc),
-		);
-		return { status: "terminal", outcome: { status: "failed", error: { message } } };
-	}, context);
+	await commitTurnPatch(runtime, context, task, {
+		patch: { status: "failed", error: message },
+		transition: () => ({ status: "terminal", outcome: { status: "failed", error: { message } } }),
+	});
 	deps.onStateChange?.();
 }
 
@@ -673,9 +660,8 @@ async function deliverPhase(
 				chunkIndex: index,
 				clientId,
 			});
-			await commitTurn(runtime, context, task, (turn) => {
-				turn.delivered = index + 1;
-				turn.chunks = chunks.length;
+			await commitTurnPatch(runtime, context, task, {
+				patch: { delivered: index + 1, chunks: chunks.length },
 			});
 		}
 	} catch (error) {
@@ -684,25 +670,13 @@ async function deliverPhase(
 		return;
 	}
 	await setTyping(deps, task.input.peerId, contextToken, false);
-	await runtime.commit(async (tx) => {
-		const turn = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
-		turn.status = "delivered";
-		turn.chunks = chunks.length;
-		turn.error = null;
-		turn.updatedAt = runtime.now();
-		await patchIlinkTurnIndex(
-			tx,
-			task.id,
-			{
-				status: "delivered",
-				chunks: chunks.length,
-				error: null,
-				updatedAt: turn.updatedAt,
-			},
-			() => fallbackTurnIndexEntry(task.id, task.input, turn),
-		);
-		return { status: "terminal", outcome: { status: "completed", result: { chunks: chunks.length } } };
-	}, context);
+	await commitTurnPatch(runtime, context, task, {
+		patch: { status: "delivered", chunks: chunks.length, error: null },
+		transition: () => ({
+			status: "terminal",
+			outcome: { status: "completed", result: { chunks: chunks.length } },
+		}),
+	});
 	deps.onStateChange?.();
 }
 
@@ -712,24 +686,17 @@ async function abortTurn(
 	task: RunningTask<IlinkTurnInput, IlinkTurnCheckpoint, IlinkTurnResult>,
 	context: Context,
 ): Promise<void> {
-	await runtime.commit(async (tx) => {
-		const peer = await tx.doc(IlinkPeerDoc, task.input.peerId, null);
-		if (peer.pendingTaskId === Number(task.id)) {
-			peer.pendingTaskId = null;
-		}
-		const doc = await tx.doc(IlinkTurnDoc, turnDocKey(task.id), null);
-		doc.status = "cancelled";
-		doc.coalesceUntil = null;
-		doc.error = "Cancelled";
-		doc.updatedAt = runtime.now();
-		await patchIlinkTurnIndex(
-			tx,
-			task.id,
-			{ status: "cancelled", error: "Cancelled", updatedAt: doc.updatedAt },
-			() => fallbackTurnIndexEntry(task.id, task.input, doc),
-		);
-		return { status: "terminal", outcome: { status: "aborted", reason: "cancelled" } };
-	}, context);
+	await commitTurnPatch(runtime, context, task, {
+		patch: { status: "cancelled", error: "Cancelled" },
+		mutate: async (tx, doc) => {
+			const peer = await tx.doc(IlinkPeerDoc, task.input.peerId, null);
+			if (peer.pendingTaskId === Number(task.id)) {
+				peer.pendingTaskId = null;
+			}
+			doc.coalesceUntil = null;
+		},
+		transition: () => ({ status: "terminal", outcome: { status: "aborted", reason: "cancelled" } }),
+	});
 	deps.onStateChange?.();
 }
 

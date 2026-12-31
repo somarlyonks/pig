@@ -57,62 +57,13 @@ export function defaultRepoConfig(defaultTimeoutMinutes = 30): RepoConfig {
 	};
 }
 
-function readString(
-	section: Record<string, unknown>,
-	key: string,
-	warnings: string[],
-	prefix: string,
-): string | null | undefined {
-	const value = section[key];
-	if (value === undefined) return undefined;
-	if (typeof value !== "string") {
-		warnings.push(`${prefix}.${key} must be a string`);
-		return undefined;
-	}
-	const trimmed = value.trim();
-	return trimmed === "" ? null : trimmed;
-}
-
-function readBoolean(
-	section: Record<string, unknown>,
-	key: string,
-	warnings: string[],
-	prefix: string,
-): boolean | undefined {
-	const value = section[key];
-	if (value === undefined) return undefined;
-	if (typeof value !== "boolean") {
-		warnings.push(`${prefix}.${key} must be true or false`);
-		return undefined;
-	}
-	return value;
-}
-
-function readInteger(
-	section: Record<string, unknown>,
-	key: string,
-	warnings: string[],
-	prefix: string,
-	min: number,
-	max: number,
-): number | undefined {
-	const value = section[key];
-	if (value === undefined) return undefined;
-	if (!Number.isInteger(value) || (value as number) < min || (value as number) > max) {
-		warnings.push(`${prefix}.${key} must be an integer between ${min} and ${max}`);
-		return undefined;
-	}
-	return value as number;
-}
-
 function isValidBranchPrefix(prefix: string): boolean {
-	if (prefix.length > 40 || !prefix.endsWith("/") || prefix.startsWith("/") || prefix.includes("..")) {
-		return false;
-	}
-	if (prefix.includes("@{") || prefix.includes("//") || prefix.includes(" ")) {
-		return false;
-	}
-	return /^[A-Za-z0-9][A-Za-z0-9._/-]*\/$/.test(prefix);
+	return (
+		prefix.length <= 40 &&
+		!prefix.includes("..") &&
+		!prefix.includes("//") &&
+		/^[A-Za-z0-9][A-Za-z0-9._/-]*\/$/.test(prefix)
+	);
 }
 
 export function parseRepoConfig(text: string, defaults: RepoConfig): RepoConfigResult {
@@ -143,28 +94,59 @@ export function parseRepoConfig(text: string, defaults: RepoConfig): RepoConfigR
 		permissions: { allow: [...defaults.permissions.allow] },
 	};
 
-	const version = root.version;
-	if (version !== undefined && version !== 1) {
+	const section = (prefix: string) => {
+		const raw = asRecord(root[prefix]);
+		if (!raw) return null;
+		return {
+			str(key: string): string | null | undefined {
+				const value = raw[key];
+				if (value === undefined) return undefined;
+				if (typeof value !== "string") {
+					warnings.push(`${prefix}.${key} must be a string`);
+					return undefined;
+				}
+				const trimmed = value.trim();
+				return trimmed === "" ? null : trimmed;
+			},
+			bool(key: string, fallback: boolean): boolean {
+				const value = raw[key];
+				if (value === undefined) return fallback;
+				if (typeof value !== "boolean") {
+					warnings.push(`${prefix}.${key} must be true or false`);
+					return fallback;
+				}
+				return value;
+			},
+			int(key: string, min: number, max: number, fallback: number): number {
+				const value = raw[key];
+				if (value === undefined) return fallback;
+				if (!Number.isInteger(value) || (value as number) < min || (value as number) > max) {
+					warnings.push(`${prefix}.${key} must be an integer between ${min} and ${max}`);
+					return fallback;
+				}
+				return value as number;
+			},
+		};
+	};
+
+	if (root.version !== undefined && root.version !== 1) {
 		warnings.push("version must be 1");
 	}
 
-	const agent = asRecord(root.agent);
+	const agent = section("agent");
 	if (agent) {
-		const model = readString(agent, "model", warnings, "agent");
+		const model = agent.str("model");
 		if (model !== undefined) config.agent.model = model;
-		const thinking = readString(agent, "thinking", warnings, "agent");
+		const thinking = agent.str("thinking");
 		if (thinking !== undefined) config.agent.thinking = thinking;
-		const timeout = readInteger(agent, "timeout_minutes", warnings, "agent", 1, 1440);
-		if (timeout !== undefined) config.agent.timeoutMinutes = timeout;
+		config.agent.timeoutMinutes = agent.int("timeout_minutes", 1, 1440, config.agent.timeoutMinutes);
 	}
 
-	const review = asRecord(root.review);
+	const review = section("review");
 	if (review) {
-		const auto = readBoolean(review, "auto", warnings, "review");
-		if (auto !== undefined) config.review.auto = auto;
-		const skipDrafts = readBoolean(review, "skip_drafts", warnings, "review");
-		if (skipDrafts !== undefined) config.review.skipDrafts = skipDrafts;
-		const requestChangesOn = readString(review, "request_changes_on", warnings, "review");
+		config.review.auto = review.bool("auto", config.review.auto);
+		config.review.skipDrafts = review.bool("skip_drafts", config.review.skipDrafts);
+		const requestChangesOn = review.str("request_changes_on");
 		if (requestChangesOn !== undefined) {
 			if (
 				requestChangesOn === "blocker" ||
@@ -176,15 +158,13 @@ export function parseRepoConfig(text: string, defaults: RepoConfig): RepoConfigR
 				warnings.push("review.request_changes_on must be blocker, any, or never");
 			}
 		}
-		const allowApprove = readBoolean(review, "allow_approve", warnings, "review");
-		if (allowApprove !== undefined) config.review.allowApprove = allowApprove;
-		const maxFindings = readInteger(review, "max_findings", warnings, "review", 1, 50);
-		if (maxFindings !== undefined) config.review.maxFindings = maxFindings;
+		config.review.allowApprove = review.bool("allow_approve", config.review.allowApprove);
+		config.review.maxFindings = review.int("max_findings", 1, 50, config.review.maxFindings);
 	}
 
-	const work = asRecord(root.work);
+	const work = section("work");
 	if (work) {
-		const branchPrefix = readString(work, "branch_prefix", warnings, "work");
+		const branchPrefix = work.str("branch_prefix");
 		if (branchPrefix !== undefined) {
 			if (branchPrefix && isValidBranchPrefix(branchPrefix)) {
 				config.work.branchPrefix = branchPrefix;
@@ -194,26 +174,26 @@ export function parseRepoConfig(text: string, defaults: RepoConfig): RepoConfigR
 				);
 			}
 		}
-		const allowWorkflowChanges = readBoolean(work, "allow_workflow_changes", warnings, "work");
-		if (allowWorkflowChanges !== undefined) config.work.allowWorkflowChanges = allowWorkflowChanges;
+		config.work.allowWorkflowChanges = work.bool(
+			"allow_workflow_changes",
+			config.work.allowWorkflowChanges,
+		);
 	}
 
 	const permissions = asRecord(root.permissions);
-	if (permissions) {
+	if (permissions && permissions.allow !== undefined) {
 		const allow = permissions.allow;
-		if (allow !== undefined) {
-			if (!Array.isArray(allow) || allow.some((entry) => typeof entry !== "string")) {
-				warnings.push("permissions.allow must be a list of GitHub usernames");
-			} else {
-				const names = allow
-					.map((entry) => (entry as string).trim())
-					.filter((entry) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(entry))
-					.map((entry) => entry.toLowerCase());
-				if (names.length !== allow.length) {
-					warnings.push("permissions.allow contains invalid GitHub usernames");
-				}
-				config.permissions.allow = [...new Set(names)];
+		if (!Array.isArray(allow) || allow.some((entry) => typeof entry !== "string")) {
+			warnings.push("permissions.allow must be a list of GitHub usernames");
+		} else {
+			const names = allow
+				.map((entry) => (entry as string).trim())
+				.filter((entry) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(entry))
+				.map((entry) => entry.toLowerCase());
+			if (names.length !== allow.length) {
+				warnings.push("permissions.allow contains invalid GitHub usernames");
 			}
+			config.permissions.allow = [...new Set(names)];
 		}
 	}
 

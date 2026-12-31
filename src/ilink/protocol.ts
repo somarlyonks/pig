@@ -126,16 +126,20 @@ export interface IlinkClientOptions {
 	fetch?: typeof fetch;
 }
 
+import { asRecord } from "../json.ts";
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(text: string): number {
+	return utf8Encoder.encode(text).byteLength;
+}
+
 /**
  * Quotes bare integer uint64 ID fields (`message_id`, `msg_id`, `svr_id`) before
  * `JSON.parse` so 64-bit WeChat IDs never lose precision in JS numbers.
  */
 export function parseIlinkJson(text: string): unknown {
 	return JSON.parse(text.replace(/"(message_id|msg_id|svr_id)"(\s*:\s*)(-?\d+)/g, '"$1"$2"$3"'));
-}
-
-function utf8ByteLength(text: string): number {
-	return new TextEncoder().encode(text).byteLength;
 }
 
 function randomUinHeader(): string {
@@ -241,10 +245,7 @@ export class IlinkClient {
 				});
 			}
 		}
-		const record =
-			typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-				? (parsed as Record<string, unknown>)
-				: {};
+		const record = asRecord(parsed) ?? {};
 		const code = errorCode(record);
 		if (!response.ok || code !== null) {
 			const detail = stringField(record.errmsg) ?? response.statusText;
@@ -390,25 +391,17 @@ export class IlinkClient {
 			(error.code === ILINK_NOT_TAKEN_CODE || error.code === ILINK_SESSION_EXPIRED_CODE);
 
 		const initialToken = message.contextToken?.trim() || null;
-		let body: Record<string, unknown>;
-		try {
-			body = await post(initialToken);
-		} catch (error) {
+		const body = await post(initialToken).catch((error) => {
 			if (!initialToken || !isTokenRejection(error)) throw error;
 			const fresher = message.latestContextToken?.()?.trim() || null;
-			if (fresher && fresher !== initialToken) {
-				try {
-					body = await post(fresher);
-				} catch (fresherError) {
-					if (!isTokenRejection(fresherError)) throw fresherError;
-					// Retry once without context_token so a stale per-user token is not
-					// mistaken for an account-wide -14 session expiry.
-					body = await post(null);
-				}
-			} else {
-				body = await post(null);
-			}
-		}
+			if (!fresher || fresher === initialToken) return post(null);
+			// Retry once without context_token so a stale per-user token is not
+			// mistaken for an account-wide -14 session expiry.
+			return post(fresher).catch((fresherError) => {
+				if (!isTokenRejection(fresherError)) throw fresherError;
+				return post(null);
+			});
+		});
 
 		const messageId =
 			stringField(body.message_id) ??

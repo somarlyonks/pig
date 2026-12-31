@@ -1,11 +1,5 @@
 import type { GitHubClient } from "../../github/app.ts";
-import {
-	extractJsonObject,
-	parseReviewContent,
-	parseReviewRecord,
-	type ReviewFinding,
-	type ReviewResult,
-} from "../../agent/contract.ts";
+import type { ReviewFinding, ReviewResult } from "../../agent/contract.ts";
 import {
 	isValidReviewLocation,
 	isSafeRepositoryPath,
@@ -14,6 +8,7 @@ import {
 } from "../../diff.ts";
 import {
 	deserializeDiffIndex,
+	type ReviewBriefChangedFile,
 	type ReviewBriefRequest,
 	type ReviewBriefResult,
 } from "../../durable/runner-brief.ts";
@@ -43,12 +38,7 @@ export function reviewTurnLimitMessage(changedFiles: number, budget: number): st
 	);
 }
 
-interface ChangedFile {
-	filename: string;
-	status: string;
-	additions: number;
-	deletions: number;
-}
+type ChangedFile = ReviewBriefChangedFile;
 
 interface NormalizedFindings {
 	inline: ReviewFinding[];
@@ -76,24 +66,17 @@ async function unwrapSettled<T>(promise: Promise<SettledResult<T>>): Promise<T> 
 	return settled.value;
 }
 
-interface PrefetchedReviewSetup {
-	gitToken: Promise<SettledResult<string>>;
-	changedFiles: Promise<SettledResult<ChangedFile[]>> | null;
-}
-
-function mapChangedFile(file: {
-	filename: string;
-	status: string;
-	additions: number;
-	deletions: number;
-}): ChangedFile {
-	return {
-		filename: file.filename,
-		status: file.status,
-		additions: file.additions,
-		deletions: file.deletions,
-	};
-}
+type PrefetchedReviewSetup =
+	| {
+			mode: "prepare";
+			prepareReview: NonNullable<CodingJobContext["brief"]["prepareReview"]>;
+			gitToken: Promise<SettledResult<string>>;
+	  }
+	| {
+			mode: "remote";
+			gitToken: Promise<SettledResult<string>>;
+			changedFiles: Promise<SettledResult<ChangedFile[]>>;
+	  };
 
 async function fetchChangedFiles(
 	octokit: GitHubClient,
@@ -103,57 +86,44 @@ async function fetchChangedFiles(
 	expectedCount?: number,
 ): Promise<ChangedFile[]> {
 	const maxPages = Math.ceil(MAX_FILES / 100);
-	if (expectedCount !== undefined && Number.isInteger(expectedCount) && expectedCount >= 0) {
-		const pageCount = Math.max(1, Math.min(maxPages, Math.ceil(expectedCount / 100)));
-		const pages = await Promise.all(
-			Array.from({ length: pageCount }, (_, index) =>
-				octokit.pulls.listFiles({
-					owner,
-					repo,
-					pull_number: pullNumber,
-					per_page: 100,
-					page: index + 1,
-				}),
-			),
-		);
-		const files: ChangedFile[] = [];
-		for (const { data } of pages) {
-			for (const file of data) {
-				files.push(mapChangedFile(file));
-			}
-		}
-		// Self-correct if `changed_files` from `pulls.get` was stale or a push landed
-		// before `pulls.listFiles`: a full last page means more files may follow.
-		let lastPageLength = pages[pages.length - 1]?.data.length ?? 0;
-		for (let page = pageCount + 1; lastPageLength === 100 && page <= maxPages; page += 1) {
-			const { data } = await octokit.pulls.listFiles({
-				owner,
-				repo,
-				pull_number: pullNumber,
-				per_page: 100,
-				page,
-			});
-			for (const file of data) {
-				files.push(mapChangedFile(file));
-			}
-			lastPageLength = data.length;
-		}
-		return files.slice(0, MAX_FILES);
-	}
-
-	const files: ChangedFile[] = [];
-	for (let page = 1; page <= maxPages; page += 1) {
-		const { data } = await octokit.pulls.listFiles({
+	const fetchPage = (page: number) =>
+		octokit.pulls.listFiles({
 			owner,
 			repo,
 			pull_number: pullNumber,
 			per_page: 100,
 			page,
 		});
+	const pageCount =
+		expectedCount !== undefined && Number.isInteger(expectedCount) && expectedCount >= 0
+			? Math.max(1, Math.min(maxPages, Math.ceil(expectedCount / 100)))
+			: 1;
+	const pages = await Promise.all(
+		Array.from({ length: pageCount }, (_, index) => fetchPage(index + 1)),
+	);
+	const files: ChangedFile[] = [];
+	const pushPage = (
+		data: { filename: string; status: string; additions: number; deletions: number }[],
+	) => {
 		for (const file of data) {
-			files.push(mapChangedFile(file));
+			files.push({
+				filename: file.filename,
+				status: file.status,
+				additions: file.additions,
+				deletions: file.deletions,
+			});
 		}
-		if (data.length < 100) break;
+	};
+	for (const { data } of pages) {
+		pushPage(data);
+	}
+	// Self-correct if `changed_files` was omitted, stale, or a push landed before
+	// `pulls.listFiles`: a full last page means more files may follow.
+	let lastPageLength = pages[pages.length - 1]?.data.length ?? 0;
+	for (let page = pageCount + 1; lastPageLength >= 100 && page <= maxPages; page += 1) {
+		const { data } = await fetchPage(page);
+		pushPage(data);
+		lastPageLength = data.length;
 	}
 	return files.slice(0, MAX_FILES);
 }
@@ -226,7 +196,6 @@ function decideReviewEvent(
 	const hasBlocker = findings.some((finding) => finding.severity === "blocker");
 	if (policy === "any" && findings.length > 0) return "REQUEST_CHANGES";
 	if (policy === "blocker" && hasBlocker) return "REQUEST_CHANGES";
-	if (policy === "never" && findings.length > 0) return "COMMENT";
 	if (result.verdict === "approve" && findings.length === 0 && allowApprove) return "APPROVE";
 	return "COMMENT";
 }
@@ -460,6 +429,19 @@ function checkpointFrom(checkpoint: unknown): { reviewUrl: string; headSha: stri
 	return null;
 }
 
+function duplicateReviewOutcome(
+	auto: boolean,
+	comment: string,
+	summary: string,
+	details: { reviewUrl: string; headSha: string; event: string; findings: number },
+): JobOutcome {
+	return {
+		comment: auto ? null : comment,
+		summary,
+		result: { ...details, duplicate: true },
+	};
+}
+
 export async function runReviewJob(context: CodingJobContext): Promise<JobOutcome> {
 	const request = context.request as ReviewJobRequest;
 	const { owner, name: repo } = context.repoInfo;
@@ -485,18 +467,12 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 
 	const existing = checkpointFrom(context.checkpoint);
 	if (existing) {
-		const summary = `Review already posted for ${existing.headSha.slice(0, 10)}.`;
-		return {
-			comment: request.auto ? null : `PiG already posted this review: ${existing.reviewUrl}`,
-			summary,
-			result: {
-				reviewUrl: existing.reviewUrl,
-				headSha: existing.headSha,
-				event: existing.event,
-				findings: existing.findings,
-				duplicate: true,
-			},
-		};
+		return duplicateReviewOutcome(
+			request.auto,
+			`PiG already posted this review: ${existing.reviewUrl}`,
+			`Review already posted for ${existing.headSha.slice(0, 10)}.`,
+			existing,
+		);
 	}
 
 	// Skip re-reviewing a commit PiG already reviewed unless the user supplied an
@@ -512,13 +488,19 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 	// exchange for saving a full serial round trip on every non-duplicate review.
 	// Wrapping in `settleCall` prevents unhandled rejections if `existingReview`
 	// short-circuits or throws before `executeReview` unwraps them.
-	const prefetched: PrefetchedReviewSetup = {
-		gitToken: settleCall(() =>
-			context.brief.getGitToken ? context.brief.getGitToken() : Promise.resolve(""),
-		),
-		changedFiles: context.brief.prepareReview
-			? null
-			: settleCall(() =>
+	const gitToken = settleCall(() =>
+		context.brief.getGitToken ? context.brief.getGitToken() : Promise.resolve(""),
+	);
+	const prefetched: PrefetchedReviewSetup = context.brief.prepareReview
+		? {
+				mode: "prepare",
+				prepareReview: context.brief.prepareReview.bind(context.brief),
+				gitToken,
+			}
+		: {
+				mode: "remote",
+				gitToken,
+				changedFiles: settleCall(() =>
 					fetchChangedFiles(
 						context.octokit,
 						owner,
@@ -527,34 +509,30 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 						pullRequest.changed_files,
 					),
 				),
-	};
+			};
 
 	const existingReview = await existingReviewPromise;
 	if (existingReview) {
 		const shortSha = pullRequest.head.sha.slice(0, 10);
 		const summary = `PiG already reviewed commit ${shortSha}.`;
-		await context.setCheckpoint({
+		const details = {
 			reviewUrl: existingReview.url,
 			headSha: pullRequest.head.sha,
-			summary,
 			event: existingReview.state,
 			findings: 0,
+		};
+		await context.setCheckpoint({
+			...details,
+			summary,
 			demoted: 0,
 			pullNumber: pullRequest.number,
 		});
-		return {
-			comment: request.auto
-				? null
-				: `PiG already reviewed commit \`${shortSha}\`: ${existingReview.url}`,
+		return duplicateReviewOutcome(
+			request.auto,
+			`PiG already reviewed commit \`${shortSha}\`: ${existingReview.url}`,
 			summary,
-			result: {
-				reviewUrl: existingReview.url,
-				headSha: pullRequest.head.sha,
-				event: existingReview.state,
-				findings: 0,
-				duplicate: true,
-			},
-		};
+			details,
+		);
 	}
 
 	const reactionPromise: Promise<number | null> = request.auto
@@ -581,6 +559,13 @@ function assertReviewBriefSucceeded(
 	assertBriefCompleted(briefResult, "Pi could not finish this review.");
 }
 
+function diffTooLargeOutcome(request: ReviewJobRequest): JobOutcome {
+	if (request.auto) {
+		return skippedOutcome("The pull request diff is too large for an automatic review.");
+	}
+	throw new PermanentJobError("The pull request diff is too large to review.");
+}
+
 async function executeReview(
 	context: CodingJobContext,
 	request: ReviewJobRequest,
@@ -597,32 +582,29 @@ async function executeReview(
 ): Promise<JobOutcome> {
 	const brief = context.brief;
 	const { owner, name: repo } = context.repoInfo;
+	const pr = {
+		prNumber: pullRequest.number,
+		baseRef: pullRequest.base.ref,
+		baseSha: pullRequest.base.sha,
+		headRef: pullRequest.head.ref,
+		headSha: pullRequest.head.sha,
+		title: pullRequest.title,
+		body: pullRequest.body ?? "",
+		author: pullRequest.user?.login ?? "unknown",
+		focus: request.focus,
+		inlineContext: request.trigger.reviewComment,
+	};
 	let preparation: ReviewPreparation;
 	let changedFiles: ChangedFile[];
 	let gitToken: string;
 
-	if (brief.prepareReview) {
+	if (prefetched.mode === "prepare") {
 		[preparation, gitToken] = await Promise.all([
-			brief.prepareReview({
-				prNumber: pullRequest.number,
-				baseRef: pullRequest.base.ref,
-				baseSha: pullRequest.base.sha,
-				headRef: pullRequest.head.ref,
-				headSha: pullRequest.head.sha,
-				title: pullRequest.title,
-				body: pullRequest.body ?? "",
-				author: pullRequest.user?.login ?? "unknown",
-				focus: request.focus,
-				inlineContext: request.trigger.reviewComment,
-				maxFiles: MAX_FILES,
-			}),
+			prefetched.prepareReview({ ...pr, maxFiles: MAX_FILES }),
 			unwrapSettled(prefetched.gitToken),
 		]);
 		if (preparation.status === "diff_too_large") {
-			if (request.auto) {
-				return skippedOutcome("The pull request diff is too large for an automatic review.");
-			}
-			throw new PermanentJobError("The pull request diff is too large to review.");
+			return diffTooLargeOutcome(request);
 		}
 		changedFiles = preparation.changedFiles
 			? preparation.changedFiles.slice(0, MAX_FILES)
@@ -636,15 +618,7 @@ async function executeReview(
 	} else {
 		preparation = { status: "ready", diffTruncated: false };
 		[changedFiles, gitToken] = await Promise.all([
-			prefetched.changedFiles
-				? unwrapSettled(prefetched.changedFiles)
-				: fetchChangedFiles(
-						context.octokit,
-						owner,
-						repo,
-						pullRequest.number,
-						pullRequest.changed_files,
-					),
+			unwrapSettled(prefetched.changedFiles),
 			unwrapSettled(prefetched.gitToken),
 		]);
 	}
@@ -666,16 +640,7 @@ async function executeReview(
 		attempt: context.job.attempts,
 		remoteUrl: brief.remoteUrl,
 		gitToken,
-		prNumber: pullRequest.number,
-		baseRef: pullRequest.base.ref,
-		baseSha: pullRequest.base.sha,
-		headRef: pullRequest.head.ref,
-		headSha: pullRequest.head.sha,
-		title: pullRequest.title,
-		body: pullRequest.body ?? "",
-		author: pullRequest.user?.login ?? "unknown",
-		focus: request.focus,
-		inlineContext: request.trigger.reviewComment,
+		...pr,
 		changedFiles,
 		maxFindings: context.config.review.maxFindings,
 		maxTurns: budget,
@@ -686,12 +651,7 @@ async function executeReview(
 		prompt: buildReviewPrompt({
 			context,
 			request,
-			prNumber: pullRequest.number,
-			title: pullRequest.title,
-			body: pullRequest.body ?? "",
-			author: pullRequest.user?.login ?? "unknown",
-			baseRef: pullRequest.base.ref,
-			headSha: pullRequest.head.sha,
+			...pr,
 			changedFiles,
 			diffSummary,
 			diffTruncated: preparation.diffTruncated,
@@ -704,14 +664,8 @@ async function executeReview(
 	// restarted Durable Object.
 	const result: ReviewBriefResult = await brief.runReviewBrief(reviewBrief, context.signal);
 
-	if (result.cacheMetrics && brief.recordCacheMetrics) {
-		await brief.recordCacheMetrics(result.cacheMetrics).catch(() => undefined);
-	}
 	if (result.diffTooLarge) {
-		if (request.auto) {
-			return skippedOutcome("The pull request diff is too large for an automatic review.");
-		}
-		throw new PermanentJobError("The pull request diff is too large to review.");
+		return diffTooLargeOutcome(request);
 	}
 	assertReviewBriefSucceeded(result, changedFiles.length, budget);
 	if (!result.review) {
@@ -812,12 +766,6 @@ async function finalizeReview(
 		context.logger.warn("Inline review comments were rejected; retrying as a single review body", {
 			error,
 		});
-		const fallbackBody = buildReviewBody(
-			parsed.summary,
-			normalized.inline,
-			normalized.demoted,
-			pullRequest.head.sha,
-		);
 		const fallbackSections = normalized.inline.map((finding) => {
 			return `#### \`${finding.path}:${finding.line}\` (${severityLabel(finding.severity)})\n\n${finding.body}`;
 		});
@@ -826,7 +774,7 @@ async function finalizeReview(
 			repo,
 			pull_number: pullRequest.number,
 			commit_id: pullRequest.head.sha,
-			body: `${fallbackBody}\n\n### Inline findings\n\n${fallbackSections.join("\n\n")}` ,
+			body: `${body}\n\n### Inline findings\n\n${fallbackSections.join("\n\n")}`,
 			event,
 			comments: [],
 		});
@@ -838,26 +786,19 @@ async function finalizeReview(
 	});
 
 	const summary = `Reviewed pull request #${pullRequest.number}: ${normalized.inline.length} inline finding${normalized.inline.length === 1 ? "" : "s"}, ${normalized.demoted.length} not posted inline.`;
-	await context.setCheckpoint({
+	const result = {
 		reviewUrl,
 		headSha: pullRequest.head.sha,
-		summary,
 		event,
 		findings: normalized.inline.length,
 		demoted: normalized.demoted.length,
 		pullNumber: pullRequest.number,
-	});
+	};
+	await context.setCheckpoint({ ...result, summary });
 
 	return {
 		comment: request.auto ? null : `PiG posted a review: ${reviewUrl}`,
 		summary,
-		result: {
-			reviewUrl,
-			headSha: pullRequest.head.sha,
-			event,
-			findings: normalized.inline.length,
-			demoted: normalized.demoted.length,
-			pullNumber: pullRequest.number,
-		},
+		result,
 	};
 }

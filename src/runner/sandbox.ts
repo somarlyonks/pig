@@ -201,6 +201,15 @@ export class AppleContainerSandboxProvider implements BriefSandboxProvider {
 		this.bin = config.containerBin ?? DEFAULT_CONTAINER_BIN;
 	}
 
+	private async destroyContainer(id: string): Promise<void> {
+		await execFileAsync(this.bin, ["stop", "--time", "5", id], {
+			timeout: 15_000,
+		}).catch(() => undefined);
+		await execFileAsync(this.bin, ["delete", "--force", id], {
+			timeout: 15_000,
+		}).catch(() => undefined);
+	}
+
 	async reapOrphans(): Promise<number> {
 		let stdout = "";
 		try {
@@ -228,12 +237,7 @@ export class AppleContainerSandboxProvider implements BriefSandboxProvider {
 						nextIndex += 1;
 						const id = orphanIds[index];
 						if (id === undefined) return;
-						await execFileAsync(this.bin, ["stop", "--time", "5", id], {
-							timeout: 15_000,
-						}).catch(() => undefined);
-						await execFileAsync(this.bin, ["delete", "--force", id], {
-							timeout: 15_000,
-						}).catch(() => undefined);
+						await this.destroyContainer(id);
 					}
 				}),
 			);
@@ -261,12 +265,7 @@ export class AppleContainerSandboxProvider implements BriefSandboxProvider {
 		} catch (error) {
 			// A cancelled or timed-out `container run -d` can leave a booted VM behind;
 			// best-effort destroy it before rethrowing so it cannot leak until TTL.
-			await execFileAsync(this.bin, ["stop", "--time", "5", containerName], {
-				timeout: 15_000,
-			}).catch(() => undefined);
-			await execFileAsync(this.bin, ["delete", "--force", containerName], {
-				timeout: 15_000,
-			}).catch(() => undefined);
+			await this.destroyContainer(containerName);
 			const detail =
 				error instanceof Error
 					? `${error.message}${"stderr" in error && typeof error.stderr === "string" && error.stderr.trim() ? `: ${error.stderr.trim()}` : ""}`
@@ -289,12 +288,7 @@ export class AppleContainerSandboxProvider implements BriefSandboxProvider {
 		const stopContainer = async (): Promise<void> => {
 			if (closed) return;
 			closed = true;
-			await execFileAsync(bin, ["stop", "--time", "5", containerName], {
-				timeout: 15_000,
-			}).catch(() => undefined);
-			await execFileAsync(bin, ["delete", "--force", containerName], {
-				timeout: 15_000,
-			}).catch(() => undefined);
+			await this.destroyContainer(containerName);
 			logger.debug("Destroyed per-brief microVM sandbox", {
 				briefId: options.briefId,
 				sandbox: containerName,

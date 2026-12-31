@@ -3,7 +3,7 @@ import { assertBriefCompleted, briefIdFor } from "../brief.ts";
 import { branchSlug } from "../../git-text.ts";
 import type { CodingJobContext, JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
-import type { JobSource, WorkJobRequest, WorkTarget } from "../types.ts";
+import type { WorkJobRequest, WorkTarget } from "../types.ts";
 import { asRecord } from "../../json.ts";
 import { errorMessage } from "../../error-text.ts";
 
@@ -139,13 +139,19 @@ function truncateText(text: string | null | undefined, limit: number): string {
 	return trimmed.length > limit ? `${trimmed.slice(0, limit - 1)}…` : trimmed;
 }
 
-function formatComments(
-	comments: { user: string; body: string | null }[],
+function formatConversation(
+	context: CodingJobContext,
+	comments: { id: number; user?: { login?: string | null } | null; body?: string | null }[],
 	limit: number,
 ): string {
+	const botLogin = `${context.appSlug}[bot]`.toLowerCase();
 	return comments
+		.filter((comment) => {
+			const login = comment.user?.login?.toLowerCase() ?? "";
+			return login !== botLogin && comment.id !== context.request.trigger.commentId;
+		})
 		.slice(-limit)
-		.map((comment) => `@${comment.user}: ${truncateText(comment.body, 1200)}`)
+		.map((comment) => `@${comment.user?.login ?? "unknown"}: ${truncateText(comment.body ?? "", 1200)}`)
 		.join("\n\n");
 }
 
@@ -274,16 +280,7 @@ async function fetchIssueContext(
 		throw commentsResult.reason;
 	}
 	const comments = commentsResult.value.data;
-	const botLogin = `${context.appSlug}[bot]`.toLowerCase();
-	const conversation = formatComments(
-		comments
-			.filter((comment) => {
-				const login = comment.user?.login?.toLowerCase() ?? "";
-				return login !== botLogin && comment.id !== context.request.trigger.commentId;
-			})
-			.map((comment) => ({ user: comment.user?.login ?? "unknown", body: comment.body ?? "" })),
-		10,
-	);
+	const conversation = formatConversation(context, comments, 10);
 
 	return {
 		sourceType: "issue",
@@ -345,16 +342,7 @@ async function fetchPullRequestContext(
 		}),
 	]);
 
-	const botLogin = `${context.appSlug}[bot]`.toLowerCase();
-	const conversation = formatComments(
-		comments
-			.filter((comment) => {
-				const login = comment.user?.login?.toLowerCase() ?? "";
-				return login !== botLogin && comment.id !== context.request.trigger.commentId;
-			})
-			.map((comment) => ({ user: comment.user?.login ?? "unknown", body: comment.body ?? "" })),
-		8,
-	);
+	const conversation = formatConversation(context, comments, 8);
 	const reviewThread = [
 		...reviews.slice(-5).map((review) => {
 			const body = truncateText(review.body, 800);
@@ -546,7 +534,6 @@ function workBranch(
 
 async function finalizePushedWork(
 	context: CodingJobContext,
-	request: WorkJobRequest,
 	checkpoint: WorkCheckpoint,
 ): Promise<JobOutcome> {
 	const commitSha = checkpoint.commitSha;
@@ -595,7 +582,6 @@ async function finalizePushedWork(
 	}
 
 	const title = checkpoint.title?.trim() || `PiG changes for #${anchorNumber}`;
-	const body = checkpoint.body?.trim() || `Resolves #${anchorNumber}.`;
 	const published = await publishWorkPullRequest({
 		context,
 		target: checkpoint.target,
@@ -604,7 +590,7 @@ async function finalizePushedWork(
 		baseRef: checkpoint.prBase ?? context.repoInfo.defaultBranch,
 		draft: checkpoint.target === "patch",
 		title,
-		body,
+		body: checkpoint.body ?? "",
 		revertedWorkflows,
 	});
 	const finalSummary = checkpoint.summary || `Opened ${published.prUrl}.`;
@@ -640,7 +626,7 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 		);
 	}
 	if (checkpoint?.status === "pushed") {
-		return finalizePushedWork(context, request, checkpoint);
+		return finalizePushedWork(context, checkpoint);
 	}
 
 	const target = request.target;
@@ -714,10 +700,6 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 	// Cancellation is the transport's job: `runWorkBrief` cancels the brief when
 	// this signal aborts, and `abortPhase` covers a restarted Durable Object.
 	const briefResult: WorkBriefResult = await brief.runWorkBrief(workBrief, context.signal);
-
-	if (briefResult.cacheMetrics && brief.recordCacheMetrics) {
-		await brief.recordCacheMetrics(briefResult.cacheMetrics).catch(() => undefined);
-	}
 	assertBriefCompleted(briefResult, "Pi could not finish this work request.");
 
 	const result = briefResult.workResult;
@@ -778,7 +760,7 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 		revertedWorkflows: briefResult.revertedWorkflows,
 	};
 	await context.setCheckpoint(pushed);
-	return finalizePushedWork(context, request, pushed);
+	return finalizePushedWork(context, pushed);
 }
 
 /**
@@ -788,7 +770,7 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 async function assertPullRequestStillAtHead(
 	context: CodingJobContext,
 	pullNumber: number,
-	acceptedHead: string | null,
+	acceptedHead: string,
 	originalHead?: string,
 ): Promise<void> {
 	context.signal.throwIfAborted();
@@ -800,7 +782,6 @@ async function assertPullRequestStillAtHead(
 	if (data.state !== "open" || data.merged) {
 		throw new PermanentJobError("This pull request was closed or merged while PiG was working.");
 	}
-	if (acceptedHead === null) return;
 	const allowed = new Set([acceptedHead, ...(originalHead ? [originalHead] : [])]);
 	if (!allowed.has(data.head.sha)) {
 		throw new TransientJobError(

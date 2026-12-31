@@ -16,9 +16,10 @@ import {
 	type RunnerCallRecord,
 } from "../durable/outbound-runner.ts";
 import { cloudflareConfig } from "./config.ts";
-import { AlarmScheduler, RECOVERY_ALARM_MS, openDoModels, openDoStorage } from "./do-host.ts";
+import { AlarmScheduler, RECOVERY_ALARM_MS, openDoStorage } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
-import { createConsoleLogger } from "./logger.ts";
+import { createConsoleLogger } from "../logger.ts";
+import { openDoModels } from "./models.ts";
 import { handleRunnerComplete } from "./runner-complete.ts";
 import { errorMessage } from "../error-text.ts";
 
@@ -60,20 +61,15 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		void ctx.blockConcurrencyWhile(() => this.#initialize());
 	}
 
-	async #initialize(): Promise<void> {
-		const logger = createConsoleLogger("info");
-		const config = cloudflareConfig(this.env);
-		const clients = createGitHubClients(config, logger);
-		const models = openDoModels(this.env);
-		// The runner opens the connection to this Worker; the presence of its token
-		// is the only switch between full mode and orchestration-only mode.
-		const runnerToken = this.env.PIG_RUNNER_TOKEN?.trim();
+	#createRunnerBridge(): RunnerBridge {
 		// Pending calls live in the Harness storage, not in this instance's
 		// memory: a replacement instance has to know which calls were already handed out.
 		// Short-lived GitHub installation tokens stay in memory only and are never
 		// persisted at rest in Durable Object SQLite.
 		const ephemeralSecrets = new Map<string, { gitToken?: string; token?: string }>();
-		const bridge = new RunnerBridge({
+		const cloneCalls = (calls: Record<string, RunnerCallRecord> | undefined) =>
+			JSON.parse(JSON.stringify(calls ?? {})) as Record<string, RunnerCallRecord>;
+		return new RunnerBridge({
 			now: () => Date.now(),
 			persist: async (call: RunnerCall) => {
 				const persistedArgs = JSON.parse(JSON.stringify(call.args ?? {})) as Record<
@@ -95,10 +91,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				const harness = this.#requireRuntime().harness;
 				await harness.commit(async (tx) => {
 					const doc = await tx.doc(RunnerCallQueueDoc);
-					const current = JSON.parse(JSON.stringify(doc.calls ?? {})) as Record<
-						string,
-						RunnerCallRecord
-					>;
+					const current = cloneCalls(doc.calls);
 					current[call.id] = {
 						callId: call.id,
 						operation: call.operation,
@@ -116,10 +109,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				await harness.commit(async (tx) => {
 					const doc = await tx.doc(RunnerCallQueueDoc);
 					if (!(callId in doc.calls)) return undefined;
-					const next = JSON.parse(JSON.stringify(doc.calls ?? {})) as Record<
-						string,
-						RunnerCallRecord
-					>;
+					const next = cloneCalls(doc.calls);
 					delete next[callId];
 					doc.calls = next;
 					return undefined;
@@ -131,10 +121,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 					const doc = await tx.doc(RunnerCallQueueDoc);
 					const call = takeNextCallForDispatch(doc);
 					if (!call) return null;
-					const next = JSON.parse(JSON.stringify(doc.calls ?? {})) as Record<
-						string,
-						RunnerCallRecord
-					>;
+					const next = cloneCalls(doc.calls);
 					const existing = next[call.id];
 					if (!existing) return null;
 					next[call.id] = {
@@ -157,8 +144,19 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				void this.#dispatchPendingToWebSocket();
 			},
 		});
-		const runner = runnerToken ? new OutboundRunnerClient(bridge) : null;
-		this.#runnerBridge = runnerToken ? bridge : null;
+	}
+
+	async #initialize(): Promise<void> {
+		const logger = createConsoleLogger("info");
+		const config = cloudflareConfig(this.env);
+		const clients = createGitHubClients(config, logger);
+		const models = openDoModels(this.env);
+		// The runner opens the connection to this Worker; the presence of its token
+		// is the only switch between full mode and orchestration-only mode.
+		const runnerToken = this.env.PIG_RUNNER_TOKEN?.trim();
+		const bridge = runnerToken ? this.#createRunnerBridge() : null;
+		const runner = bridge ? new OutboundRunnerClient(bridge) : null;
+		this.#runnerBridge = bridge;
 		const storage = await openDoStorage(this.ctx, config.tablePrefix);
 		const runtime = await createCloudflareRuntime({
 			storage,

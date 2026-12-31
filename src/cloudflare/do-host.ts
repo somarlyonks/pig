@@ -3,14 +3,6 @@ import type { Storage, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import type { IlinkMediaStore } from "../ilink/http.ts";
 
-export {
-	CLOUDFLARE_DIRECT_PROVIDERS,
-	openDoModels,
-	seedProviderEnv,
-	type CloudflareProviderFactory,
-	type OpenDoModelsOptions,
-} from "./models.ts";
-
 export function r2MediaStore(bucket: R2Bucket): IlinkMediaStore {
 	return {
 		async put(key, data, contentType) {

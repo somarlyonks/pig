@@ -1,6 +1,7 @@
 import { readBoundedRequestBody } from "../bounded-body.ts";
 import { parseModelGateway } from "../durable/model-gateway.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
+import { constantTimeEquals } from "../webcrypto-auth.ts";
 
 const MAX_MODEL_PROXY_BODY_BYTES = 20 * 1024 * 1024;
 
@@ -37,21 +38,6 @@ const HOP_BY_HOP_HEADERS = new Set([
 	"content-length",
 ]);
 
-async function constantTimeEquals(provided: string, expected: string): Promise<boolean> {
-	const encoder = new TextEncoder();
-	const [aBuf, bBuf] = await Promise.all([
-		crypto.subtle.digest("SHA-256", encoder.encode(provided)),
-		crypto.subtle.digest("SHA-256", encoder.encode(expected)),
-	]);
-	const a = new Uint8Array(aBuf);
-	const b = new Uint8Array(bBuf);
-	let diff = 0;
-	for (let index = 0; index < a.length; index += 1) {
-		diff |= a[index]! ^ b[index]!;
-	}
-	return diff === 0;
-}
-
 /**
  * Different pi-ai API clients transmit the provider key in different headers
  * (`Authorization: Bearer`, `x-api-key`, or `x-goog-api-key`). Accept the
@@ -71,80 +57,82 @@ function extractRunnerToken(request: Request): string | null {
 	return null;
 }
 
-function resolveUpstreamTarget(provider: string, env: ModelProxyEnv): UpstreamTarget | null {
-	switch (provider) {
-		case "gateway": {
-			try {
-				const gateway = parseModelGateway(env.PIG_MODEL_GATEWAY);
-				if (!gateway) return null;
-				return {
-					baseUrl: gateway.baseUrl.replace(/\/+$/, ""),
-					authHeaderName: "authorization",
-					authHeaderValue: `Bearer ${gateway.apiKey}`,
-				};
-			} catch {
-				return null;
-			}
-		}
-		case "openai": {
-			const apiKey = env.OPENAI_API_KEY?.trim();
-			if (!apiKey) return null;
-			return {
-				baseUrl: "https://api.openai.com/v1",
-				authHeaderName: "authorization",
-				authHeaderValue: `Bearer ${apiKey}`,
-			};
-		}
-		case "anthropic": {
-			const apiKey = env.ANTHROPIC_API_KEY?.trim();
-			if (!apiKey) return null;
-			return {
-				baseUrl: "https://api.anthropic.com",
-				authHeaderName: "x-api-key",
-				authHeaderValue: apiKey,
-			};
-		}
-		case "deepseek": {
-			const apiKey = env.DEEPSEEK_API_KEY?.trim();
-			if (!apiKey) return null;
-			return {
-				baseUrl: "https://api.deepseek.com",
-				authHeaderName: "authorization",
-				authHeaderValue: `Bearer ${apiKey}`,
-			};
-		}
-		case "google": {
-			const apiKey = env.GEMINI_API_KEY?.trim();
-			if (!apiKey) return null;
-			return {
-				baseUrl: "https://generativelanguage.googleapis.com",
-				authHeaderName: "x-goog-api-key",
-				authHeaderValue: apiKey,
-			};
-		}
-		case "openrouter": {
-			const apiKey = env.OPENROUTER_API_KEY?.trim();
-			if (!apiKey) return null;
-			return {
-				baseUrl: "https://openrouter.ai/api/v1",
-				authHeaderName: "authorization",
-				authHeaderValue: `Bearer ${apiKey}`,
-			};
-		}
-		default:
-			return null;
-	}
+interface StaticProviderTarget {
+	envKey:
+		| "OPENAI_API_KEY"
+		| "ANTHROPIC_API_KEY"
+		| "DEEPSEEK_API_KEY"
+		| "GEMINI_API_KEY"
+		| "OPENROUTER_API_KEY";
+	baseUrl: string;
+	authHeaderName: string;
+	bearer?: boolean;
 }
 
-function isSafeSubpath(subpath: string): boolean {
-	if (!subpath || subpath.includes("\\") || subpath.includes("\0")) return false;
-	const decoded = (() => {
+const PROVIDER_TARGETS: Record<string, StaticProviderTarget> = {
+	openai: {
+		envKey: "OPENAI_API_KEY",
+		baseUrl: "https://api.openai.com/v1",
+		authHeaderName: "authorization",
+		bearer: true,
+	},
+	anthropic: {
+		envKey: "ANTHROPIC_API_KEY",
+		baseUrl: "https://api.anthropic.com",
+		authHeaderName: "x-api-key",
+	},
+	deepseek: {
+		envKey: "DEEPSEEK_API_KEY",
+		baseUrl: "https://api.deepseek.com",
+		authHeaderName: "authorization",
+		bearer: true,
+	},
+	google: {
+		envKey: "GEMINI_API_KEY",
+		baseUrl: "https://generativelanguage.googleapis.com",
+		authHeaderName: "x-goog-api-key",
+	},
+	openrouter: {
+		envKey: "OPENROUTER_API_KEY",
+		baseUrl: "https://openrouter.ai/api/v1",
+		authHeaderName: "authorization",
+		bearer: true,
+	},
+};
+
+function resolveUpstreamTarget(provider: string, env: ModelProxyEnv): UpstreamTarget | null {
+	if (provider === "gateway") {
 		try {
-			return decodeURIComponent(subpath);
+			const gateway = parseModelGateway(env.PIG_MODEL_GATEWAY);
+			if (!gateway) return null;
+			return {
+				baseUrl: gateway.baseUrl.replace(/\/+$/, ""),
+				authHeaderName: "authorization",
+				authHeaderValue: `Bearer ${gateway.apiKey}`,
+			};
 		} catch {
 			return null;
 		}
-	})();
+	}
+	if (!Object.hasOwn(PROVIDER_TARGETS, provider)) return null;
+	const target = PROVIDER_TARGETS[provider]!;
+	const apiKey = env[target.envKey]?.trim();
+	if (!apiKey) return null;
+	return {
+		baseUrl: target.baseUrl,
+		authHeaderName: target.authHeaderName,
+		authHeaderValue: target.bearer ? `Bearer ${apiKey}` : apiKey,
+	};
+}
+
+function isSafeSubpath(subpath: string): boolean {
+	if (!subpath) return false;
+	let decoded: string;
+	try {
+		decoded = decodeURIComponent(subpath);
+	} catch {
+		return false;
+	}
 	if (!decoded || decoded.includes("\\") || decoded.includes("\0")) return false;
 	const normalized = decoded.endsWith("/") && decoded.length > 1 ? decoded.slice(0, -1) : decoded;
 	const segments = normalized.split("/");

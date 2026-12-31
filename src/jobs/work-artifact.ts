@@ -4,8 +4,13 @@ import {
 	parseWorkRecord,
 	type WorkResult,
 } from "../agent/contract.ts";
-import type { WorkBriefRequest, WorkBriefResult } from "../durable/runner-brief.ts";
+import {
+	workBriefResult,
+	type WorkBriefRequest,
+	type WorkBriefResult,
+} from "../durable/runner-brief.ts";
 import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
+import { errorMessage } from "../error-text.ts";
 import { sanitizeCommitMessage } from "../git-text.ts";
 
 /**
@@ -50,7 +55,11 @@ export async function collectWorkResult(options: {
 	cacheMetrics?: PromptCacheMetrics;
 }): Promise<WorkBriefResult> {
 	const { workspace, brief, baseSha, finalText } = options;
-	const metrics = options.cacheMetrics ? { cacheMetrics: options.cacheMetrics } : {};
+	const base: WorkBriefResult = {
+		...workBriefResult(brief.briefId, baseSha),
+		finalText,
+		...(options.cacheMetrics ? { cacheMetrics: options.cacheMetrics } : {}),
+	};
 
 	const workResult: WorkResult | null =
 		parseWorkContent(await workspace.readTextFile(".pig/result.json")) ??
@@ -60,19 +69,10 @@ export async function collectWorkResult(options: {
 	// touched files. Publishing that would push a commit no checkpoint describes.
 	if (!workResult && finalText.trim() === "") {
 		return {
-			kind: "work",
-			briefId: brief.briefId,
+			...base,
 			status: "failed",
 			error: "Pi finished without producing a result.",
 			retryable: true,
-			baseSha,
-			finalText,
-			workResult: null,
-			changedPaths: [],
-			revertedWorkflows: [],
-			commitSha: null,
-			pushed: false,
-			...metrics,
 		};
 	}
 
@@ -91,19 +91,12 @@ export async function collectWorkResult(options: {
 	}
 
 	const finish = (commitSha: string | null, pushed: boolean): WorkBriefResult => ({
-		kind: "work",
-		briefId: brief.briefId,
-		status: "done",
-		error: null,
-		retryable: false,
-		baseSha,
-		finalText,
+		...base,
 		workResult,
 		changedPaths: commitSha ? changedPaths : [],
 		revertedWorkflows,
 		commitSha,
 		pushed,
-		...metrics,
 	});
 
 	if (changedPaths.length === 0) {
@@ -125,24 +118,19 @@ export async function collectWorkResult(options: {
 			force: brief.target !== "head",
 		});
 	} catch (pushError) {
-		const message = pushError instanceof Error ? pushError.message : String(pushError);
+		const message = errorMessage(pushError);
 		const staleHead = brief.target === "head" && isNonFastForwardPushError(message);
 		return {
-			kind: "work",
-			briefId: brief.briefId,
+			...base,
 			status: "failed",
 			error: staleHead
 				? "The pull request branch changed while PiG was working; retrying from the new head."
 				: message,
 			retryable: true,
-			baseSha,
-			finalText,
 			workResult,
 			changedPaths,
 			revertedWorkflows,
 			commitSha,
-			pushed: false,
-			...metrics,
 		};
 	}
 	return finish(commitSha, true);

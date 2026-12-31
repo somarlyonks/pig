@@ -215,39 +215,21 @@ function modelLabel(model: Model<Api>): string {
 
 function findModel(
 	models: Models,
-	request: ModelRequest,
+	spec: string,
 	available: readonly Model<Api>[],
 ): Model<Api> | null {
-	if (request.spec === null) {
-		return null;
-	}
-	const { provider, modelId } = splitProvider(models, request.spec);
-	const matches = (model: Model<Api>): boolean =>
+	const { provider, modelId } = splitProvider(models, spec);
+	const needle = modelId.toLowerCase();
+	const matchesProvider = (model: Model<Api>): boolean =>
 		provider === null || model.provider === provider;
-	const exact = available.find(
-		(model) => matches(model) && model.id.toLowerCase() === modelId.toLowerCase(),
-	);
-	if (exact) return exact;
-	const fuzzy = available.find(
-		(model) =>
-			matches(model) &&
-			(model.id.toLowerCase().includes(modelId.toLowerCase()) ||
-				model.name.toLowerCase().includes(modelId.toLowerCase())),
-	);
-	if (fuzzy) return fuzzy;
-	const all = models.getModels();
-	return (
-		all.find(
-			(model) => matches(model) && model.id.toLowerCase() === modelId.toLowerCase(),
-		) ??
-		all.find(
+	const matchIn = (pool: readonly Model<Api>[]): Model<Api> | undefined =>
+		pool.find((model) => matchesProvider(model) && model.id.toLowerCase() === needle) ??
+		pool.find(
 			(model) =>
-				matches(model) &&
-				(model.id.toLowerCase().includes(modelId.toLowerCase()) ||
-					model.name.toLowerCase().includes(modelId.toLowerCase())),
-		) ??
-		null
-	);
+				matchesProvider(model) &&
+				(model.id.toLowerCase().includes(needle) || model.name.toLowerCase().includes(needle)),
+		);
+	return matchIn(available) ?? matchIn(models.getModels()) ?? null;
 }
 
 function availableSummary(available: readonly Model<Api>[]): string {
@@ -330,32 +312,22 @@ export async function resolveModel(
 	const generationBefore = state.generation;
 	const available = (await models.getAvailable()) as readonly Model<Api>[];
 
-	let resolved: ResolvedModel;
-	if (request.spec === null) {
-		const fallback = available[0];
-		if (!fallback) {
-			const unbundled = unbundledProviderMessage(target, null, available);
-			throw new ModelResolutionError(unbundled ?? availableSummary(available));
-		}
-		resolved = {
-			ref: { provider: fallback.provider, modelId: fallback.id },
-			model: fallback,
-			thinking: request.thinking as ModelThinkingLevel | null,
-		};
-	} else {
-		const model = findModel(models, request, available);
-		if (!model) {
-			const unbundled = unbundledProviderMessage(target, request.spec, available);
-			throw new ModelResolutionError(
-				unbundled ?? `Could not find model "${request.spec}". ${availableSummary(available)}`,
-			);
-		}
-		resolved = {
-			ref: { provider: model.provider, modelId: model.id },
-			model,
-			thinking: request.thinking as ModelThinkingLevel | null,
-		};
+	const model =
+		request.spec === null ? available[0] : findModel(models, request.spec, available);
+	if (!model) {
+		const unbundled = unbundledProviderMessage(target, request.spec, available);
+		throw new ModelResolutionError(
+			unbundled ??
+				(request.spec === null
+					? availableSummary(available)
+					: `Could not find model "${request.spec}". ${availableSummary(available)}`),
+		);
 	}
+	const resolved: ResolvedModel = {
+		ref: { provider: model.provider, modelId: model.id },
+		model,
+		thinking: request.thinking as ModelThinkingLevel | null,
+	};
 
 	if (useCache && state.generation === generationBefore) {
 		state.providersSnapshot = readProvidersSnapshot(target);

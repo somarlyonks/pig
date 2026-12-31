@@ -1,10 +1,11 @@
 import type { RunnerBriefRequest } from "../durable/runner-brief.ts";
+import { asRecord } from "../json.ts";
 import type { Logger } from "../logger.ts";
+import { sleep as sleepAbortable } from "../sleep.ts";
 import {
 	RunnerBriefRuntime,
 	type RunnerBriefExecutorHandle,
 } from "./brief-runtime.ts";
-import { RunnerError } from "./errors.ts";
 
 export interface RunnerSocket {
 	readonly readyState: number;
@@ -109,22 +110,6 @@ function defaultConnectWebSocket(url: string, headers: Record<string, string>): 
 	return new WebSocket(url, { headers }) as unknown as RunnerSocket;
 }
 
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-	return new Promise((resolve) => {
-		if (signal.aborted) {
-			resolve();
-			return;
-		}
-		const timer = setTimeout(done, ms);
-		function done() {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", done);
-			resolve();
-		}
-		signal.addEventListener("abort", done, { once: true });
-	});
-}
-
 function describe(error: unknown): string {
 	if (error instanceof Error) return error.message;
 	if (typeof error === "object" && error !== null && "message" in error) {
@@ -149,12 +134,10 @@ function parseCallEnvelope(text: string, repo: string): RunnerCall | null {
 	} catch {
 		return null;
 	}
-	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-	const envelope = parsed as Record<string, unknown>;
-	if (envelope.type !== "call") return null;
-	const raw = envelope.call;
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-	const record = raw as Record<string, unknown>;
+	const envelope = asRecord(parsed);
+	if (envelope?.type !== "call") return null;
+	const record = asRecord(envelope.call);
+	if (!record) return null;
 	const id = typeof record.id === "string" ? record.id : "";
 	const operation = typeof record.operation === "string" ? record.operation : "";
 	if (id === "" || operation === "") return null;
@@ -162,10 +145,7 @@ function parseCallEnvelope(text: string, repo: string): RunnerCall | null {
 		id,
 		repo,
 		operation,
-		args:
-			typeof record.args === "object" && record.args !== null && !Array.isArray(record.args)
-				? (record.args as Record<string, unknown>)
-				: {},
+		args: asRecord(record.args) ?? {},
 	};
 }
 
@@ -180,10 +160,10 @@ async function executeCall(
 	if (call.operation === "cancel-brief") {
 		const runtime = await getBriefRuntime();
 		const briefId = typeof call.args.briefId === "string" ? call.args.briefId : "";
-		if (!briefId) throw new RunnerError(400, "briefId is required");
+		if (!briefId) throw new Error("briefId is required");
 		return runtime.cancelBrief(briefId);
 	}
-	throw new RunnerError(400, `Unsupported runner operation: ${call.operation}`);
+	throw new Error(`Unsupported runner operation: ${call.operation}`);
 }
 
 /**
@@ -272,7 +252,6 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 		let backoff = 1_000;
 		let supersededBackoff = SUPERSEDED_BACKOFF_MS;
 		let openedAt = 0;
-		let execChain: Promise<void> = Promise.resolve();
 		const concurrentTasks = new Set<Promise<void>>();
 
 		while (!signal.aborted) {
@@ -359,30 +338,18 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 						}
 						const call = parseCallEnvelope(text, repo);
 						if (!call) return;
-						if (call.operation === "run-brief" || call.operation === "cancel-brief") {
-							const task = handleCall(call)
-								.catch((caught) => {
-									options.logger.error("Unexpected runner brief handler error", {
-										repo,
-										callId: call.id,
-										error: describe(caught),
-									});
-								})
-								.finally(() => {
-									concurrentTasks.delete(task);
-								});
-							concurrentTasks.add(task);
-							return;
-						}
-						execChain = execChain
-							.then(() => handleCall(call))
+						const task = handleCall(call)
 							.catch((caught) => {
 								options.logger.error("Unexpected runner call handler error", {
 									repo,
 									callId: call.id,
 									error: describe(caught),
 								});
+							})
+							.finally(() => {
+								concurrentTasks.delete(task);
 							});
+						concurrentTasks.add(task);
 					});
 
 					socket.addEventListener("error", (event) => {
@@ -425,7 +392,6 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 			backoff = Math.min(MAX_BACKOFF_MS, backoff * 2);
 		}
 
-		await execChain;
 		await Promise.allSettled([...concurrentTasks]);
 	}
 
@@ -439,13 +405,16 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 		closingOwnedRuntime = runtime.close().catch(() => undefined);
 		return closingOwnedRuntime;
 	};
+	const attached = new Map<string, { controller: AbortController; done: Promise<void> }>();
+	const settling = new Set<Promise<void>>();
+	// A per-repository socket loop stops when its own controller aborts, so the
+	// session aborts them all and closes the owned brief runtime when it ends.
 	const onSessionAbort = () => {
+		for (const entry of attached.values()) entry.controller.abort();
 		void closeOwnedBriefRuntime();
 	};
 	options.signal.addEventListener("abort", onSessionAbort, { once: true });
 
-	const attached = new Map<string, { controller: AbortController; done: Promise<void> }>();
-	const settling = new Set<Promise<void>>();
 	const attach = (repo: string): void => {
 		if (attached.has(repo)) return;
 		const controller = new AbortController();
@@ -472,15 +441,6 @@ export async function runRunnerSession(options: RunnerSessionOptions): Promise<v
 			});
 		attached.set(repo, entry);
 	};
-	// A per-repository socket loop stops when its own controller aborts, so the
-	// session has to abort them all when it ends.
-	options.signal.addEventListener(
-		"abort",
-		() => {
-			for (const entry of attached.values()) entry.controller.abort();
-		},
-		{ once: true },
-	);
 	const detach = (repo: string, reason: "list" | "shutdown"): void => {
 		const entry = attached.get(repo);
 		if (!entry) return;

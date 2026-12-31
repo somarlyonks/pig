@@ -12,21 +12,18 @@ import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
 import { r2MediaStore } from "./do-host.ts";
 import { handleRunner } from "./runner-complete.ts";
 import { createRunnerReposHandler } from "./runner-repos.ts";
-import { bearerEquals } from "./tokens.ts";
+import { bearerEquals } from "../webcrypto-auth.ts";
 import type { CloudflareEnv } from "./env.ts";
+import { json, requireRunnerBearer } from "./http.ts";
 import { IlinkDurableObject } from "./ilink-do.ts";
 import { handleRunnerModelProxy } from "./model-proxy.ts";
 import { RepoDurableObject } from "./repo-do.ts";
 import { handleWebhook } from "./webhook.ts";
 import { errorMessage } from "../error-text.ts";
 
-function json(body: unknown, status = 200): Response {
-	return Response.json(body, { status });
-}
-
-function isAdmin(request: Request, token: string | undefined): boolean {
-	if (!token) return false;
-	return bearerEquals(request.headers.get("authorization"), token);
+function requireAdmin(request: Request, token: string | undefined): Response | null {
+	if (token && bearerEquals(request.headers.get("authorization"), token)) return null;
+	return json({ error: "not found" }, token ? 401 : 404);
 }
 
 const handleRunnerRepos = createRunnerReposHandler();
@@ -42,11 +39,8 @@ function stubFor(env: CloudflareEnv, repo: string) {
 }
 
 async function handleRunnerConnect(request: Request, env: CloudflareEnv, url: URL): Promise<Response> {
-	const expected = env.PIG_RUNNER_TOKEN?.trim();
-	if (!expected) return json({ error: "no runner is configured" }, 404);
-	if (!bearerEquals(request.headers.get("authorization"), expected)) {
-		return json({ error: "unauthorized" }, 401);
-	}
+	const denied = requireRunnerBearer(request, env.PIG_RUNNER_TOKEN);
+	if (denied) return denied;
 	if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
 		return json({ error: "expected WebSocket upgrade" }, 426);
 	}
@@ -71,9 +65,8 @@ async function handleDispatch(request: Request, env: CloudflareEnv): Promise<Res
 }
 
 async function handleAdmin(request: Request, env: CloudflareEnv, url: URL): Promise<Response> {
-	if (!isAdmin(request, env.PIG_ADMIN_TOKEN)) {
-		return json({ error: "not found" }, env.PIG_ADMIN_TOKEN ? 401 : 404);
-	}
+	const denied = requireAdmin(request, env.PIG_ADMIN_TOKEN);
+	if (denied) return denied;
 	const repo = url.searchParams.get("repo");
 	if (!repo) {
 		return json(
@@ -127,9 +120,8 @@ const worker: ExportedHandler<CloudflareEnv> = {
 				)) as unknown as ReturnType<NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>>;
 			}
 			if (request.method === "GET" && url.pathname === "/api/capabilities") {
-				if (!isAdmin(request, env.PIG_ADMIN_TOKEN)) {
-					return json({ error: "not found" }, env.PIG_ADMIN_TOKEN ? 401 : 404);
-				}
+				const denied = requireAdmin(request, env.PIG_ADMIN_TOKEN);
+				if (denied) return denied;
 				return json({
 					worker: { name: "PiG", version: "cloudflare" },
 					capabilities: PIG_CAPABILITIES,
@@ -166,9 +158,8 @@ const worker: ExportedHandler<CloudflareEnv> = {
 				if (request.method !== "POST") {
 					return json({ error: "method not allowed" }, 405);
 				}
-				if (!isAdmin(request, env.PIG_ADMIN_TOKEN)) {
-					return json({ error: "not found" }, env.PIG_ADMIN_TOKEN ? 401 : 404);
-				}
+				const denied = requireAdmin(request, env.PIG_ADMIN_TOKEN);
+				if (denied) return denied;
 				return await handleDispatch(request, env);
 			}
 			if (url.pathname.startsWith(ILINK_ROUTE_PREFIX)) {

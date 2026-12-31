@@ -191,14 +191,6 @@ export class OutboundRunnerClient implements RunnerBriefTransport {
 		this.bridge = bridge;
 	}
 
-	private async call<T>(
-		operation: string,
-		args: Record<string, unknown>,
-		options?: { timeoutMs?: number; signal?: AbortSignal },
-	): Promise<T> {
-		return (await this.bridge.call(operation, args, options)) as T;
-	}
-
 	runBrief(brief: RunnerBriefRequest, signal?: AbortSignal): Promise<RunnerBriefResult> {
 		let cancelled = false;
 		const onAbort = () => {
@@ -210,19 +202,17 @@ export class OutboundRunnerClient implements RunnerBriefTransport {
 			if (signal.aborted) onAbort();
 			else signal.addEventListener("abort", onAbort, { once: true });
 		}
-		return this.call<RunnerBriefResult>(
-			"run-brief",
-			brief as unknown as Record<string, unknown>,
-			{
+		return (
+			this.bridge.call("run-brief", brief as unknown as Record<string, unknown>, {
 				timeoutMs: Math.max(brief.timeoutMs + 30_000, 60_000),
 				...(signal ? { signal } : {}),
-			},
+			}) as Promise<RunnerBriefResult>
 		).finally(() => {
 			if (signal) signal.removeEventListener("abort", onAbort);
 		});
 	}
 
 	cancelBrief(briefId: string): Promise<unknown> {
-		return this.call("cancel-brief", { briefId }, { timeoutMs: 15_000 });
+		return this.bridge.call("cancel-brief", { briefId }, { timeoutMs: 15_000 });
 	}
 }

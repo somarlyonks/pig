@@ -31,36 +31,29 @@ function taskInput(record: TaskRecord<unknown, unknown, unknown>): JobTaskInput 
 	return record.input as JobTaskInput;
 }
 
-function mapLiveStatus(status: string): JobSummaryStatus {
-	switch (status) {
-		case "pending":
-			return "queued";
+function statusFromRecord(record: TaskRecord<unknown, unknown, unknown>): JobSummaryStatus {
+	switch (record.state.status) {
+		case "terminal":
+			switch (record.state.outcome.status) {
+				case "completed":
+					return "succeeded";
+				case "aborted":
+					return "cancelled";
+				case "failed":
+				case "faulted":
+				case "orphaned":
+					return "failed";
+			}
 		case "running":
+		case "completing":
 			return "running";
 		case "waiting":
 			return "waiting";
 		case "sleeping":
 			return "sleeping";
-		case "completing":
-			return "running";
+		case "pending":
 		default:
 			return "queued";
-	}
-}
-
-function mapTerminalStatus(record: TaskRecord<unknown, unknown, unknown>): JobSummaryStatus {
-	if (record.state.status !== "terminal") {
-		return mapLiveStatus(record.state.status);
-	}
-	switch (record.state.outcome.status) {
-		case "completed":
-			return "succeeded";
-		case "aborted":
-			return "cancelled";
-		case "failed":
-		case "faulted":
-		case "orphaned":
-			return "failed";
 	}
 }
 
@@ -99,27 +92,17 @@ function toSummary(
 	doc: { summary: string | null; error: string | null; attempt: number; resolvedIntent?: unknown } | undefined,
 ): JobSummary {
 	const input = taskInput(record);
-	const status =
-		record.state.status === "terminal" || record.state.status === "completing"
-			? mapTerminalStatus(record)
-			: mapLiveStatus(record.state.status);
 	return {
 		id: String(record.id),
 		kind: resolvedJobKind(input, doc?.resolvedIntent),
 		origin: input.request.origin,
-		status,
+		status: statusFromRecord(record),
 		attempts: taskAttempt(record, doc?.attempt),
 		maxAttempts: input.maxAttempts,
 		createdAt: input.createdAt,
 		summary: doc?.summary ?? taskSummary(record),
 		error: doc?.error ?? taskError(record),
 	};
-}
-
-function statusFromRecord(record: TaskRecord<unknown, unknown, unknown>): JobSummaryStatus {
-	return record.state.status === "terminal" || record.state.status === "completing"
-		? mapTerminalStatus(record)
-		: mapLiveStatus(record.state.status);
 }
 
 /**
@@ -193,17 +176,9 @@ export async function listJobsForRepo(
 			jobs.push(jobIndexEntryToSummary(entry));
 			continue;
 		}
-		const live = liveRecords.get(entry.id);
-		if (live) {
-			jobs.push({
-				...jobIndexEntryToSummary(entry),
-				status: statusFromRecord(live),
-				attempts: taskAttempt(live, entry.attempts),
-			});
-			continue;
-		}
 		const taskId = Number(entry.id) as TaskId;
-		const record = await harness.getTask(taskId, BACKGROUND_CONTEXT);
+		const record =
+			liveRecords.get(entry.id) ?? (await harness.getTask(taskId, BACKGROUND_CONTEXT));
 		if (!record || record.kind !== taskName) {
 			jobs.push(jobIndexEntryToSummary(entry));
 			continue;

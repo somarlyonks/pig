@@ -54,7 +54,7 @@ const findSchema = {
 	additionalProperties: false,
 } as const;
 
-function textResult(text: string, isError = false) {
+export function textResult(text: string, isError = false) {
 	return {
 		output: [{ type: "text" as const, text }],
 		...(isError ? { isError: true } : {}),
@@ -99,6 +99,11 @@ const SINGLE_PATH_ENV_METHODS = new Set<PropertyKey>([
 const RESOLVING_PATH_ENV_METHODS = new Set<PropertyKey>(["absolutePath", "canonicalPath"]);
 
 function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv {
+	const denyIfOutside = async (candidate: unknown, fallback?: unknown) =>
+		typeof candidate === "string" && (await isPathInsideCheckout(cwd, candidate))
+			? null
+			: err(checkoutDeniedError(String(candidate ?? fallback ?? "")));
+
 	return new Proxy(env, {
 		get(target, property) {
 			const value: unknown = Reflect.get(target, property, target);
@@ -108,46 +113,31 @@ function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv 
 			const bound = value.bind(target) as (...args: unknown[]) => Promise<unknown>;
 
 			if (SINGLE_PATH_ENV_METHODS.has(property)) {
-				return async (targetPath: unknown, ...rest: unknown[]) => {
-					if (typeof targetPath !== "string" || !(await isPathInsideCheckout(cwd, targetPath))) {
-						return err(checkoutDeniedError(String(targetPath ?? "")));
-					}
-					return bound(targetPath, ...rest);
-				};
+				return async (targetPath: unknown, ...rest: unknown[]) =>
+					(await denyIfOutside(targetPath)) ?? bound(targetPath, ...rest);
 			}
 
 			if (RESOLVING_PATH_ENV_METHODS.has(property)) {
 				return async (targetPath: unknown, ...rest: unknown[]) => {
-					if (typeof targetPath !== "string" || !(await isPathInsideCheckout(cwd, targetPath))) {
-						return err(checkoutDeniedError(String(targetPath ?? "")));
-					}
+					const denied = await denyIfOutside(targetPath);
+					if (denied) return denied;
 					const result = (await bound(targetPath, ...rest)) as {
 						ok: boolean;
 						value?: unknown;
 					};
-					if (
-						result.ok &&
-						(typeof result.value !== "string" || !(await isPathInsideCheckout(cwd, result.value)))
-					) {
-						return err(checkoutDeniedError(String(result.value ?? targetPath)));
+					if (result.ok) {
+						const resolvedDenied = await denyIfOutside(result.value, targetPath);
+						if (resolvedDenied) return resolvedDenied;
 					}
 					return result;
 				};
 			}
 
 			if (property === "renameFile") {
-				return async (sourcePath: unknown, destinationPath: unknown, ...rest: unknown[]) => {
-					if (typeof sourcePath !== "string" || !(await isPathInsideCheckout(cwd, sourcePath))) {
-						return err(checkoutDeniedError(String(sourcePath ?? "")));
-					}
-					if (
-						typeof destinationPath !== "string" ||
-						!(await isPathInsideCheckout(cwd, destinationPath))
-					) {
-						return err(checkoutDeniedError(String(destinationPath ?? "")));
-					}
-					return bound(sourcePath, destinationPath, ...rest);
-				};
+				return async (sourcePath: unknown, destinationPath: unknown, ...rest: unknown[]) =>
+					(await denyIfOutside(sourcePath)) ??
+					(await denyIfOutside(destinationPath)) ??
+					bound(sourcePath, destinationPath, ...rest);
 			}
 
 			if (property === "watch") {
@@ -156,10 +146,8 @@ function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv 
 						return err(checkoutDeniedError(""));
 					}
 					for (const item of targets as readonly WatchTarget[]) {
-						const targetPath = item?.path;
-						if (typeof targetPath !== "string" || !(await isPathInsideCheckout(cwd, targetPath))) {
-							return err(checkoutDeniedError(String(targetPath ?? "")));
-						}
+						const denied = await denyIfOutside(item?.path);
+						if (denied) return denied;
 					}
 					return bound(targets, ...rest);
 				};
@@ -168,6 +156,31 @@ function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv 
 			return bound;
 		},
 	});
+}
+
+function proxyWithOverrides<T extends object>(
+	target: T,
+	overrides: Partial<Record<PropertyKey, unknown>>,
+): T {
+	return new Proxy(target, {
+		get(obj, property) {
+			if (Object.hasOwn(overrides, property)) return overrides[property];
+			const value: unknown = Reflect.get(obj, property, obj);
+			return typeof value === "function" ? value.bind(obj) : value;
+		},
+	});
+}
+
+function permissionDeniedError(error: unknown): FileError | null {
+	if (error instanceof FileError && error.code === "permission_denied") return error;
+	if (
+		error instanceof Error &&
+		error.cause instanceof FileError &&
+		error.cause.code === "permission_denied"
+	) {
+		return error.cause;
+	}
+	return null;
 }
 
 export function wrapCheckoutBoundedTool<T extends ToolRegistration>(tool: T): T {
@@ -191,28 +204,13 @@ export function wrapCheckoutBoundedTool<T extends ToolRegistration>(tool: T): T 
 					true,
 				);
 			}
-			const rawEnv = api.env;
-			const boundedEnv = rawEnv ? createCheckoutBoundedEnv(rawEnv, cwd) : rawEnv;
-			const wrappedApi = new Proxy(api, {
-				get(target, property) {
-					if (property === "env") return boundedEnv;
-					const value: unknown = Reflect.get(target, property, target);
-					return typeof value === "function" ? value.bind(target) : value;
-				},
-			});
+			const boundedEnv = api.env ? createCheckoutBoundedEnv(api.env, cwd) : api.env;
+			const wrappedApi = proxyWithOverrides(api, { env: boundedEnv });
 			try {
 				return await tool.execute(args as never, wrappedApi as never, context);
 			} catch (error) {
-				if (error instanceof FileError && error.code === "permission_denied") {
-					return textResult(error.message, true);
-				}
-				if (
-					error instanceof Error &&
-					error.cause instanceof FileError &&
-					error.cause.code === "permission_denied"
-				) {
-					return textResult(error.cause.message, true);
-				}
+				const denied = permissionDeniedError(error);
+				if (denied) return textResult(denied.message, true);
 				throw error;
 			}
 		},
@@ -244,17 +242,11 @@ function wrapStreamingMask<T extends ToolRegistration>(tool: T, masker?: SecretM
 				const rest = stream.flush();
 				if (rest !== "") api.output(rest);
 			};
-			const wrappedApi = new Proxy(api, {
-				get(target, property) {
-					if (property === "output") return output;
-					if (property === "retainedOutput") {
-						return () => {
-							flush(false);
-							return target.retainedOutput();
-						};
-					}
-					const value: unknown = Reflect.get(target, property, target);
-					return typeof value === "function" ? value.bind(target) : value;
+			const wrappedApi = proxyWithOverrides(api, {
+				output,
+				retainedOutput: () => {
+					flush(false);
+					return api.retainedOutput();
 				},
 			});
 			try {
@@ -266,30 +258,25 @@ function wrapStreamingMask<T extends ToolRegistration>(tool: T, masker?: SecretM
 	}) as T;
 }
 
-export function createGrepTool(): ToolRegistration {
+function createRepoSearchTool<TArgs>(options: {
+	name: string;
+	description: string;
+	parameters: Record<string, unknown>;
+	emptyText: string;
+	run: (cwd: string, args: TArgs) => Promise<{ text: string; empty: boolean; truncated: boolean }>;
+}): ToolRegistration {
 	return defineTool({
-		name: "grep",
-		description:
-			"Search text inside the repository checkout (respects .gitignore, skips .git). Read-only and bounded.",
-		parameters: grepSchema,
+		name: options.name,
+		description: options.description,
+		parameters: options.parameters,
 		replay: "safe",
 		execute: async (args, api, context) => {
-			const input = args as {
-				pattern: string;
-				path?: string;
-				glob?: string;
-				ignoreCase?: boolean;
-				literal?: boolean;
-				limit?: number;
-			};
-			const agent = await api.agent(context);
-			const cwd = agent.cwd;
-			if (!cwd) return textResult("No working directory is configured for grep.", true);
+			const { cwd } = await api.agent(context);
+			if (!cwd) return textResult(`No working directory is configured for ${options.name}.`, true);
 			try {
-				const result = await grepRepository(cwd, input);
-				if (result.matches === 0) return textResult("(no matches)");
-				const suffix = result.truncated ? "\n…(results truncated)" : "";
-				return textResult(`${result.output}${suffix}`);
+				const result = await options.run(cwd, args as TArgs);
+				if (result.empty) return textResult(options.emptyText);
+				return textResult(`${result.text}${result.truncated ? "\n…(results truncated)" : ""}`);
 			} catch (error) {
 				return textResult(errorMessage(error), true);
 			}
@@ -297,26 +284,41 @@ export function createGrepTool(): ToolRegistration {
 	});
 }
 
+export function createGrepTool(): ToolRegistration {
+	return createRepoSearchTool<{
+		pattern: string;
+		path?: string;
+		glob?: string;
+		ignoreCase?: boolean;
+		literal?: boolean;
+		limit?: number;
+	}>({
+		name: "grep",
+		description:
+			"Search text inside the repository checkout (respects .gitignore, skips .git). Read-only and bounded.",
+		parameters: grepSchema,
+		emptyText: "(no matches)",
+		run: async (cwd, input) => {
+			const result = await grepRepository(cwd, input);
+			return { text: result.output, empty: result.matches === 0, truncated: result.truncated };
+		},
+	});
+}
+
 export function createFindTool(): ToolRegistration {
-	return defineTool({
+	return createRepoSearchTool<{ pattern?: string; path?: string; limit?: number }>({
 		name: "find",
 		description:
 			"Find files in the repository checkout by optional glob pattern (respects .gitignore, skips .git). Read-only and bounded.",
 		parameters: findSchema,
-		replay: "safe",
-		execute: async (args, api, context) => {
-			const input = args as { pattern?: string; path?: string; limit?: number };
-			const agent = await api.agent(context);
-			const cwd = agent.cwd;
-			if (!cwd) return textResult("No working directory is configured for find.", true);
-			try {
-				const result = await findRepositoryFiles(cwd, input);
-				if (result.files.length === 0) return textResult("(no files matched)");
-				const suffix = result.truncated ? "\n…(results truncated)" : "";
-				return textResult(`${result.files.join("\n")}${suffix}`);
-			} catch (error) {
-				return textResult(errorMessage(error), true);
-			}
+		emptyText: "(no files matched)",
+		run: async (cwd, input) => {
+			const result = await findRepositoryFiles(cwd, input);
+			return {
+				text: result.files.join("\n"),
+				empty: result.files.length === 0,
+				truncated: result.truncated,
+			};
 		},
 	});
 }
@@ -324,6 +326,10 @@ export function createFindTool(): ToolRegistration {
 export interface LocalToolsOptions {
 	webTools?: WebToolsOptions | null;
 	secrets?: SecretMasker | null;
+	/** Optional replacement bash tool (e.g. microVM sandbox bash); skips host bash wrapping. */
+	bash?: ToolRegistration;
+	/** Optional extension name override (defaults to `"pig.work-tools"`). */
+	name?: string;
 }
 
 function normalizeOptions(
@@ -337,18 +343,20 @@ function normalizeOptions(
 export function createWorkTools(
 	options?: WebToolsOptions | LocalToolsOptions | null,
 ): Extension {
-	const { webTools, secrets } = normalizeOptions(options);
-	const bash = wrapStreamingMask(
-		createBashTool({
-			prepare: (execution) => {
-				execution.inheritEnv = false;
-				execution.env = { ...shellEnvironment };
-			},
-		}),
-		secrets,
-	);
+	const { webTools, secrets, bash: customBash, name } = normalizeOptions(options);
+	const bash =
+		customBash ??
+		wrapStreamingMask(
+			createBashTool({
+				prepare: (execution) => {
+					execution.inheritEnv = false;
+					execution.env = { ...shellEnvironment };
+				},
+			}),
+			secrets,
+		);
 	return defineExtension({
-		name: "pig.work-tools",
+		name: name ?? "pig.work-tools",
 		tools: [
 			wrapCheckoutBoundedTool(createReadTool()),
 			createGrepTool(),
@@ -364,23 +372,8 @@ export function createWorkTools(
 
 export const WorkTools = createWorkTools();
 
-export function normalizeToolPath(path: string): string {
-	return path.replace(/\\/g, "/").replace(/^\.\//, "");
-}
-
 export function isAllowedReviewWritePath(path: string): boolean {
-	if (path.includes("\\") || path.includes("\0")) {
-		return false;
-	}
-	const normalized = normalizeToolPath(path);
-	if (normalized === "" || normalized.startsWith("/")) {
-		return false;
-	}
-	const segments = normalized.split("/");
-	if (segments.some((segment) => segment === ".." || segment === "" || segment === ".")) {
-		return false;
-	}
-	return normalized === ".pig/review.json";
+	return path === ".pig/review.json" || path === "./.pig/review.json";
 }
 
 export const reviewWriteGuard = hook(ToolTask, {

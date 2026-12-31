@@ -1,9 +1,14 @@
 import { constants, lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
-import { resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import {
+	assertNonSymlinkWithinRoot,
+	assertWithinRoot,
 	CheckoutPathError,
+	errorCode,
 	isCheckoutPathError,
+	isMissingPathError,
 	removeCheckoutPath,
+	rootPrefixFor,
 } from "../checkout-path.ts";
 import { isSafeRepositoryPath } from "../diff.ts";
 import {
@@ -19,16 +24,6 @@ import {
 import type { WorkArtifactWorkspace } from "../jobs/work-artifact.ts";
 
 export { CheckoutPathError, isCheckoutPathError, removeCheckoutPath };
-
-function rootPrefixFor(realRoot: string): string {
-	return realRoot.endsWith(sep) ? realRoot : realRoot + sep;
-}
-
-function assertWithinRoot(candidate: string, rootPrefix: string, originalPath: string): void {
-	if (!candidate.startsWith(rootPrefix)) {
-		throw new CheckoutPathError(`Workspace path escapes the checkout: ${originalPath}`);
-	}
-}
 
 /**
  * Resolves a repository-relative path inside `repoDir` while walking every
@@ -53,7 +48,7 @@ export async function resolveCheckoutPath(repoDir: string, path: string): Promis
 		try {
 			stat = await lstat(current);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			if (errorCode(error) === "ENOENT") {
 				const finalPath = resolve(realRoot, ...segments);
 				assertWithinRoot(finalPath, rootPrefix, path);
 				return finalPath;
@@ -61,10 +56,7 @@ export async function resolveCheckoutPath(repoDir: string, path: string): Promis
 			throw error;
 		}
 
-		if (stat.isSymbolicLink()) {
-			throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
-		}
-		assertWithinRoot(await realpath(current), rootPrefix, path);
+		await assertNonSymlinkWithinRoot(current, stat, rootPrefix, path);
 	}
 
 	return current;
@@ -95,17 +87,14 @@ export async function writeCheckoutFile(
 		try {
 			await mkdir(current);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+			if (errorCode(error) !== "EEXIST") {
 				throw error;
 			}
 			const stat = await lstat(current);
-			if (stat.isSymbolicLink()) {
-				throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
-			}
-			if (!stat.isDirectory()) {
+			if (!stat.isSymbolicLink() && !stat.isDirectory()) {
 				throw new CheckoutPathError(`Workspace path parent is not a directory: ${path}`);
 			}
-			assertWithinRoot(await realpath(current), rootPrefix, path);
+			await assertNonSymlinkWithinRoot(current, stat, rootPrefix, path);
 		}
 	}
 
@@ -113,12 +102,9 @@ export async function writeCheckoutFile(
 	assertWithinRoot(finalPath, rootPrefix, path);
 	try {
 		const targetStat = await lstat(finalPath);
-		if (targetStat.isSymbolicLink()) {
-			throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${path}`);
-		}
-		assertWithinRoot(await realpath(finalPath), rootPrefix, path);
+		await assertNonSymlinkWithinRoot(finalPath, targetStat, rootPrefix, path);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+		if (errorCode(error) !== "ENOENT") {
 			throw error;
 		}
 	}
@@ -147,8 +133,7 @@ export async function readCheckoutTextFile(repoDir: string, path: string): Promi
 	try {
 		absolute = await resolveCheckoutPath(repoDir, path);
 	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ENOTDIR") return null;
+		if (isMissingPathError(error)) return null;
 		throw error;
 	}
 	let handle: FileHandle;
@@ -158,8 +143,7 @@ export async function readCheckoutTextFile(repoDir: string, path: string): Promi
 			constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
 		);
 	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ENOTDIR") return null;
+		if (isMissingPathError(error)) return null;
 		throw error;
 	}
 	try {

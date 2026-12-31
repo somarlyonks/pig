@@ -422,7 +422,6 @@ async function setup(options: HarnessOptions = {}): Promise<TestHarness> {
 		configLoader: new RepoConfigLoader(30, logger),
 		models,
 		harness,
-		listJobs: async () => [],
 		cancelRepoJobs:
 			options.cancelRepoJobs ?? (async () => ({ cancelled: 0, running: 0 })),
 		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
