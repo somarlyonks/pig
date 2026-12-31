@@ -164,9 +164,33 @@ function actorAllowed(allowedActors: readonly string[], login: string): boolean 
 }
 
 /** An empty list means "every repository this installation covers". */
-function repoServed(servedRepos: readonly string[], repo: string): boolean {
+export function repoServed(servedRepos: readonly string[], repo: string): boolean {
 	if (servedRepos.length === 0) return true;
 	return servesRepo(servedRepos, repo);
+}
+
+/**
+ * Checks whether an actor is allowed to trigger a webhook admission, returning
+ * the exact ignore reason or `null` when allowed.
+ */
+export function actorIgnoreReason(
+	allowedActors: readonly string[],
+	login: string,
+	options: {
+		userType?: string | null;
+		allowExplicitBot?: boolean;
+	} = {},
+): string | null {
+	if (isBot(login, options.userType ?? null)) {
+		if (options.allowExplicitBot && isExplicitlyAllowed(allowedActors, login)) {
+			return null;
+		}
+		return "bot author";
+	}
+	if (!actorAllowed(allowedActors, login)) {
+		return "actor not allowed";
+	}
+	return null;
 }
 
 const MAX_THREAD_BODY_EXCERPT = 4000;
@@ -199,7 +223,7 @@ function resolveRepository(payload: Record<string, unknown>): RepositoryWebhook 
 	return { installationId, repo };
 }
 
-function isOwnBot(login: string, appSlug: string): boolean {
+export function isOwnBot(login: string, appSlug: string): boolean {
 	return login.toLowerCase() === `${appSlug.toLowerCase()}[bot]`;
 }
 
@@ -359,11 +383,9 @@ function planCommentWebhook(
 	if (!comment || commentId === null || !body || !login || !target) {
 		return { kind: "ignore", reason: options.malformedReason };
 	}
-	if (isBot(login, userType)) {
-		return { kind: "ignore", reason: "bot author" };
-	}
-	if (!actorAllowed(allowedActors, login)) {
-		return { kind: "ignore", reason: "actor not allowed" };
+	const actorReason = actorIgnoreReason(allowedActors, login, { userType });
+	if (actorReason) {
+		return { kind: "ignore", reason: actorReason };
 	}
 	const command = parseMentionCommand(body, appSlug);
 	if (!command) return { kind: "ignore", reason: "no mention" };
@@ -472,14 +494,14 @@ function handlePullRequest(
 	if (isOwnBot(login, appSlug)) {
 		return { kind: "ignore", reason: "own pull request" };
 	}
-	if (isBot(login, userType)) {
-		// External bots only trigger automatic reviews when explicitly named in
-		// PIG_ALLOWED_ACTORS; an empty allowlist never admits bot-authored PRs.
-		if (!isExplicitlyAllowed(allowedActors, login)) {
-			return { kind: "ignore", reason: "bot author" };
-		}
-	} else if (!actorAllowed(allowedActors, login)) {
-		return { kind: "ignore", reason: "actor not allowed" };
+	// External bots only trigger automatic reviews when explicitly named in
+	// PIG_ALLOWED_ACTORS; an empty allowlist never admits bot-authored PRs.
+	const actorReason = actorIgnoreReason(allowedActors, login, {
+		userType,
+		allowExplicitBot: true,
+	});
+	if (actorReason) {
+		return { kind: "ignore", reason: actorReason };
 	}
 
 	const request: JobRequest = {

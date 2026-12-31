@@ -4,7 +4,6 @@ import { parseAllowedActors, parseServedRepos } from "../env-config.ts";
 import { asRecord } from "../json.ts";
 import { repoKey } from "../repositories.ts";
 import { isAdmissionPlan, planWebhook } from "../webhooks/plan.ts";
-export { isAdmissionPlan };
 import {
 	hasValidWebhookSignatureHeader,
 	verifyWebhookSignatureWebCrypto,

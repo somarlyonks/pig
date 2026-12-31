@@ -217,7 +217,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				return new Response(null, { status: 101, webSocket: client });
 			}
 			if (request.method === "POST" && url.pathname === "/admit") {
-				return handleRepoAdmit(request, runtime);
+				return await handleRepoAdmit(request, runtime);
 			}
 			if (request.method === "POST" && url.pathname === "/runner/complete") {
 				return handleRunnerComplete(request, this.#runnerBridge);

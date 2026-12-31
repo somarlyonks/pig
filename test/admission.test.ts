@@ -957,6 +957,168 @@ test("admitPlannedWebhook applies filterAdmission, deduplicates deliveries, and 
 	}
 });
 
+test("admitPlannedWebhook re-enforces servedRepos and allowedActors allowlists before filterAdmission", async () => {
+	const registry = createRegistry();
+	registry.install({ name: "probe", tasks: [Probe] });
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{ models: createModels(), registry },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		let filterCalls = 0;
+		const makeDeps = (overrides: {
+			allowedActors?: readonly string[];
+			servedRepos?: readonly string[];
+		}) => ({
+			harness,
+			rootId: root.id,
+			appSlug: "pig",
+			logger: silentLogger(),
+			task: Probe,
+			filterAdmission: (admission: AdmissionPlan): AdmissionDecision => {
+				filterCalls += 1;
+				return admission;
+			},
+			...overrides,
+		});
+
+		const workPlanResult = planWebhook(
+			"issue_comment",
+			issueComment("@pig fix the parser", 6001),
+			"pig",
+			1_700_000_000_000,
+		);
+		assert.equal(workPlanResult.kind, "admit");
+
+		const autoReviewPlanResult = planWebhook(
+			"pull_request",
+			{
+				action: "opened",
+				...REPOSITORY,
+				pull_request: {
+					number: 12,
+					title: "Bot PR",
+					draft: false,
+					user: { login: "alice", type: "User" },
+					head: { sha: "cafebabe" },
+				},
+			},
+			"pig",
+			1_700_000_000_000,
+		);
+		assert.equal(autoReviewPlanResult.kind, "admit");
+
+		// 1. Repository not in servedRepos is ignored before filterAdmission.
+		const unserved = await admitPlannedWebhook(
+			makeDeps({ servedRepos: ["acme/other"] }),
+			{
+				event: "issue_comment",
+				deliveryId: "allowlist-unserved",
+				admission: workPlanResult.admission,
+			},
+		);
+		assert.equal(unserved.status, 202);
+		assert.deepEqual(unserved.body, { ok: true, jobId: null, ignored: "repo not served" });
+
+		// 2. Human actor not in allowedActors is ignored before filterAdmission.
+		const disallowedActor = await admitPlannedWebhook(
+			makeDeps({ servedRepos: ["acme/app"], allowedActors: ["bob"] }),
+			{
+				event: "issue_comment",
+				deliveryId: "allowlist-actor",
+				admission: workPlanResult.admission,
+			},
+		);
+		assert.equal(disallowedActor.status, 202);
+		assert.deepEqual(disallowedActor.body, {
+			ok: true,
+			jobId: null,
+			ignored: "actor not allowed",
+		});
+
+		// 3. Bot actor on a comment-triggered job is always ignored ("bot author"), even if listed.
+		const botCommentAdmission: AdmissionPlan = {
+			...workPlanResult.admission,
+			request: { ...workPlanResult.admission.request, actor: "dependabot[bot]" },
+		};
+		const botComment = await admitPlannedWebhook(
+			makeDeps({ servedRepos: ["acme/app"], allowedActors: ["dependabot[bot]"] }),
+			{
+				event: "issue_comment",
+				deliveryId: "allowlist-bot-comment",
+				admission: botCommentAdmission,
+			},
+		);
+		assert.equal(botComment.status, 202);
+		assert.deepEqual(botComment.body, { ok: true, jobId: null, ignored: "bot author" });
+
+		// 4. External bot on auto-review is ignored when allowlist is empty or does not name it.
+		const botAutoReviewAdmission: AdmissionPlan = {
+			...autoReviewPlanResult.admission,
+			request: { ...autoReviewPlanResult.admission.request, actor: "dependabot[bot]" },
+		};
+		const botAutoEmpty = await admitPlannedWebhook(
+			makeDeps({ servedRepos: ["acme/app"], allowedActors: [] }),
+			{
+				event: "pull_request",
+				deliveryId: "allowlist-bot-auto-empty",
+				admission: botAutoReviewAdmission,
+			},
+		);
+		assert.equal(botAutoEmpty.status, 202);
+		assert.deepEqual(botAutoEmpty.body, { ok: true, jobId: null, ignored: "bot author" });
+
+		const botAutoUnlisted = await admitPlannedWebhook(
+			makeDeps({ servedRepos: ["acme/app"], allowedActors: ["alice"] }),
+			{
+				event: "pull_request",
+				deliveryId: "allowlist-bot-auto-unlisted",
+				admission: botAutoReviewAdmission,
+			},
+		);
+		assert.equal(botAutoUnlisted.status, 202);
+		assert.deepEqual(botAutoUnlisted.body, { ok: true, jobId: null, ignored: "bot author" });
+
+		// 5. Own bot on auto-review is always ignored ("own pull request"), even if listed.
+		const ownBotAutoReviewAdmission: AdmissionPlan = {
+			...autoReviewPlanResult.admission,
+			request: { ...autoReviewPlanResult.admission.request, actor: "pig[bot]" },
+		};
+		const ownBotAuto = await admitPlannedWebhook(
+			makeDeps({ servedRepos: ["acme/app"], allowedActors: ["pig[bot]"] }),
+			{
+				event: "pull_request",
+				deliveryId: "allowlist-own-bot-auto",
+				admission: ownBotAutoReviewAdmission,
+			},
+		);
+		assert.equal(ownBotAuto.status, 202);
+		assert.deepEqual(ownBotAuto.body, { ok: true, jobId: null, ignored: "own pull request" });
+
+		// None of the ignored cases should have reached filterAdmission.
+		assert.equal(filterCalls, 0);
+
+		// 6. External bot on auto-review IS admitted when explicitly listed in allowedActors.
+		const botAutoAllowed = await admitPlannedWebhook(
+			makeDeps({ servedRepos: ["Acme/App"], allowedActors: ["Dependabot[bot]"] }),
+			{
+				event: "pull_request",
+				deliveryId: "allowlist-bot-auto-allowed",
+				admission: botAutoReviewAdmission,
+			},
+		);
+		assert.equal(botAutoAllowed.status, 202);
+		assert.match(String(botAutoAllowed.body.jobId), /^\d+$/);
+		assert.equal(filterCalls, 1);
+
+		await harness.waitForTask(Number(botAutoAllowed.body.jobId) as TaskId, BACKGROUND_CONTEXT);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
 test("admits reviews on independent per-PR lanes while keeping same-PR reviews and repo work serialized", async () => {
 	const app = await setup();
 	try {

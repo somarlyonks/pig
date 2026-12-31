@@ -8,7 +8,13 @@ import {
 	type DispatchPlanInput,
 } from "../dispatch/plan.ts";
 import { repoKey } from "../repositories.ts";
-import { planWebhook, type AdmissionPlan } from "../webhooks/plan.ts";
+import {
+	actorIgnoreReason,
+	isOwnBot,
+	planWebhook,
+	repoServed,
+	type AdmissionPlan,
+} from "../webhooks/plan.ts";
 import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc, RepoJobIndexDoc } from "./docs.ts";
 import { upsertRepoJobIndex } from "./job-docs.ts";
 import {
@@ -269,9 +275,28 @@ export async function admitPlannedWebhook<S extends { phase: string }, R>(
 	input: PlannedWebhookInput,
 ): Promise<WebhookResult> {
 	const now = Date.now();
-	const decision: AdmissionDecision = deps.filterAdmission
-		? deps.filterAdmission(input.admission)
-		: input.admission;
+	const allowedActors = deps.allowedActors ?? [];
+	const servedRepos = deps.servedRepos ?? [];
+	let decision: AdmissionDecision;
+	if (!repoServed(servedRepos, input.admission.repo)) {
+		decision = { kind: "ignore", reason: "repo not served" };
+	} else {
+		const isAutoReview =
+			input.admission.request.kind === "review" && input.admission.request.auto;
+		const actorReason =
+			isAutoReview && isOwnBot(input.admission.request.actor, deps.appSlug)
+				? "own pull request"
+				: actorIgnoreReason(allowedActors, input.admission.request.actor, {
+						allowExplicitBot: isAutoReview,
+					});
+		if (actorReason) {
+			decision = { kind: "ignore", reason: actorReason };
+		} else {
+			decision = deps.filterAdmission
+				? deps.filterAdmission(input.admission)
+				: input.admission;
+		}
+	}
 	return finalizeWebhookDecision(deps, {
 		event: input.event,
 		deliveryId: input.deliveryId,
