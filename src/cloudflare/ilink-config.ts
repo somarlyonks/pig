@@ -5,9 +5,9 @@ import {
 	parsePositiveInt,
 	parseTablePrefix,
 } from "../env-config.ts";
+import type { IlinkAllowedUsers } from "../ilink/contracts.ts";
 import {
 	DEFAULT_ILINK_INSTRUCTIONS,
-	type IlinkAllowedUsers,
 	type IlinkRuntimeConfig,
 } from "../ilink/runtime.ts";
 import type { CloudflareEnv } from "./env.ts";

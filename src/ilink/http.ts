@@ -2,8 +2,14 @@ import { readBoundedRequestBody } from "../bounded-body.ts";
 import { asRecord } from "../json.ts";
 import { bearerEquals } from "../webcrypto-auth.ts";
 import { isInboundMessage, type IlinkInboundMessage } from "./messages.ts";
-import type { IlinkAccountStatus } from "./docs.ts";
-import type { IlinkCredentialsInput, IlinkRuntime, IlinkUpdateBatch } from "./runtime.ts";
+import type {
+	IlinkAccountStatus,
+	IlinkCredentialsInput,
+	IlinkMediaStore,
+	IlinkUpdateBatch,
+} from "./contracts.ts";
+import type { IlinkRuntime } from "./runtime.ts";
+import type { OutboxBridge } from "./sender.ts";
 import {
 	ILINK_SIGNATURE_HEADER,
 	ILINK_TIMESTAMP_HEADER,
@@ -22,14 +28,19 @@ export type IlinkOperation =
 	| "outbox/ack"
 	| "turns";
 
-const RELAY_OPERATION_METHODS: Partial<Record<IlinkOperation, string>> = {
+const ILINK_OPERATION_METHODS: Record<IlinkOperation, string> = {
 	state: "GET",
 	credentials: "PUT",
 	updates: "POST",
 	status: "POST",
 	"outbox/poll": "POST",
 	"outbox/ack": "POST",
+	turns: "GET",
 };
+
+function isIlinkOperation(value: string): value is IlinkOperation {
+	return Object.hasOwn(ILINK_OPERATION_METHODS, value);
+}
 
 const ACCOUNT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MEDIA_KEY_PATTERN = /^[A-Za-z0-9._-]{1,160}$/;
@@ -39,11 +50,6 @@ const MAX_CURSOR_LENGTH = 16 * 1024;
 const MAX_BATCH_MESSAGES = 200;
 
 export const ILINK_ROUTE_PREFIX = "/api/ilink/";
-
-export interface IlinkMediaStore {
-	put(key: string, data: ArrayBuffer, contentType: string): Promise<void>;
-	get(key: string): Promise<{ body: ArrayBuffer; contentType: string } | null>;
-}
 
 export interface IlinkForwardRequest {
 	method: string;
@@ -163,22 +169,22 @@ export async function routeIlinkRequest(
 
 	const opPath = rest.join("/");
 	if (opPath === "turns") {
-		if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+		if (request.method !== ILINK_OPERATION_METHODS.turns) {
+			return json({ error: "method not allowed" }, 405);
+		}
 		if (!options.adminToken || !bearerEquals(request.headers.get("authorization"), options.adminToken)) {
 			return json({ error: "not found" }, options.adminToken ? 401 : 404);
 		}
 		return options.forward(account, "turns", {
-			method: "GET",
+			method: ILINK_OPERATION_METHODS.turns,
 			query: { limit: url.searchParams.get("limit") ?? "20" },
 		});
 	}
 
-	const op = opPath as IlinkOperation;
-	const method = Object.hasOwn(RELAY_OPERATION_METHODS, op)
-		? RELAY_OPERATION_METHODS[op]
-		: undefined;
-	if (!method) return json({ error: "not found" }, 404);
-	if (request.method !== method) return json({ error: "method not allowed" }, 405);
+	if (!isIlinkOperation(opPath)) return json({ error: "not found" }, 404);
+	if (request.method !== ILINK_OPERATION_METHODS[opPath]) {
+		return json({ error: "method not allowed" }, 405);
+	}
 	const verified = await readVerifiedIlinkBody(request, url, options.secret, options.now(), {
 		readBody: true,
 		maxBytes: MAX_BODY_BYTES,
@@ -186,7 +192,7 @@ export async function routeIlinkRequest(
 	});
 	if (!verified.ok) return verified.response;
 	const body = new TextDecoder().decode(verified.buffer);
-	return options.forward(account, op, {
+	return options.forward(account, opPath, {
 		method: request.method,
 		...(body === "" ? {} : { body }),
 	});
@@ -254,78 +260,127 @@ export function parseStatus(text: string): ParseResult<{ status: IlinkAccountSta
 	return { ok: true, value: { status: body.status, reason: reason ?? null } };
 }
 
+interface IlinkDoContext {
+	request: Request;
+	url: URL;
+	runtime: IlinkRuntime;
+}
+
+type IlinkDoHandler = (context: IlinkDoContext) => Promise<Response>;
+
+function parseOutboxAck(
+	text: string,
+): ParseResult<{ id: string; error: string | null; retryable: boolean }> {
+	const body = objectBody(text);
+	const id = typeof body?.id === "string" ? body.id : "";
+	if (!id) return { ok: false, error: "id is required" };
+	const error = typeof body?.error === "string" ? body.error : null;
+	const retryable = typeof body?.retryable === "boolean" ? body.retryable : true;
+	return { ok: true, value: { id, error, retryable } };
+}
+
+async function waitForOutboxItem(
+	outbox: OutboxBridge,
+	runtime: IlinkRuntime,
+	waitMs: number,
+): Promise<Response> {
+	const deadline = Date.now() + waitMs;
+	for (;;) {
+		const item = outbox.poll();
+		if (item) return json({ item, ...(await runtime.outboxActivity()) });
+		const activity = await runtime.outboxActivity();
+		const nowMs = Date.now();
+		const remaining = deadline - nowMs;
+		if (
+			activity.activeTurns === 0 ||
+			(activity.nextWakeAt !== null && activity.nextWakeAt > nowMs) ||
+			remaining <= 0
+		) {
+			return json({ item: null, ...activity });
+		}
+		await outbox.waitForItem(remaining);
+	}
+}
+
+async function handleState({ runtime }: IlinkDoContext): Promise<Response> {
+	return json(await runtime.relayState());
+}
+
+async function handleCredentials({ request, runtime }: IlinkDoContext): Promise<Response> {
+	const parsed = parseCredentials(await request.text());
+	if (!parsed.ok) return json({ error: parsed.error }, 400);
+	return json({ ok: true, account: await runtime.setCredentials(parsed.value) });
+}
+
+async function handleUpdates({ request, runtime }: IlinkDoContext): Promise<Response> {
+	const parsed = parseUpdateBatch(await request.text());
+	if (!parsed.ok) return json({ error: parsed.error }, 400);
+	const admission = await runtime.admitUpdates(parsed.value);
+	const activity = await runtime.outboxActivity();
+	return json({ ok: true, ...admission, ...activity });
+}
+
+async function handleStatus({ request, runtime }: IlinkDoContext): Promise<Response> {
+	const parsed = parseStatus(await request.text());
+	if (!parsed.ok) return json({ error: parsed.error }, 400);
+	return json({
+		ok: true,
+		account: await runtime.setStatus(parsed.value.status, parsed.value.reason),
+	});
+}
+
+async function handleOutboxPoll({ request, runtime }: IlinkDoContext): Promise<Response> {
+	const outbox = runtime.outbox;
+	if (!outbox) {
+		return json({ error: "this iLink account uses inbound relay push" }, 404);
+	}
+	const body = objectBody(await request.text());
+	const waitMs = Math.min(Math.max(Number(body?.waitMs ?? 20_000), 0), 25_000);
+	return waitForOutboxItem(outbox, runtime, waitMs);
+}
+
+async function handleOutboxAck({ request, runtime }: IlinkDoContext): Promise<Response> {
+	const outbox = runtime.outbox;
+	if (!outbox) {
+		return json({ error: "this iLink account uses inbound relay push" }, 404);
+	}
+	const parsed = parseOutboxAck(await request.text());
+	if (!parsed.ok) return json({ error: parsed.error }, 400);
+	const settled = outbox.ack(parsed.value.id, parsed.value.error, parsed.value.retryable);
+	const activity = await runtime.outboxActivity();
+	return json(settled ? { ok: true, ...activity } : { ok: true, ignored: true, ...activity });
+}
+
+async function handleTurns({ url, runtime }: IlinkDoContext): Promise<Response> {
+	const raw = Number(url.searchParams.get("limit") ?? 20);
+	const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 100) : 20;
+	const [account, activeTurns, turns] = await Promise.all([
+		runtime.account(),
+		runtime.activeTurns(),
+		runtime.listTurns(limit),
+	]);
+	return json({ account, activeTurns, turns });
+}
+
+const ILINK_DO_HANDLERS: Record<IlinkOperation, IlinkDoHandler> = {
+	state: handleState,
+	credentials: handleCredentials,
+	updates: handleUpdates,
+	status: handleStatus,
+	"outbox/poll": handleOutboxPoll,
+	"outbox/ack": handleOutboxAck,
+	turns: handleTurns,
+};
+
 /** The account Durable Object's internal API; requests reach it already verified. */
 export async function handleIlinkDoRequest(request: Request, runtime: IlinkRuntime): Promise<Response> {
 	const url = new URL(request.url);
 	const operation = url.pathname.slice(1);
-	try {
-		if (request.method === "GET" && operation === "state") {
-			return json(await runtime.relayState());
-		}
-		if (request.method === "PUT" && operation === "credentials") {
-			const parsed = parseCredentials(await request.text());
-			if (!parsed.ok) return json({ error: parsed.error }, 400);
-			return json({ ok: true, account: await runtime.setCredentials(parsed.value) });
-		}
-		if (request.method === "POST" && operation === "updates") {
-			const parsed = parseUpdateBatch(await request.text());
-			if (!parsed.ok) return json({ error: parsed.error }, 400);
-			const admission = await runtime.admitUpdates(parsed.value);
-			const activity = await runtime.outboxActivity();
-			return json({ ok: true, ...admission, ...activity });
-		}
-		if (request.method === "POST" && operation === "status") {
-			const parsed = parseStatus(await request.text());
-			if (!parsed.ok) return json({ error: parsed.error }, 400);
-			return json({
-				ok: true,
-				account: await runtime.setStatus(parsed.value.status, parsed.value.reason),
-			});
-		}
-		if (request.method === "POST" && (operation === "outbox/poll" || operation === "outbox/ack")) {
-			const outbox = runtime.outbox;
-			if (!outbox) {
-				return json({ error: "this iLink account uses inbound relay push" }, 404);
-			}
-			const body = objectBody(await request.text());
-			if (operation === "outbox/poll") {
-				const waitMs = Math.min(Math.max(Number(body?.waitMs ?? 20_000), 0), 25_000);
-				const deadline = Date.now() + waitMs;
-				for (;;) {
-					const item = outbox.poll();
-					if (item) return json({ item, ...(await runtime.outboxActivity()) });
-					const activity = await runtime.outboxActivity();
-					const nowMs = Date.now();
-					const remaining = deadline - nowMs;
-					if (
-						activity.activeTurns === 0 ||
-						(activity.nextWakeAt !== null && activity.nextWakeAt > nowMs) ||
-						remaining <= 0
-					) {
-						return json({ item: null, ...activity });
-					}
-					await outbox.waitForItem(remaining);
-				}
-			}
-			const id = typeof body?.id === "string" ? body.id : "";
-			if (!id) return json({ error: "id is required" }, 400);
-			const error = typeof body?.error === "string" ? body.error : null;
-			const retryable = typeof body?.retryable === "boolean" ? body.retryable : true;
-			const settled = outbox.ack(id, error, retryable);
-			const activity = await runtime.outboxActivity();
-			return json(settled ? { ok: true, ...activity } : { ok: true, ignored: true, ...activity });
-		}
-		if (request.method === "GET" && operation === "turns") {
-			const raw = Number(url.searchParams.get("limit") ?? 20);
-			const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 100) : 20;
-			const [account, activeTurns, turns] = await Promise.all([
-				runtime.account(),
-				runtime.activeTurns(),
-				runtime.listTurns(limit),
-			]);
-			return json({ account, activeTurns, turns });
-		}
+	if (!isIlinkOperation(operation) || request.method !== ILINK_OPERATION_METHODS[operation]) {
 		return json({ error: "not found" }, 404);
+	}
+	try {
+		return await ILINK_DO_HANDLERS[operation]({ request, url, runtime });
 	} catch (error) {
 		return json({ error: errorMessage(error) }, 500);
 	}

@@ -1,7 +1,7 @@
 import type { R2Bucket } from "@cloudflare/workers-types";
 import type { Storage, Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
-import type { IlinkMediaStore } from "../ilink/http.ts";
+import type { IlinkMediaStore } from "../ilink/contracts.ts";
 
 export function r2MediaStore(bucket: R2Bucket): IlinkMediaStore {
 	return {
