@@ -29,7 +29,7 @@ export async function handleRunner<Id>(
 	path: string,
 	url = new URL(request.url),
 ): Promise<Response> {
-	const denied = requireRunnerBearer(request, env.PIG_RUNNER_TOKEN);
+	const denied = await requireRunnerBearer(request, env.PIG_RUNNER_TOKEN);
 	if (denied) return denied;
 
 	const headerOrQueryRepo = url.searchParams.get("repo") ?? request.headers.get("x-pig-repo");

@@ -1,6 +1,6 @@
 import { readBoundedRequestBody } from "../bounded-body.ts";
+import { json, parsePageLimit, requireAdminBearer } from "../http-api.ts";
 import { asRecord } from "../json.ts";
-import { bearerEquals } from "../webcrypto-auth.ts";
 import { isInboundMessage, type IlinkInboundMessage } from "./messages.ts";
 import type { IlinkAccountStatus } from "./docs.ts";
 import type { IlinkCredentialsInput, IlinkRuntime, IlinkUpdateBatch } from "./runtime.ts";
@@ -57,10 +57,6 @@ export interface IlinkRouteOptions {
 	now: () => number;
 	media?: IlinkMediaStore;
 	forward: (account: string, operation: IlinkOperation, request: IlinkForwardRequest) => Promise<Response>;
-}
-
-function json(body: unknown, status = 200): Response {
-	return Response.json(body, { status });
 }
 
 async function readVerifiedIlinkBody(
@@ -164,9 +160,8 @@ export async function routeIlinkRequest(
 	const opPath = rest.join("/");
 	if (opPath === "turns") {
 		if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
-		if (!options.adminToken || !bearerEquals(request.headers.get("authorization"), options.adminToken)) {
-			return json({ error: "not found" }, options.adminToken ? 401 : 404);
-		}
+		const denied = await requireAdminBearer(request, options.adminToken);
+		if (denied) return denied;
 		return options.forward(account, "turns", {
 			method: "GET",
 			query: { limit: url.searchParams.get("limit") ?? "20" },
@@ -316,8 +311,7 @@ export async function handleIlinkDoRequest(request: Request, runtime: IlinkRunti
 			return json(settled ? { ok: true, ...activity } : { ok: true, ignored: true, ...activity });
 		}
 		if (request.method === "GET" && operation === "turns") {
-			const raw = Number(url.searchParams.get("limit") ?? 20);
-			const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 100) : 20;
+			const limit = parsePageLimit(url.searchParams.get("limit"));
 			const [account, activeTurns, turns] = await Promise.all([
 				runtime.account(),
 				runtime.activeTurns(),

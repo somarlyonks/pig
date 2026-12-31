@@ -22,6 +22,7 @@ import { createConsoleLogger } from "../logger.ts";
 import { openDoModels } from "./models.ts";
 import { handleRunnerComplete } from "./runner-complete.ts";
 import { errorMessage } from "../error-text.ts";
+import { parsePageLimit } from "../http-api.ts";
 
 const RUNNER_WS_TAG = "runner";
 const WS_READY_STATE_OPEN = 1;
@@ -334,8 +335,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 			if (request.method === "GET" && url.pathname === "/jobs") {
 				const repo = url.searchParams.get("repo");
 				if (!repo) return Response.json({ error: "repo is required" }, { status: 400 });
-				const rawLimit = Number(url.searchParams.get("limit") ?? 20);
-				const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+				const limit = parsePageLimit(url.searchParams.get("limit"));
 				return Response.json({ jobs: await runtime.listJobs(repo, limit) });
 			}
 			if (request.method === "GET" && url.pathname === "/job") {

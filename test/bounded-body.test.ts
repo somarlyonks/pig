@@ -512,3 +512,169 @@ test("worker.fetch enforces pre-auth checks and bounded streaming reads on iLink
 	assert.equal(mediaOkRes.status, 200);
 	assert.equal(storedMedia.get("acct1/blob.bin")?.body.byteLength, 4);
 });
+
+test("worker.fetch enforces auth, method checks, bounded reads, and JSON validation on /api/dispatch and /api/jobs", async () => {
+	const worker = await loadWorker();
+	const dispatched: Array<{ repo: string; body: string }> = [];
+	const adminToken = "admin-secret";
+	const makeEnv = (token: string | undefined) =>
+		({
+			PIG_WEBHOOK_SECRET: "unused",
+			PIG_GITHUB_APP_ID: "1",
+			PIG_GITHUB_PRIVATE_KEY: "unused",
+			...(token !== undefined ? { PIG_ADMIN_TOKEN: token } : {}),
+			REPOS: {
+				idFromName: (name: string) => name,
+				get: (repo: string) => ({
+					fetch: async (_input: string, init?: { body?: string }) => {
+						dispatched.push({ repo, body: String(init?.body ?? "") });
+						return Response.json({ ok: true, jobId: "job-42" }, { status: 202 });
+					},
+				}),
+			},
+		}) as unknown as CloudflareEnv;
+
+	const env = makeEnv(adminToken);
+
+	// 1. Unconfigured admin token -> 404 and 0 bytes pulled.
+	const unconfiguredStream = createCountingStream(12 * 1024 * 1024);
+	const unconfiguredRes = await worker.fetch(
+		makeStreamingRequest(
+			"https://pig.example/api/dispatch",
+			"POST",
+			{ authorization: `Bearer ${adminToken}` },
+			unconfiguredStream.stream,
+		),
+		makeEnv(undefined),
+		{},
+	);
+	assert.equal(unconfiguredRes.status, 404);
+	assert.equal(unconfiguredStream.bytesPulled(), 0);
+
+	// 2. Missing / wrong bearer token -> 401 and 0 bytes pulled.
+	const unauthStream = createCountingStream(12 * 1024 * 1024);
+	const unauthRes = await worker.fetch(
+		makeStreamingRequest(
+			"https://pig.example/api/dispatch",
+			"POST",
+			{ authorization: "Bearer wrong-token" },
+			unauthStream.stream,
+		),
+		env,
+		{},
+	);
+	assert.equal(unauthRes.status, 401);
+	assert.equal(unauthStream.bytesPulled(), 0);
+
+	// 3. Non-POST /api/dispatch -> 405.
+	for (const method of ["GET", "PUT", "DELETE"]) {
+		const res = await worker.fetch(
+			new Request("https://pig.example/api/dispatch", {
+				method,
+				headers: { authorization: `Bearer ${adminToken}` },
+			}),
+			env,
+			{},
+		);
+		assert.equal(res.status, 405);
+		assert.deepEqual(await res.json(), { error: "method not allowed" });
+	}
+
+	// 4. Non-GET /api/jobs (with or without dispatchKey, and /api/jobs/:id) -> 405.
+	for (const path of [
+		"/api/jobs?repo=acme/app",
+		"/api/jobs?dispatchKey=k1&repo=acme/app",
+		"/api/jobs/job-42?repo=acme/app",
+	]) {
+		for (const method of ["POST", "DELETE"]) {
+			const res = await worker.fetch(
+				new Request(`https://pig.example${path}`, {
+					method,
+					headers: { authorization: `Bearer ${adminToken}` },
+				}),
+				env,
+				{},
+			);
+			assert.equal(res.status, 405);
+			assert.deepEqual(await res.json(), { error: "method not allowed" });
+		}
+	}
+
+	// 5. Oversized content-length on /api/dispatch -> 413 and 0 bytes pulled.
+	const declaredStream = createCountingStream(12 * 1024 * 1024);
+	const declaredRes = await worker.fetch(
+		makeStreamingRequest(
+			"https://pig.example/api/dispatch",
+			"POST",
+			{
+				authorization: `Bearer ${adminToken}`,
+				"content-length": String(12 * 1024 * 1024),
+			},
+			declaredStream.stream,
+		),
+		env,
+		{},
+	);
+	assert.equal(declaredRes.status, 413);
+	assert.deepEqual(await declaredRes.json(), { error: "payload too large" });
+	assert.equal(declaredStream.bytesPulled(), 0);
+
+	// 6. Oversized streaming body on /api/dispatch -> cancels at >10 MiB and returns 413.
+	const limitBytes = 10 * 1024 * 1024;
+	const oversizedStream = createCountingStream(12 * 1024 * 1024);
+	const oversizedRes = await worker.fetch(
+		makeStreamingRequest(
+			"https://pig.example/api/dispatch",
+			"POST",
+			{ authorization: `Bearer ${adminToken}` },
+			oversizedStream.stream,
+		),
+		env,
+		{},
+	);
+	assert.equal(oversizedRes.status, 413);
+	assert.deepEqual(await oversizedRes.json(), { error: "payload too large" });
+	assert.equal(oversizedStream.cancelled(), true);
+	assert.ok(
+		oversizedStream.bytesPulled() <= limitBytes + CHUNK_SIZE,
+		`pulled ${oversizedStream.bytesPulled()} bytes`,
+	);
+
+	// 7. Malformed JSON on /api/dispatch -> 400 with invalid JSON body (not 500).
+	const malformedRes = await worker.fetch(
+		new Request("https://pig.example/api/dispatch", {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${adminToken}`,
+				"content-type": "application/json",
+			},
+			body: "{malformed",
+		}),
+		env,
+		{},
+	);
+	assert.equal(malformedRes.status, 400);
+	assert.deepEqual(await malformedRes.json(), { error: "invalid JSON body" });
+
+	// 8. Valid dispatch payload succeeds and forwards to the repo DO.
+	const okRes = await worker.fetch(
+		new Request("https://pig.example/api/dispatch", {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${adminToken}`,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({
+				capability: "pig.work",
+				params: { repo: "Acme/App", instructions: "Add tests" },
+				dispatchKey: "console-42",
+				actor: "alice",
+			}),
+		}),
+		env,
+		{},
+	);
+	assert.equal(okRes.status, 202);
+	assert.equal(dispatched.length, 1);
+	assert.equal(dispatched[0]?.repo, "acme/app");
+});
