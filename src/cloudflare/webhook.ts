@@ -1,30 +1,19 @@
 import { readBoundedRequestBody } from "../bounded-body.ts";
-import { parseAllowedActors, parseServedRepos } from "../config.ts";
+import { parseAllowedActors, parseServedRepos } from "../env-config.ts";
 import { repoKey } from "../repositories.ts";
 import { planWebhook } from "../webhooks/plan.ts";
 import {
 	hasValidWebhookSignatureHeader,
 	verifyWebhookSignatureWebCrypto,
 } from "../webhooks/verify-webcrypto.ts";
+import { json, type RepoNamespace } from "./http.ts";
 
 export interface WebhookEnv<Id = unknown> {
 	PIG_WEBHOOK_SECRET?: string | undefined;
 	PIG_APP_SLUG?: string | undefined;
 	PIG_ALLOWED_ACTORS?: string | undefined;
 	PIG_REPOS?: string | undefined;
-	REPOS: {
-		idFromName(name: string): Id;
-		get(id: Id): {
-			fetch(
-				input: string,
-				init?: {
-					method?: string;
-					headers?: Record<string, string>;
-					body?: RequestInit["body"];
-				},
-			): Promise<Response>;
-		};
-	};
+	REPOS: RepoNamespace<Id>;
 }
 
 export interface WebhookPlanConfig {
@@ -34,10 +23,6 @@ export interface WebhookPlanConfig {
 }
 
 const MAX_WEBHOOK_BODY_BYTES = 10 * 1024 * 1024;
-
-function json(body: unknown, status = 200): Response {
-	return Response.json(body, { status });
-}
 
 export function webhookPlanConfig(
 	env: Pick<WebhookEnv, "PIG_APP_SLUG" | "PIG_ALLOWED_ACTORS" | "PIG_REPOS">,

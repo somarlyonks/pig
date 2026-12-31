@@ -128,14 +128,10 @@ export function classifyGitHubError(error: unknown): ClassifiedGitHubError {
 	const remaining = candidate.response?.headers?.["x-ratelimit-remaining"];
 	const retryAfter = candidate.response?.headers?.["retry-after"];
 
-	if (status === 429 || (status === 403 && (remaining === "0" || retryAfter !== undefined))) {
-		return { status, retryable: true, message };
-	}
-	if (status !== null && status >= 500) {
-		return { status, retryable: true, message };
-	}
-	if (status === null) {
-		return { status, retryable: true, message };
-	}
-	return { status, retryable: false, message };
+	const retryable =
+		status === null ||
+		status >= 500 ||
+		status === 429 ||
+		(status === 403 && (remaining === "0" || retryAfter !== undefined));
+	return { status, retryable, message };
 }

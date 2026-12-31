@@ -14,15 +14,12 @@ import { handleRunner } from "./runner-complete.ts";
 import { createRunnerReposHandler } from "./runner-repos.ts";
 import { bearerEquals } from "../webcrypto-auth.ts";
 import type { CloudflareEnv } from "./env.ts";
+import { json, requireRunnerBearer } from "./http.ts";
 import { IlinkDurableObject } from "./ilink-do.ts";
 import { handleRunnerModelProxy } from "./model-proxy.ts";
 import { RepoDurableObject } from "./repo-do.ts";
 import { handleWebhook } from "./webhook.ts";
 import { errorMessage } from "../error-text.ts";
-
-function json(body: unknown, status = 200): Response {
-	return Response.json(body, { status });
-}
 
 function requireAdmin(request: Request, token: string | undefined): Response | null {
 	if (token && bearerEquals(request.headers.get("authorization"), token)) return null;
@@ -42,11 +39,8 @@ function stubFor(env: CloudflareEnv, repo: string) {
 }
 
 async function handleRunnerConnect(request: Request, env: CloudflareEnv, url: URL): Promise<Response> {
-	const expected = env.PIG_RUNNER_TOKEN?.trim();
-	if (!expected) return json({ error: "no runner is configured" }, 404);
-	if (!bearerEquals(request.headers.get("authorization"), expected)) {
-		return json({ error: "unauthorized" }, 401);
-	}
+	const denied = requireRunnerBearer(request, env.PIG_RUNNER_TOKEN);
+	if (denied) return denied;
 	if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
 		return json({ error: "expected WebSocket upgrade" }, 426);
 	}

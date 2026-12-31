@@ -19,6 +19,21 @@ export function bearerEquals(authorization: string | null | undefined, expected:
 	return tokenEquals(authorization.slice("Bearer ".length).trim(), expected);
 }
 
+/** Length-hiding constant-time string comparison via SHA-256 digests. */
+export async function constantTimeEquals(provided: string, expected: string): Promise<boolean> {
+	const [aBuf, bBuf] = await Promise.all([
+		crypto.subtle.digest("SHA-256", encoder.encode(provided)),
+		crypto.subtle.digest("SHA-256", encoder.encode(expected)),
+	]);
+	const a = new Uint8Array(aBuf);
+	const b = new Uint8Array(bBuf);
+	let diff = 0;
+	for (let index = 0; index < a.length; index += 1) {
+		diff |= a[index]! ^ b[index]!;
+	}
+	return diff === 0;
+}
+
 export async function hmacSha256Hex(
 	secret: string,
 	message: ArrayBuffer | Uint8Array<ArrayBuffer>,

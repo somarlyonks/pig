@@ -1,6 +1,7 @@
 import { readBoundedRequestBody } from "../bounded-body.ts";
 import { parseModelGateway } from "../durable/model-gateway.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
+import { constantTimeEquals } from "../webcrypto-auth.ts";
 
 const MAX_MODEL_PROXY_BODY_BYTES = 20 * 1024 * 1024;
 
@@ -36,21 +37,6 @@ const HOP_BY_HOP_HEADERS = new Set([
 	"upgrade",
 	"content-length",
 ]);
-
-async function constantTimeEquals(provided: string, expected: string): Promise<boolean> {
-	const encoder = new TextEncoder();
-	const [aBuf, bBuf] = await Promise.all([
-		crypto.subtle.digest("SHA-256", encoder.encode(provided)),
-		crypto.subtle.digest("SHA-256", encoder.encode(expected)),
-	]);
-	const a = new Uint8Array(aBuf);
-	const b = new Uint8Array(bBuf);
-	let diff = 0;
-	for (let index = 0; index < a.length; index += 1) {
-		diff |= a[index]! ^ b[index]!;
-	}
-	return diff === 0;
-}
 
 /**
  * Different pi-ai API clients transmit the provider key in different headers
@@ -140,7 +126,7 @@ function resolveUpstreamTarget(provider: string, env: ModelProxyEnv): UpstreamTa
 }
 
 function isSafeSubpath(subpath: string): boolean {
-	if (!subpath || subpath.includes("\\") || subpath.includes("\0")) return false;
+	if (!subpath) return false;
 	let decoded: string;
 	try {
 		decoded = decodeURIComponent(subpath);

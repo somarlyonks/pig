@@ -1,4 +1,10 @@
-import { parseAllowedActors } from "../config.ts";
+import {
+	parseAllowedActors,
+	parseBoundedInt,
+	parseOptionalHttpUrl,
+	parsePositiveInt,
+	parseTablePrefix,
+} from "../env-config.ts";
 import {
 	DEFAULT_ILINK_INSTRUCTIONS,
 	type IlinkAllowedUsers,
@@ -18,29 +24,6 @@ export interface CloudflareIlinkConfig {
 	/** Optional Exa API key for `web_search` and `web_fetch` fallback (or standalone), or null if unset. */
 	exaApiKey: string | null;
 	runtime: IlinkRuntimeConfig;
-}
-
-function positiveInteger(raw: string | undefined, fallback: number, name: string): number {
-	if (raw === undefined || raw.trim() === "") return fallback;
-	const parsed = Number(raw);
-	if (!Number.isInteger(parsed) || parsed <= 0) {
-		throw new Error(`${name} must be a positive integer`);
-	}
-	return parsed;
-}
-
-function boundedNonNegativeInteger(
-	raw: string | undefined,
-	fallback: number,
-	max: number,
-	name: string,
-): number {
-	if (raw === undefined || raw.trim() === "") return fallback;
-	const parsed = Number(raw);
-	if (!Number.isInteger(parsed) || parsed < 0 || parsed > max) {
-		throw new Error(`${name} must be an integer between 0 and ${max}`);
-	}
-	return parsed;
 }
 
 export const DEFAULT_ILINK_COALESCE_MS = 1_500;
@@ -74,32 +57,32 @@ export function cloudflareIlinkConfig(env: CloudflareEnv): CloudflareIlinkConfig
 	if (!secret) {
 		throw new Error("Missing Cloudflare secret PIG_ILINK_SECRET");
 	}
-	const rawRelayUrl = env.PIG_ILINK_RELAY_URL?.trim() || null;
-	if (rawRelayUrl !== null && !/^https?:\/\/[^\s]+$/.test(rawRelayUrl)) {
-		throw new Error("PIG_ILINK_RELAY_URL must be an http(s) URL");
-	}
-	const rawMediaPublicUrl = env.PIG_ILINK_MEDIA_PUBLIC_URL?.trim() || null;
-	if (rawMediaPublicUrl !== null && !/^https?:\/\/[^\s]+$/.test(rawMediaPublicUrl)) {
-		throw new Error("PIG_ILINK_MEDIA_PUBLIC_URL must be an http(s) URL");
-	}
-	const tablePrefix = env.PIG_ILINK_TABLE_PREFIX?.trim() ?? "ilink_";
-	if (tablePrefix !== "" && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tablePrefix)) {
-		throw new Error("PIG_ILINK_TABLE_PREFIX must be a SQLite identifier prefix");
-	}
-	const turnTimeoutSeconds = positiveInteger(
+	const rawRelayUrl = parseOptionalHttpUrl(env.PIG_ILINK_RELAY_URL, "PIG_ILINK_RELAY_URL");
+	const rawMediaPublicUrl = parseOptionalHttpUrl(
+		env.PIG_ILINK_MEDIA_PUBLIC_URL,
+		"PIG_ILINK_MEDIA_PUBLIC_URL",
+	);
+	const tablePrefix = parseTablePrefix(
+		env.PIG_ILINK_TABLE_PREFIX,
+		"ilink_",
+		"PIG_ILINK_TABLE_PREFIX",
+	);
+	const turnTimeoutSeconds = parsePositiveInt(
 		env.PIG_ILINK_TURN_TIMEOUT_SECONDS,
 		120,
 		"PIG_ILINK_TURN_TIMEOUT_SECONDS",
 	);
-	const coalesceMs = boundedNonNegativeInteger(
+	const coalesceMs = parseBoundedInt(
 		env.PIG_ILINK_COALESCE_MS,
 		DEFAULT_ILINK_COALESCE_MS,
+		0,
 		MAX_ILINK_COALESCE_MS,
 		"PIG_ILINK_COALESCE_MS",
 	);
-	const mediaCoalesceMs = boundedNonNegativeInteger(
+	const mediaCoalesceMs = parseBoundedInt(
 		env.PIG_ILINK_MEDIA_COALESCE_MS,
 		coalesceMs === 0 ? 0 : Math.max(coalesceMs, DEFAULT_ILINK_MEDIA_COALESCE_MS),
+		0,
 		MAX_ILINK_COALESCE_MS,
 		"PIG_ILINK_MEDIA_COALESCE_MS",
 	);
@@ -130,9 +113,9 @@ export function cloudflareIlinkConfig(env: CloudflareEnv): CloudflareIlinkConfig
 			instructions: instructionParts.join("\n"),
 			allowedUsers: parseAllowedUsers(env.PIG_ILINK_ALLOW_USERS),
 			mediaPublicUrl: rawMediaPublicUrl,
-			maxTurns: positiveInteger(env.PIG_ILINK_MAX_TURNS, 8, "PIG_ILINK_MAX_TURNS"),
+			maxTurns: parsePositiveInt(env.PIG_ILINK_MAX_TURNS, 8, "PIG_ILINK_MAX_TURNS"),
 			turnTimeoutMs: turnTimeoutSeconds * 1_000,
-			maxDeliveryAttempts: positiveInteger(
+			maxDeliveryAttempts: parsePositiveInt(
 				env.PIG_ILINK_MAX_DELIVERY_ATTEMPTS,
 				5,
 				"PIG_ILINK_MAX_DELIVERY_ATTEMPTS",

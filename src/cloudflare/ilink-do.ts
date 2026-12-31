@@ -14,7 +14,7 @@ import {
 } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { cloudflareIlinkConfig } from "./ilink-config.ts";
-import { createConsoleLogger } from "./logger.ts";
+import { createConsoleLogger } from "../logger.ts";
 import { openDoModels } from "./models.ts";
 
 /**

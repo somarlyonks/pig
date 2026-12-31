@@ -18,7 +18,7 @@ import {
 import { cloudflareConfig } from "./config.ts";
 import { AlarmScheduler, RECOVERY_ALARM_MS, openDoStorage } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
-import { createConsoleLogger } from "./logger.ts";
+import { createConsoleLogger } from "../logger.ts";
 import { openDoModels } from "./models.ts";
 import { handleRunnerComplete } from "./runner-complete.ts";
 import { errorMessage } from "../error-text.ts";

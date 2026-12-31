@@ -43,7 +43,7 @@ export async function resolveServedRepos(options: {
 	let failures = 0;
 	let firstFailure: unknown = null;
 	const usable = installations.filter((installation) => {
-		if ((installation as { suspended_at?: string | null }).suspended_at) {
+		if (installation.suspended_at) {
 			options.logger?.info("Skipping a suspended installation", {
 				installationId: installation.id,
 			});

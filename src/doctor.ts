@@ -66,7 +66,9 @@ export interface DoctorOptions {
 	client(installationId: number): GitHubClient;
 }
 
-async function checkApp(options: DoctorOptions, checks: Check[]): Promise<void> {
+type RecordCheck = (level: CheckLevel, title: string, detail: string) => void;
+
+async function checkApp(options: DoctorOptions, record: RecordCheck): Promise<void> {
 	try {
 		const { data } = await options.app.request("GET /app");
 		const app = data as {
@@ -74,43 +76,31 @@ async function checkApp(options: DoctorOptions, checks: Check[]): Promise<void> 
 			permissions?: Record<string, string>;
 			events?: string[];
 		};
-		checks.push({
-			level: "ok",
-			title: "app credentials",
-			detail: `authenticated as ${app.slug ?? "unknown"}`,
-		});
+		record("ok", "app credentials", `authenticated as ${app.slug ?? "unknown"}`);
 		if (app.slug && app.slug !== options.config.appSlug) {
-			checks.push({
-				level: "fail",
-				title: "app slug",
-				detail: `PIG_APP_SLUG is "${options.config.appSlug}" but the app's slug is "${app.slug}". Mentions, bot self-detection, and duplicate-review detection all depend on it; set PIG_APP_SLUG=${app.slug}`,
-			});
+			record(
+				"fail",
+				"app slug",
+				`PIG_APP_SLUG is "${options.config.appSlug}" but the app's slug is "${app.slug}". Mentions, bot self-detection, and duplicate-review detection all depend on it; set PIG_APP_SLUG=${app.slug}`,
+			);
 		} else if (app.slug) {
-			checks.push({
-				level: "ok",
-				title: "app slug",
-				detail: `mentions use @${app.slug}`,
-			});
+			record("ok", "app slug", `mentions use @${app.slug}`);
 		}
 		const permissions = app.permissions ?? {};
-		const configured = REQUIRED_PERMISSIONS.filter(
-			(requirement) => permissions[requirement.name] !== undefined,
-		).map((requirement) => requirement.name);
 		const missingConfigured = REQUIRED_PERMISSIONS.filter(
 			(requirement) => permissions[requirement.name] === undefined,
 		);
 		if (missingConfigured.length > 0) {
-			checks.push({
-				level: "warn",
-				title: "app permissions declared",
-				detail: `not declared: ${missingConfigured.map((entry) => entry.name).join(", ")} (declared: ${configured.join(", ") || "none"})`,
-			});
+			const configured = REQUIRED_PERMISSIONS.filter(
+				(requirement) => permissions[requirement.name] !== undefined,
+			).map((requirement) => requirement.name);
+			record(
+				"warn",
+				"app permissions declared",
+				`not declared: ${missingConfigured.map((entry) => entry.name).join(", ")} (declared: ${configured.join(", ") || "none"})`,
+			);
 		} else {
-			checks.push({
-				level: "ok",
-				title: "app permissions declared",
-				detail: formatPermissions(permissions),
-			});
+			record("ok", "app permissions declared", formatPermissions(permissions));
 		}
 
 		// Subscribed events are the other half of a working bot: permissions let
@@ -118,80 +108,63 @@ async function checkApp(options: DoctorOptions, checks: Check[]): Promise<void> 
 		const subscribed = new Set(app.events ?? []);
 		const missingEvents = REQUIRED_EVENTS.filter((entry) => !subscribed.has(entry.event));
 		if (missingEvents.length > 0) {
-			checks.push({
-				level: "fail",
-				title: "webhook events subscribed",
-				detail: `missing ${missingEvents
+			record(
+				"fail",
+				"webhook events subscribed",
+				`missing ${missingEvents
 					.map((entry) => `${entry.label} (${entry.event})`)
 					.join(", ")} — enable them under "Subscribe to events" in the App settings`,
-			});
+			);
 		} else {
-			checks.push({
-				level: "ok",
-				title: "webhook events subscribed",
-				detail: REQUIRED_EVENTS.map((entry) => entry.event).join(", "),
-			});
+			record(
+				"ok",
+				"webhook events subscribed",
+				REQUIRED_EVENTS.map((entry) => entry.event).join(", "),
+			);
 		}
 	} catch (error) {
-		checks.push({
-			level: "fail",
-			title: "app credentials",
-			detail: `GET /app failed: ${describe(error)}`,
-		});
+		record("fail", "app credentials", `GET /app failed: ${describe(error)}`);
 	}
 }
 
-async function checkInstallations(options: DoctorOptions, checks: Check[]): Promise<void> {
+async function checkInstallations(options: DoctorOptions, record: RecordCheck): Promise<void> {
 	try {
 		const response = await options.app.request("GET /app/installations");
 		const installations = response.data as { id: number; account?: { login?: string } }[];
-		checks.push({
-			level: installations.length > 0 ? "ok" : "warn",
-			title: "installations",
-			detail:
-				installations.length === 0
-					? "the app is not installed anywhere yet"
-					: installations
-							.map((entry) => `${entry.account?.login ?? entry.id}`)
-							.join(", "),
-		});
+		record(
+			installations.length > 0 ? "ok" : "warn",
+			"installations",
+			installations.length === 0
+				? "the app is not installed anywhere yet"
+				: installations.map((entry) => `${entry.account?.login ?? entry.id}`).join(", "),
+		);
 	} catch (error) {
-		checks.push({
-			level: "fail",
-			title: "installations",
-			detail: `GET /app/installations failed: ${describe(error)}`,
-		});
+		record("fail", "installations", `GET /app/installations failed: ${describe(error)}`);
 	}
 }
 
 async function checkRepository(
 	options: DoctorOptions,
 	repo: string,
-	checks: Check[],
+	record: RecordCheck,
 ): Promise<void> {
+	let owner: string;
+	let name: string;
 	try {
-		splitRepository(repo);
+		({ owner, name } = splitRepository(repo));
 	} catch (error) {
-		checks.push({ level: "fail", title: `repository ${repo}`, detail: describe(error) });
+		record("fail", `repository ${repo}`, describe(error));
 		return;
 	}
 	let installationId: number | null;
 	try {
 		installationId = await options.installation(options.app, repo);
 	} catch (error) {
-		checks.push({
-			level: "fail",
-			title: `repository ${repo}`,
-			detail: `installation lookup failed: ${describe(error)}`,
-		});
+		record("fail", `repository ${repo}`, `installation lookup failed: ${describe(error)}`);
 		return;
 	}
 	if (installationId === null) {
-		checks.push({
-			level: "fail",
-			title: `repository ${repo}`,
-			detail: "PiG is not installed on this repository",
-		});
+		record("fail", `repository ${repo}`, "PiG is not installed on this repository");
 		return;
 	}
 
@@ -199,17 +172,15 @@ async function checkRepository(
 	try {
 		const response = await options.app.request(
 			"POST /app/installations/{installation_id}/access_tokens",
-			{
-				installation_id: installationId,
-			},
+			{ installation_id: installationId },
 		);
 		token = response.data as { permissions?: Record<string, string> };
 	} catch (error) {
-		checks.push({
-			level: "fail",
-			title: `repository ${repo}`,
-			detail: `could not create an installation token: ${describe(error)}`,
-		});
+		record(
+			"fail",
+			`repository ${repo}`,
+			`could not create an installation token: ${describe(error)}`,
+		);
 		return;
 	}
 
@@ -218,91 +189,82 @@ async function checkRepository(
 		(requirement) => !permissionSatisfied(granted[requirement.name], requirement.level),
 	);
 	const excess = EXCESS_PERMISSIONS.filter(
-		(name) => granted[name] !== undefined && granted[name] !== "read",
+		(perm) => granted[perm] !== undefined && granted[perm] !== "read",
 	);
 	if (excess.length > 0) {
-		checks.push({
-			level: "warn",
-			title: `excess permissions for ${repo}`,
-			detail: `PiG never uses ${excess.join(", ")}; reduce them in the App settings`,
-		});
+		record(
+			"warn",
+			`excess permissions for ${repo}`,
+			`PiG never uses ${excess.join(", ")}; reduce them in the App settings`,
+		);
 	}
 	if (missing.length === 0) {
-		checks.push({
-			level: "ok",
-			title: `permissions for ${repo}`,
-			detail: formatPermissions(granted),
-		});
+		record("ok", `permissions for ${repo}`, formatPermissions(granted));
 	} else {
-		checks.push({
-			level: "fail",
-			title: `permissions for ${repo}`,
-			detail: `missing ${missing
+		record(
+			"fail",
+			`permissions for ${repo}`,
+			`missing ${missing
 				.map((entry) => `${entry.name}: ${entry.level} (${entry.why})`)
 				.join("; ")} — granted: ${formatPermissions(granted)}`,
-		});
+		);
 	}
 
 	try {
-		const { owner, name } = splitRepository(repo);
 		const client = options.client(installationId);
 		const { data } = await client.repos.get({ owner, repo: name });
-		checks.push({
-			level: "ok",
-			title: `repository ${repo}`,
-			detail: `default branch ${data.default_branch}${data.archived ? " (archived!)" : ""}`,
-		});
+		record(
+			"ok",
+			`repository ${repo}`,
+			`default branch ${data.default_branch}${data.archived ? " (archived!)" : ""}`,
+		);
 		if (data.archived) {
-			checks.push({
-				level: "warn",
-				title: `repository ${repo} archived`,
-				detail: "PiG rejects archived repositories",
-			});
+			record("warn", `repository ${repo} archived`, "PiG rejects archived repositories");
 		}
 		const configFile = await client.repos
 			.getContent({ owner, repo: name, path: ".pig.yml" })
 			.catch(() => null);
-		checks.push({
-			level: "ok",
-			title: `.pig.yml for ${repo}`,
-			detail: configFile ? "present on the default branch" : "absent, defaults apply",
-		});
+		record(
+			"ok",
+			`.pig.yml for ${repo}`,
+			configFile ? "present on the default branch" : "absent, defaults apply",
+		);
 	} catch (error) {
-		checks.push({
-			level: "fail",
-			title: `repository ${repo}`,
-			detail: `cannot read the repository: ${describe(error)}`,
-		});
+		record("fail", `repository ${repo}`, `cannot read the repository: ${describe(error)}`);
 	}
 }
 
-async function checkModel(options: DoctorOptions, checks: Check[]): Promise<void> {
+async function checkModel(options: DoctorOptions, record: RecordCheck): Promise<void> {
 	try {
-		const resolved = await resolveModel(options.models, options.config.model ?? null, options.config.thinking ?? null);
-		checks.push({
-			level: "ok",
-			title: "model",
-			detail: `${resolved.model.provider}/${resolved.model.id}${resolved.thinking ? ` (${resolved.thinking})` : ""}`,
-		});
+		const resolved = await resolveModel(
+			options.models,
+			options.config.model ?? null,
+			options.config.thinking ?? null,
+		);
+		record(
+			"ok",
+			"model",
+			`${resolved.model.provider}/${resolved.model.id}${resolved.thinking ? ` (${resolved.thinking})` : ""}`,
+		);
 	} catch (error) {
-		checks.push({
-			level: "fail",
-			title: "model",
-			detail: `${describe(error)} — set a provider key, PIG_MODEL, or PIG_MODEL_GATEWAY`,
-		});
+		record(
+			"fail",
+			"model",
+			`${describe(error)} — set a provider key, PIG_MODEL, or PIG_MODEL_GATEWAY`,
+		);
 	}
 }
 
-function checkWebhook(options: DoctorOptions, checks: Check[]): void {
+function checkWebhook(options: DoctorOptions, record: RecordCheck): void {
 	if (!options.config.webhookSecret) {
-		checks.push({ level: "fail", title: "webhook secret", detail: "PIG_WEBHOOK_SECRET is not set" });
+		record("fail", "webhook secret", "PIG_WEBHOOK_SECRET is not set");
 		return;
 	}
-	checks.push({
-		level: "ok",
-		title: "webhook secret",
-		detail: "configured; point the app's webhook at https://<your-host>/api/github/webhooks",
-	});
+	record(
+		"ok",
+		"webhook secret",
+		"configured; point the app's webhook at https://<your-host>/api/github/webhooks",
+	);
 }
 
 function describe(error: unknown): string {
@@ -318,20 +280,22 @@ function describe(error: unknown): string {
 }
 
 export async function runDoctor(options: DoctorOptions): Promise<Check[]> {
-	const checks: Check[] = [
-		{
-			level: "ok",
-			title: "config",
-			detail: `app id ${options.config.appId}, slug ${options.config.appSlug}, prefix ${options.config.tablePrefix || "(none)"}`,
-		},
-	];
-	await checkApp(options, checks);
-	await checkInstallations(options, checks);
+	const checks: Check[] = [];
+	const record: RecordCheck = (level, title, detail) => {
+		checks.push({ level, title, detail });
+	};
+	record(
+		"ok",
+		"config",
+		`app id ${options.config.appId}, slug ${options.config.appSlug}, prefix ${options.config.tablePrefix || "(none)"}`,
+	);
+	await checkApp(options, record);
+	await checkInstallations(options, record);
 	for (const repo of options.repos) {
-		await checkRepository(options, repo, checks);
+		await checkRepository(options, repo, record);
 	}
-	await checkModel(options, checks);
-	checkWebhook(options, checks);
+	await checkModel(options, record);
+	checkWebhook(options, record);
 	return checks;
 }
 
