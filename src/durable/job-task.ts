@@ -1,4 +1,3 @@
-import type { GitHubClient } from "../github/app.ts";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai/models";
@@ -15,7 +14,11 @@ import {
 import type { AppConfig } from "../config.ts";
 import { fetchRepository, splitRepository, type RepositoryInfo } from "../github/repo.ts";
 import type { RepoConfigLoader } from "../github/repo-config.ts";
-import type { GitHubClients } from "../github/app.ts";
+import type { GitHubClient, GitHubClients } from "../github/app.ts";
+import {
+	createInstallationTokenProvider,
+	type InstallationTokenResponse,
+} from "../github/auth.ts";
 import type { JobRequest } from "../jobs/types.ts";
 import type {
 	AgentSettings,
@@ -29,7 +32,6 @@ import {
 	briefIdFor,
 	type BriefRunner,
 	type BriefRunnerFactory,
-	type RunnerBriefTransport,
 } from "../jobs/brief.ts";
 import {
 	PermanentJobError,
@@ -100,30 +102,31 @@ export interface JobTaskDeps {
 	crashHooks?: JobCrashHooks;
 }
 
-async function getInstallationToken(
-	deps: JobTaskDeps,
-	cache: Map<number, { token: string; expiresAt: number }>,
-	installationId: number,
-): Promise<string> {
-	const cached = cache.get(installationId);
-	if (cached && cached.expiresAt > Date.now() + 5 * 60_000) {
-		return cached.token;
+type InstallationTokenLookup = (installationId: number) => Promise<string>;
+
+function createInstallationTokenLookup(clients: GitHubClients): InstallationTokenLookup {
+	if (clients.installationToken) {
+		const lookup = clients.installationToken.bind(clients);
+		return (installationId) => lookup(installationId);
 	}
-	const response = await deps.clients.app.request(
-		"POST /app/installations/{installation_id}/access_tokens",
-		{ installation_id: installationId },
-	);
-	const data = response.data as { token?: unknown; expires_at?: unknown };
-	if (typeof data.token !== "string" || data.token === "") {
-		throw new Error("GitHub did not return an installation token.");
-	}
-	const expiresAt =
-		typeof data.expires_at === "string" ? Date.parse(data.expires_at) : Number.NaN;
-	cache.set(installationId, {
-		token: data.token,
-		expiresAt: Number.isFinite(expiresAt) ? expiresAt : Date.now() + 50 * 60_000,
-	});
-	return data.token;
+	const fallbackProviders = new Map<number, () => Promise<string>>();
+	return (installationId) => {
+		let provider = fallbackProviders.get(installationId);
+		if (!provider) {
+			provider = createInstallationTokenProvider({
+				installationId,
+				exchangeToken: async (id) => {
+					const response = await clients.app.request<InstallationTokenResponse>(
+						"POST /app/installations/{installation_id}/access_tokens",
+						{ installation_id: id },
+					);
+					return response.data;
+				},
+			});
+			fallbackProviders.set(installationId, provider);
+		}
+		return provider();
+	};
 }
 
 interface ResolvedJobSettings {
@@ -400,13 +403,9 @@ function workspaceFactoryFor(coding: CodingHost): WorkspaceFactory | null {
 	return coding.kind === "local" ? coding.workspaceFactory : null;
 }
 
-function runnerTransportFor(coding: CodingHost): RunnerBriefTransport | null {
-	return coding.kind === "remote" ? coding.transport : null;
-}
-
 function buildBriefRunner(
 	deps: JobTaskDeps,
-	tokens: Map<number, { token: string; expiresAt: number }>,
+	getGitToken: InstallationTokenLookup,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
@@ -445,7 +444,7 @@ function buildBriefRunner(
 			(deps.coding.kind === "remote"
 				? deps.coding.remoteUrlForRepo?.(task.input.repo)
 				: undefined) ?? `https://github.com/${task.input.repo}.git`,
-		getGitToken: () => getInstallationToken(deps, tokens, task.input.installationId),
+		getGitToken: () => getGitToken(task.input.installationId),
 		addEvent: base.addEvent,
 		recordCacheMetrics: async (metrics) => {
 			await runtime.commit(async (tx) => {
@@ -462,7 +461,7 @@ function buildBriefRunner(
 function buildCodingContext(
 	base: OrchestrationContext,
 	deps: JobTaskDeps,
-	tokens: Map<number, { token: string; expiresAt: number }>,
+	getGitToken: InstallationTokenLookup,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
@@ -471,7 +470,7 @@ function buildCodingContext(
 ): CodingJobContext {
 	const brief = buildBriefRunner(
 		deps,
-		tokens,
+		getGitToken,
 		task,
 		runtime,
 		context,
@@ -492,7 +491,7 @@ function buildCodingContext(
 
 async function runHandler(
 	deps: JobTaskDeps,
-	tokens: Map<number, { token: string; expiresAt: number }>,
+	getGitToken: InstallationTokenLookup,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
@@ -520,7 +519,7 @@ async function runHandler(
 	const coding = buildCodingContext(
 		base,
 		deps,
-		tokens,
+		getGitToken,
 		task,
 		runtime,
 		context,
@@ -644,9 +643,30 @@ async function cleanupJobWorkspace(
 	}
 }
 
+async function persistResolvedIntent(
+	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
+	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
+	context: Context,
+	resolvedIntent: JsonValue,
+): Promise<void> {
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
+		doc.resolvedIntent = resolvedIntent;
+		doc.updatedAt = runtime.now();
+		await patchRepoJobIndex(
+			tx,
+			task.input.repo,
+			task.id,
+			{ kind: resolvedJobKind(task.input, doc.resolvedIntent) },
+			() => fallbackIndexEntry(task, doc),
+		);
+		return undefined;
+	}, context);
+}
+
 async function runPhase(
 	deps: JobTaskDeps,
-	tokens: Map<number, { token: string; expiresAt: number }>,
+	getGitToken: InstallationTokenLookup,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
@@ -782,19 +802,7 @@ async function runPhase(
 						return;
 					}
 				} else if (resolvedNow !== null) {
-					await runtime.commit(async (tx) => {
-						const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-						doc.resolvedIntent = resolvedNow;
-						doc.updatedAt = runtime.now();
-						await patchRepoJobIndex(
-							tx,
-							task.input.repo,
-							task.id,
-							{ kind: resolvedJobKind(task.input, doc.resolvedIntent) },
-							() => fallbackIndexEntry(task, doc),
-						);
-						return undefined;
-					}, context);
+					await persistResolvedIntent(task, runtime, context, resolvedNow);
 				}
 				if (shouldAck(request)) {
 					await progress.update(ackText(request));
@@ -805,19 +813,7 @@ async function runPhase(
 					prepared.resolvedModel = resolved.model;
 				}
 			} else if (resolvedNow !== null) {
-				await runtime.commit(async (tx) => {
-					const doc = await tx.doc(JobDoc, jobKey(task.id), null);
-					doc.resolvedIntent = resolvedNow;
-					doc.updatedAt = runtime.now();
-					await patchRepoJobIndex(
-						tx,
-						task.input.repo,
-						task.id,
-						{ kind: resolvedJobKind(task.input, doc.resolvedIntent) },
-						() => fallbackIndexEntry(task, doc),
-					);
-					return undefined;
-				}, context);
+				await persistResolvedIntent(task, runtime, context, resolvedNow);
 			}
 		}
 		const workspaceFactory = workspaceFactoryFor(deps.coding);
@@ -832,13 +828,12 @@ async function runPhase(
 				taskId: task.id,
 				attempt: state.attempt,
 				signal: runtime.signal,
-				getGitToken: () =>
-					getInstallationToken(deps, tokens, task.input.installationId),
+				getGitToken: () => getGitToken(task.input.installationId),
 			});
 		}
 		const outcome = await runHandler(
 			deps,
-			tokens,
+			getGitToken,
 			task,
 			runtime,
 			context,
@@ -895,7 +890,7 @@ async function runPhase(
 
 async function abortPhase(
 	deps: JobTaskDeps,
-	tokens: Map<number, { token: string; expiresAt: number }>,
+	getGitToken: InstallationTokenLookup,
 	task: RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>,
 	runtime: TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>,
 	context: Context,
@@ -920,29 +915,24 @@ async function abortPhase(
 			? (jobDoc.resolvedIntent as { kind: string }).kind
 			: null;
 	if (
-		runsCoding(deps) &&
-		(input.request.kind === "work" ||
-			input.request.kind === "review" ||
-			resolvedIntentKind === "work" ||
-			resolvedIntentKind === "review")
+		input.request.kind === "work" ||
+		input.request.kind === "review" ||
+		resolvedIntentKind === "work" ||
+		resolvedIntentKind === "review"
 	) {
-		const transport = runnerTransportFor(deps.coding);
-		const workspaceFactory = workspaceFactoryFor(deps.coding);
-		if (transport) {
+		if (deps.coding.kind === "remote") {
 			// One attempt runs one brief, so one cancellation is the whole fan-out.
 			const briefId = briefIdFor(input.repo, jobKey(task.id), task.state.checkpoint.attempt);
-			await Promise.allSettled([transport.cancelBrief(briefId)]);
-		}
-		if (!transport && workspaceFactory) {
+			await Promise.allSettled([deps.coding.transport.cancelBrief(briefId)]);
+		} else if (deps.coding.kind === "local") {
 			try {
-				const workspace = await workspaceFactory({
+				const workspace = await deps.coding.workspaceFactory({
 					config: deps.config,
 					input,
 					taskId: task.id,
 					attempt: task.state.checkpoint.attempt,
 					signal: runtime.signal,
-					getGitToken: () =>
-						getInstallationToken(deps, tokens, input.installationId),
+					getGitToken: () => getGitToken(input.installationId),
 				});
 				await workspace.cleanup();
 			} catch (error) {
@@ -979,7 +969,7 @@ async function abortPhase(
 }
 
 export function createJobTask(deps: JobTaskDeps): JobTaskDefinition {
-	const tokens = new Map<number, { token: string; expiresAt: number }>();
+	const getGitToken = createInstallationTokenLookup(deps.clients);
 	return defineTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>({
 		name: jobTaskNameFor(deps.coding),
 		version: 1,
@@ -989,8 +979,8 @@ export function createJobTask(deps: JobTaskDeps): JobTaskDefinition {
 			attempt: 1,
 		}),
 		phases: {
-			run: (task, runtime, context) => runPhase(deps, tokens, task, runtime, context),
+			run: (task, runtime, context) => runPhase(deps, getGitToken, task, runtime, context),
 		},
-		abort: (task, runtime, context) => abortPhase(deps, tokens, task, runtime, context),
+		abort: (task, runtime, context) => abortPhase(deps, getGitToken, task, runtime, context),
 	});
 }

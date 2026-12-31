@@ -323,33 +323,27 @@ export interface CreateGitHubClientOptions {
 	fetch?: typeof globalThis.fetch | undefined;
 }
 
-function encodePathValue(key: string, value: string): string {
-	if (key === "path") {
-		return value
-			.split("/")
-			.map((segment) => {
-				if (segment === "." || segment === "..") {
-					throw new Error(`Invalid GitHub route parameter "${key}": dot-segments are not allowed`);
-				}
-				return encodeURIComponent(segment);
-			})
-			.join("/");
-	}
-	if (value === "." || value === "..") {
+function encodeSegment(key: string, segment: string): string {
+	if (segment === "." || segment === "..") {
 		throw new Error(`Invalid GitHub route parameter "${key}": dot-segments are not allowed`);
 	}
-	return encodeURIComponent(value);
+	return encodeURIComponent(segment);
+}
+
+function encodePathValue(key: string, value: string): string {
+	return key === "path"
+		? value
+				.split("/")
+				.map((segment) => encodeSegment(key, segment))
+				.join("/")
+		: encodeSegment(key, value);
 }
 
 function parseRoute(route: string): { method: string; pathTemplate: string; isAbsolute: boolean } {
 	const trimmed = route.trim();
 	const spaceIndex = trimmed.indexOf(" ");
-	if (spaceIndex === -1) {
-		const isAbsolute = trimmed.startsWith("https://") || trimmed.startsWith("http://");
-		return { method: "GET", pathTemplate: trimmed, isAbsolute };
-	}
-	const method = trimmed.slice(0, spaceIndex).toUpperCase();
-	const pathTemplate = trimmed.slice(spaceIndex + 1).trim();
+	const method = spaceIndex === -1 ? "GET" : trimmed.slice(0, spaceIndex).toUpperCase();
+	const pathTemplate = spaceIndex === -1 ? trimmed : trimmed.slice(spaceIndex + 1).trim();
 	const isAbsolute = pathTemplate.startsWith("https://") || pathTemplate.startsWith("http://");
 	return { method, pathTemplate, isAbsolute };
 }
@@ -434,22 +428,22 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 					`${baseUrl}${interpolatedPath.startsWith("/") ? interpolatedPath : `/${interpolatedPath}`}`,
 				);
 
-		const headersMap = new Map<string, string>([
-			["accept", "application/vnd.github+json"],
-			["user-agent", GITHUB_USER_AGENT],
-			["x-github-api-version", GITHUB_API_VERSION],
-		]);
+		const requestHeaders: Record<string, string> = {
+			accept: "application/vnd.github+json",
+			"user-agent": GITHUB_USER_AGENT,
+			"x-github-api-version": GITHUB_API_VERSION,
+		};
 
 		if (customHeaders) {
 			for (const [key, value] of Object.entries(customHeaders)) {
 				if (value !== undefined && value !== null) {
-					headersMap.set(key.toLowerCase(), String(value));
+					requestHeaders[key.toLowerCase()] = String(value);
 				}
 			}
 		}
 
 		const token = await options.getToken();
-		headersMap.set("authorization", `Bearer ${token}`);
+		requestHeaders["authorization"] = `Bearer ${token}`;
 
 		let body: string | undefined;
 		if (method === "GET" || method === "HEAD") {
@@ -458,14 +452,9 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 			}
 		} else if (Object.keys(remaining).length > 0) {
 			body = JSON.stringify(remaining);
-			if (!headersMap.has("content-type")) {
-				headersMap.set("content-type", "application/json");
+			if (!("content-type" in requestHeaders)) {
+				requestHeaders["content-type"] = "application/json";
 			}
-		}
-
-		const requestHeaders: Record<string, string> = {};
-		for (const [key, value] of headersMap) {
-			requestHeaders[key] = value;
 		}
 
 		const response = await fetchImpl(url.toString(), {
@@ -503,33 +492,15 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 		}
 
 		const resolvedUrl = url.toString();
-		if (response.status === 204 || responseHeaders["content-length"] === "0") {
-			return recordResponse(
-				{
-					data: undefined as T,
-					status: response.status,
-					headers: responseHeaders,
-				},
-				resolvedUrl,
-			);
-		}
-
-		const requestedAccept = headersMap.get("accept");
-		const contentType = responseHeaders["content-type"] ?? "";
-		if (isPlainTextAccept(requestedAccept) || (contentType !== "" && !contentType.includes("json"))) {
+		let data: unknown;
+		if (response.status !== 204 && responseHeaders["content-length"] !== "0") {
 			const text = await response.text();
-			return recordResponse(
-				{
-					data: text as T,
-					status: response.status,
-					headers: responseHeaders,
-				},
-				resolvedUrl,
-			);
+			const contentType = responseHeaders["content-type"] ?? "";
+			const isPlainText =
+				isPlainTextAccept(requestHeaders["accept"]) ||
+				(contentType !== "" && !contentType.includes("json"));
+			data = isPlainText ? text : text === "" ? undefined : JSON.parse(text);
 		}
-
-		const text = await response.text();
-		const data = text === "" ? undefined : JSON.parse(text);
 		return recordResponse(
 			{
 				data: data as T,

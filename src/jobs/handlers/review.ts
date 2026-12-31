@@ -1,11 +1,5 @@
 import type { GitHubClient } from "../../github/app.ts";
-import {
-	extractJsonObject,
-	parseReviewContent,
-	parseReviewRecord,
-	type ReviewFinding,
-	type ReviewResult,
-} from "../../agent/contract.ts";
+import type { ReviewFinding, ReviewResult } from "../../agent/contract.ts";
 import {
 	isValidReviewLocation,
 	isSafeRepositoryPath,
@@ -76,24 +70,17 @@ async function unwrapSettled<T>(promise: Promise<SettledResult<T>>): Promise<T> 
 	return settled.value;
 }
 
-interface PrefetchedReviewSetup {
-	gitToken: Promise<SettledResult<string>>;
-	changedFiles: Promise<SettledResult<ChangedFile[]>> | null;
-}
-
-function mapChangedFile(file: {
-	filename: string;
-	status: string;
-	additions: number;
-	deletions: number;
-}): ChangedFile {
-	return {
-		filename: file.filename,
-		status: file.status,
-		additions: file.additions,
-		deletions: file.deletions,
-	};
-}
+type PrefetchedReviewSetup =
+	| {
+			mode: "prepare";
+			prepareReview: NonNullable<CodingJobContext["brief"]["prepareReview"]>;
+			gitToken: Promise<SettledResult<string>>;
+	  }
+	| {
+			mode: "remote";
+			gitToken: Promise<SettledResult<string>>;
+			changedFiles: Promise<SettledResult<ChangedFile[]>>;
+	  };
 
 async function fetchChangedFiles(
 	octokit: GitHubClient,
@@ -103,57 +90,44 @@ async function fetchChangedFiles(
 	expectedCount?: number,
 ): Promise<ChangedFile[]> {
 	const maxPages = Math.ceil(MAX_FILES / 100);
-	if (expectedCount !== undefined && Number.isInteger(expectedCount) && expectedCount >= 0) {
-		const pageCount = Math.max(1, Math.min(maxPages, Math.ceil(expectedCount / 100)));
-		const pages = await Promise.all(
-			Array.from({ length: pageCount }, (_, index) =>
-				octokit.pulls.listFiles({
-					owner,
-					repo,
-					pull_number: pullNumber,
-					per_page: 100,
-					page: index + 1,
-				}),
-			),
-		);
-		const files: ChangedFile[] = [];
-		for (const { data } of pages) {
-			for (const file of data) {
-				files.push(mapChangedFile(file));
-			}
-		}
-		// Self-correct if `changed_files` from `pulls.get` was stale or a push landed
-		// before `pulls.listFiles`: a full last page means more files may follow.
-		let lastPageLength = pages[pages.length - 1]?.data.length ?? 0;
-		for (let page = pageCount + 1; lastPageLength === 100 && page <= maxPages; page += 1) {
-			const { data } = await octokit.pulls.listFiles({
-				owner,
-				repo,
-				pull_number: pullNumber,
-				per_page: 100,
-				page,
-			});
-			for (const file of data) {
-				files.push(mapChangedFile(file));
-			}
-			lastPageLength = data.length;
-		}
-		return files.slice(0, MAX_FILES);
-	}
-
-	const files: ChangedFile[] = [];
-	for (let page = 1; page <= maxPages; page += 1) {
-		const { data } = await octokit.pulls.listFiles({
+	const fetchPage = (page: number) =>
+		octokit.pulls.listFiles({
 			owner,
 			repo,
 			pull_number: pullNumber,
 			per_page: 100,
 			page,
 		});
+	const pageCount =
+		expectedCount !== undefined && Number.isInteger(expectedCount) && expectedCount >= 0
+			? Math.max(1, Math.min(maxPages, Math.ceil(expectedCount / 100)))
+			: 1;
+	const pages = await Promise.all(
+		Array.from({ length: pageCount }, (_, index) => fetchPage(index + 1)),
+	);
+	const files: ChangedFile[] = [];
+	const pushPage = (
+		data: { filename: string; status: string; additions: number; deletions: number }[],
+	) => {
 		for (const file of data) {
-			files.push(mapChangedFile(file));
+			files.push({
+				filename: file.filename,
+				status: file.status,
+				additions: file.additions,
+				deletions: file.deletions,
+			});
 		}
-		if (data.length < 100) break;
+	};
+	for (const { data } of pages) {
+		pushPage(data);
+	}
+	// Self-correct if `changed_files` was omitted, stale, or a push landed before
+	// `pulls.listFiles`: a full last page means more files may follow.
+	let lastPageLength = pages[pages.length - 1]?.data.length ?? 0;
+	for (let page = pageCount + 1; lastPageLength >= 100 && page <= maxPages; page += 1) {
+		const { data } = await fetchPage(page);
+		pushPage(data);
+		lastPageLength = data.length;
 	}
 	return files.slice(0, MAX_FILES);
 }
@@ -512,13 +486,19 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 	// exchange for saving a full serial round trip on every non-duplicate review.
 	// Wrapping in `settleCall` prevents unhandled rejections if `existingReview`
 	// short-circuits or throws before `executeReview` unwraps them.
-	const prefetched: PrefetchedReviewSetup = {
-		gitToken: settleCall(() =>
-			context.brief.getGitToken ? context.brief.getGitToken() : Promise.resolve(""),
-		),
-		changedFiles: context.brief.prepareReview
-			? null
-			: settleCall(() =>
+	const gitToken = settleCall(() =>
+		context.brief.getGitToken ? context.brief.getGitToken() : Promise.resolve(""),
+	);
+	const prefetched: PrefetchedReviewSetup = context.brief.prepareReview
+		? {
+				mode: "prepare",
+				prepareReview: context.brief.prepareReview.bind(context.brief),
+				gitToken,
+			}
+		: {
+				mode: "remote",
+				gitToken,
+				changedFiles: settleCall(() =>
 					fetchChangedFiles(
 						context.octokit,
 						owner,
@@ -527,7 +507,7 @@ export async function runReviewJob(context: CodingJobContext): Promise<JobOutcom
 						pullRequest.changed_files,
 					),
 				),
-	};
+			};
 
 	const existingReview = await existingReviewPromise;
 	if (existingReview) {
@@ -581,6 +561,13 @@ function assertReviewBriefSucceeded(
 	assertBriefCompleted(briefResult, "Pi could not finish this review.");
 }
 
+function diffTooLargeOutcome(request: ReviewJobRequest): JobOutcome {
+	if (request.auto) {
+		return skippedOutcome("The pull request diff is too large for an automatic review.");
+	}
+	throw new PermanentJobError("The pull request diff is too large to review.");
+}
+
 async function executeReview(
 	context: CodingJobContext,
 	request: ReviewJobRequest,
@@ -601,9 +588,9 @@ async function executeReview(
 	let changedFiles: ChangedFile[];
 	let gitToken: string;
 
-	if (brief.prepareReview) {
+	if (prefetched.mode === "prepare") {
 		[preparation, gitToken] = await Promise.all([
-			brief.prepareReview({
+			prefetched.prepareReview({
 				prNumber: pullRequest.number,
 				baseRef: pullRequest.base.ref,
 				baseSha: pullRequest.base.sha,
@@ -619,10 +606,7 @@ async function executeReview(
 			unwrapSettled(prefetched.gitToken),
 		]);
 		if (preparation.status === "diff_too_large") {
-			if (request.auto) {
-				return skippedOutcome("The pull request diff is too large for an automatic review.");
-			}
-			throw new PermanentJobError("The pull request diff is too large to review.");
+			return diffTooLargeOutcome(request);
 		}
 		changedFiles = preparation.changedFiles
 			? preparation.changedFiles.slice(0, MAX_FILES)
@@ -636,15 +620,7 @@ async function executeReview(
 	} else {
 		preparation = { status: "ready", diffTruncated: false };
 		[changedFiles, gitToken] = await Promise.all([
-			prefetched.changedFiles
-				? unwrapSettled(prefetched.changedFiles)
-				: fetchChangedFiles(
-						context.octokit,
-						owner,
-						repo,
-						pullRequest.number,
-						pullRequest.changed_files,
-					),
+			unwrapSettled(prefetched.changedFiles),
 			unwrapSettled(prefetched.gitToken),
 		]);
 	}
@@ -708,10 +684,7 @@ async function executeReview(
 		await brief.recordCacheMetrics(result.cacheMetrics).catch(() => undefined);
 	}
 	if (result.diffTooLarge) {
-		if (request.auto) {
-			return skippedOutcome("The pull request diff is too large for an automatic review.");
-		}
-		throw new PermanentJobError("The pull request diff is too large to review.");
+		return diffTooLargeOutcome(request);
 	}
 	assertReviewBriefSucceeded(result, changedFiles.length, budget);
 	if (!result.review) {
@@ -812,12 +785,6 @@ async function finalizeReview(
 		context.logger.warn("Inline review comments were rejected; retrying as a single review body", {
 			error,
 		});
-		const fallbackBody = buildReviewBody(
-			parsed.summary,
-			normalized.inline,
-			normalized.demoted,
-			pullRequest.head.sha,
-		);
 		const fallbackSections = normalized.inline.map((finding) => {
 			return `#### \`${finding.path}:${finding.line}\` (${severityLabel(finding.severity)})\n\n${finding.body}`;
 		});
@@ -826,7 +793,7 @@ async function finalizeReview(
 			repo,
 			pull_number: pullRequest.number,
 			commit_id: pullRequest.head.sha,
-			body: `${fallbackBody}\n\n### Inline findings\n\n${fallbackSections.join("\n\n")}` ,
+			body: `${body}\n\n### Inline findings\n\n${fallbackSections.join("\n\n")}`,
 			event,
 			comments: [],
 		});

@@ -139,13 +139,19 @@ function truncateText(text: string | null | undefined, limit: number): string {
 	return trimmed.length > limit ? `${trimmed.slice(0, limit - 1)}…` : trimmed;
 }
 
-function formatComments(
-	comments: { user: string; body: string | null }[],
+function formatConversation(
+	context: CodingJobContext,
+	comments: { id: number; user?: { login?: string | null } | null; body?: string | null }[],
 	limit: number,
 ): string {
+	const botLogin = `${context.appSlug}[bot]`.toLowerCase();
 	return comments
+		.filter((comment) => {
+			const login = comment.user?.login?.toLowerCase() ?? "";
+			return login !== botLogin && comment.id !== context.request.trigger.commentId;
+		})
 		.slice(-limit)
-		.map((comment) => `@${comment.user}: ${truncateText(comment.body, 1200)}`)
+		.map((comment) => `@${comment.user?.login ?? "unknown"}: ${truncateText(comment.body ?? "", 1200)}`)
 		.join("\n\n");
 }
 
@@ -274,16 +280,7 @@ async function fetchIssueContext(
 		throw commentsResult.reason;
 	}
 	const comments = commentsResult.value.data;
-	const botLogin = `${context.appSlug}[bot]`.toLowerCase();
-	const conversation = formatComments(
-		comments
-			.filter((comment) => {
-				const login = comment.user?.login?.toLowerCase() ?? "";
-				return login !== botLogin && comment.id !== context.request.trigger.commentId;
-			})
-			.map((comment) => ({ user: comment.user?.login ?? "unknown", body: comment.body ?? "" })),
-		10,
-	);
+	const conversation = formatConversation(context, comments, 10);
 
 	return {
 		sourceType: "issue",
@@ -345,16 +342,7 @@ async function fetchPullRequestContext(
 		}),
 	]);
 
-	const botLogin = `${context.appSlug}[bot]`.toLowerCase();
-	const conversation = formatComments(
-		comments
-			.filter((comment) => {
-				const login = comment.user?.login?.toLowerCase() ?? "";
-				return login !== botLogin && comment.id !== context.request.trigger.commentId;
-			})
-			.map((comment) => ({ user: comment.user?.login ?? "unknown", body: comment.body ?? "" })),
-		8,
-	);
+	const conversation = formatConversation(context, comments, 8);
 	const reviewThread = [
 		...reviews.slice(-5).map((review) => {
 			const body = truncateText(review.body, 800);
