@@ -16,7 +16,7 @@ import type {
 import type { AgentRunResult } from "../jobs/context.ts";
 import { PermanentJobError } from "../jobs/errors.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
-import { isCheckoutPathError } from "./repo-workspace.ts";
+import { isCheckoutPathError } from "../checkout-path.ts";
 import type { JobWorkspace } from "./workspace.ts";
 import { runDurableAgent } from "./agent.ts";
 import {

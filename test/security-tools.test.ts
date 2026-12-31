@@ -44,12 +44,14 @@ import {
 	createWorkTools,
 	isAllowedReviewWritePath,
 } from "../src/durable/tools.ts";
-import { isPathInsideCheckout, isSafeReviewWriteTarget } from "../src/checkout-path.ts";
 import {
+	isPathInsideCheckout,
+	isSafeReviewWriteTarget,
+	isWithinRoot,
 	readCheckoutTextFile,
 	removeCheckoutPath,
 	writeCheckoutFile,
-} from "../src/durable/repo-workspace.ts";
+} from "../src/checkout-path.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -716,6 +718,22 @@ test("isPathInsideCheckout rejects empty, null-byte, home, file://, traversal, a
 	} finally {
 		rmSync(base, { recursive: true, force: true });
 	}
+});
+
+test("isWithinRoot enforces root-inclusive and strict-child containment modes", () => {
+	const root = join(tmpdir(), "pig-containment-root");
+	const sibling = join(tmpdir(), "pig-containment-root-sibling");
+
+	assert.equal(isWithinRoot(root, root, "inclusive"), true);
+	assert.equal(isWithinRoot(root, root, "strict-child"), false);
+	assert.equal(isWithinRoot(root, join(root, "src", "app.ts"), "inclusive"), true);
+	assert.equal(isWithinRoot(root, join(root, "src", "app.ts"), "strict-child"), true);
+	assert.equal(isWithinRoot(root, join(root, "..dotdot"), "strict-child"), true);
+	assert.equal(isWithinRoot(root, sibling, "inclusive"), false);
+	assert.equal(isWithinRoot(root, join(sibling, "file.ts"), "inclusive"), false);
+	assert.equal(isWithinRoot(root, join(sibling, "file.ts"), "strict-child"), false);
+	assert.equal(isWithinRoot(root, join(root, "..", "other"), "inclusive"), false);
+	assert.equal(isWithinRoot(root, join(root, "..", "other"), "strict-child"), false);
 });
 
 test("createReviewTools blocks read escapes (absolute, ../, ~/, file://, symlink) and allows checkout reads", async () => {

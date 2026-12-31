@@ -42,9 +42,9 @@ import {
 	isCheckoutPathError,
 	readCheckoutTextFile,
 	removeCheckoutPath,
-	RepoWorkspace,
 	writeCheckoutFile,
-} from "../durable/repo-workspace.ts";
+} from "../checkout-path.ts";
+import { RepoWorkspace } from "../durable/repo-workspace.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
 import { wrapModelsWithCacheRetention } from "../durable/prompt-cache.ts";
 import {
@@ -74,8 +74,6 @@ import {
 	textResult,
 	wrapCheckoutBoundedTool,
 } from "../durable/tools.ts";
-export { isPathInsideCheckout } from "../checkout-path.ts";
-export { readCheckoutTextFile as readOptionalText } from "../durable/repo-workspace.ts";
 import {
 	checkoutFromMirror,
 	DiffTooLargeError,

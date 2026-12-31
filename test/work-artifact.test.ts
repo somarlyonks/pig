@@ -14,8 +14,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { CheckoutPathError } from "../src/checkout-path.ts";
 import { LocalJobWorkspace } from "../src/durable/local-workspace.ts";
-import { CheckoutPathError, RepoWorkspace } from "../src/durable/repo-workspace.ts";
+import { RepoWorkspace } from "../src/durable/repo-workspace.ts";
 import type { WorkBriefRequest } from "../src/durable/runner-brief.ts";
 import { runGit } from "../src/git.ts";
 import {

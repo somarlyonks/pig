@@ -1,4 +1,14 @@
-import { lstat, readlink, realpath, rm, unlink } from "node:fs/promises";
+import {
+	constants,
+	lstat,
+	mkdir,
+	open,
+	readlink,
+	realpath,
+	rm,
+	unlink,
+	type FileHandle,
+} from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isSafeRepositoryPath } from "./diff.ts";
 
@@ -17,47 +27,51 @@ export function isCheckoutPathError(error: unknown): boolean {
 	return code === "ELOOP" || code === "ENOTDIR";
 }
 
-export function rootPrefixFor(realRoot: string): string {
-	return realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+export type RootContainmentMode = "inclusive" | "strict-child";
+
+export function isWithinRoot(
+	realRoot: string,
+	targetPath: string,
+	mode: RootContainmentMode = "inclusive",
+): boolean {
+	const rel = relative(realRoot, targetPath);
+	if (rel === "") {
+		return mode === "inclusive";
+	}
+	return (
+		rel !== ".." &&
+		!rel.startsWith(`..${sep}`) &&
+		!rel.startsWith("../") &&
+		!rel.startsWith("..\\") &&
+		!isAbsolute(rel)
+	);
 }
 
-export function assertWithinRoot(
+function assertWithinRoot(
 	candidate: string,
-	rootPrefix: string,
+	realRoot: string,
 	originalPath: string,
 ): void {
-	if (!candidate.startsWith(rootPrefix)) {
+	if (!isWithinRoot(realRoot, candidate, "strict-child")) {
 		throw new CheckoutPathError(`Workspace path escapes the checkout: ${originalPath}`);
 	}
 }
 
-export async function assertNonSymlinkWithinRoot(
+async function assertNonSymlinkWithinRoot(
 	candidate: string,
 	stat: { isSymbolicLink(): boolean },
-	rootPrefix: string,
+	realRoot: string,
 	originalPath: string,
 ): Promise<void> {
 	if (stat.isSymbolicLink()) {
 		throw new CheckoutPathError(`Workspace path traverses a symbolic link: ${originalPath}`);
 	}
-	assertWithinRoot(await realpath(candidate), rootPrefix, originalPath);
+	assertWithinRoot(await realpath(candidate), realRoot, originalPath);
 }
 
 const MAX_SYMLINK_HOPS = 40;
 
-function isWithinRoot(realRoot: string, targetPath: string): boolean {
-	const rel = relative(realRoot, targetPath);
-	return (
-		rel === "" ||
-		(rel !== ".." &&
-			!rel.startsWith(`..${sep}`) &&
-			!rel.startsWith("../") &&
-			!rel.startsWith("..\\") &&
-			!isAbsolute(rel))
-	);
-}
-
-export function errorCode(error: unknown): string | undefined {
+function errorCode(error: unknown): string | undefined {
 	if (error && typeof error === "object" && "code" in error) {
 		const code = (error as { code?: unknown }).code;
 		return typeof code === "string" ? code : undefined;
@@ -65,7 +79,7 @@ export function errorCode(error: unknown): string | undefined {
 	return undefined;
 }
 
-export function isMissingPathError(error: unknown): boolean {
+function isMissingPathError(error: unknown): boolean {
 	const code = errorCode(error);
 	return code === "ENOENT" || code === "ENOTDIR";
 }
@@ -250,9 +264,79 @@ export async function isSafeReviewWriteTarget(rootDir: string, rawPath: string):
 
 export interface SafeCheckoutParent {
 	realRoot: string;
-	rootPrefix: string;
 	parentDir: string;
 	targetName: string;
+}
+
+type CheckoutWalkMode = "existing-parents" | "create-parents" | "resolve-all";
+
+interface WalkedCheckoutPath {
+	realRoot: string;
+	currentPath: string;
+	targetName: string;
+}
+
+async function walkCheckoutSegments(
+	repoDir: string,
+	path: string,
+	mode: CheckoutWalkMode,
+): Promise<WalkedCheckoutPath | null> {
+	if (!isSafeRepositoryPath(path)) {
+		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
+	}
+
+	let realRoot: string;
+	try {
+		realRoot = await realpath(repoDir);
+	} catch (error) {
+		if (mode === "existing-parents" && isMissingPathError(error)) {
+			return null;
+		}
+		throw error;
+	}
+
+	const segments = path.split("/");
+	const targetName = segments[segments.length - 1]!;
+	const walkedSegments = mode === "resolve-all" ? segments : segments.slice(0, -1);
+
+	let current = realRoot;
+	for (const segment of walkedSegments) {
+		current = resolve(current, segment);
+		assertWithinRoot(current, realRoot, path);
+
+		if (mode === "create-parents") {
+			try {
+				await mkdir(current);
+				continue;
+			} catch (error) {
+				if (errorCode(error) !== "EEXIST") {
+					throw error;
+				}
+			}
+		}
+
+		let stat;
+		try {
+			stat = await lstat(current);
+		} catch (error) {
+			if (mode === "existing-parents" && isMissingPathError(error)) {
+				return null;
+			}
+			if (mode === "resolve-all" && errorCode(error) === "ENOENT") {
+				const finalPath = resolve(realRoot, ...segments);
+				assertWithinRoot(finalPath, realRoot, path);
+				return { realRoot, currentPath: finalPath, targetName };
+			}
+			throw error;
+		}
+
+		if (mode === "create-parents" && !stat.isSymbolicLink() && !stat.isDirectory()) {
+			throw new CheckoutPathError(`Workspace path parent is not a directory: ${path}`);
+		}
+		await assertNonSymlinkWithinRoot(current, stat, realRoot, path);
+	}
+
+	return { realRoot, currentPath: current, targetName };
 }
 
 /**
@@ -265,42 +349,91 @@ export async function assertSafeCheckoutParents(
 	repoDir: string,
 	path: string,
 ): Promise<SafeCheckoutParent | null> {
-	if (!isSafeRepositoryPath(path)) {
-		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
-	}
-	let realRoot: string;
+	const walked = await walkCheckoutSegments(repoDir, path, "existing-parents");
+	if (!walked) return null;
+	return {
+		realRoot: walked.realRoot,
+		parentDir: walked.currentPath,
+		targetName: walked.targetName,
+	};
+}
+
+/**
+ * Resolves a repository-relative path inside `repoDir` while walking every
+ * component with `lstat` and verifying `realpath` containment. Rejects
+ * any existing or dangling symbolic link segment and any path that escapes the
+ * checkout root.
+ */
+export async function resolveCheckoutPath(repoDir: string, path: string): Promise<string> {
+	const walked = await walkCheckoutSegments(repoDir, path, "resolve-all");
+	return walked!.currentPath;
+}
+
+/**
+ * Safely writes a file inside `repoDir` in a single-pass parent walk, rejecting
+ * symlinked parents or targets, creating missing parent directories, and opening
+ * the target with `O_NOFOLLOW` to prevent TOCTOU symlink races.
+ */
+export async function writeCheckoutFile(
+	repoDir: string,
+	path: string,
+	content: string | Uint8Array,
+): Promise<void> {
+	const walked = (await walkCheckoutSegments(repoDir, path, "create-parents"))!;
+	const finalPath = resolve(walked.currentPath, walked.targetName);
+	assertWithinRoot(finalPath, walked.realRoot, path);
 	try {
-		realRoot = await realpath(repoDir);
+		const targetStat = await lstat(finalPath);
+		await assertNonSymlinkWithinRoot(finalPath, targetStat, walked.realRoot, path);
+	} catch (error) {
+		if (errorCode(error) !== "ENOENT") {
+			throw error;
+		}
+	}
+
+	const flags =
+		constants.O_WRONLY |
+		constants.O_CREAT |
+		constants.O_TRUNC |
+		(constants.O_NOFOLLOW ?? 0);
+	const handle = await open(finalPath, flags, 0o666);
+	try {
+		await handle.writeFile(content);
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * Safely reads a UTF-8 text file inside `repoDir`, returning `null` if the file
+ * does not exist, a parent segment is not a directory, or the target is not a
+ * regular file (e.g. directory or FIFO), while rejecting any symlink traversal
+ * or checkout escape.
+ */
+export async function readCheckoutTextFile(repoDir: string, path: string): Promise<string | null> {
+	let absolute: string;
+	try {
+		absolute = await resolveCheckoutPath(repoDir, path);
 	} catch (error) {
 		if (isMissingPathError(error)) return null;
 		throw error;
 	}
-	const rootPrefix = rootPrefixFor(realRoot);
-	const segments = path.split("/");
-	const parentSegments = segments.slice(0, -1);
-
-	let current = realRoot;
-	for (const segment of parentSegments) {
-		current = resolve(current, segment);
-		assertWithinRoot(current, rootPrefix, path);
-
-		let stat;
-		try {
-			stat = await lstat(current);
-		} catch (error) {
-			if (isMissingPathError(error)) return null;
-			throw error;
-		}
-
-		await assertNonSymlinkWithinRoot(current, stat, rootPrefix, path);
+	let handle: FileHandle;
+	try {
+		handle = await open(
+			absolute,
+			constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+		);
+	} catch (error) {
+		if (isMissingPathError(error)) return null;
+		throw error;
 	}
-
-	return {
-		realRoot,
-		rootPrefix,
-		parentDir: current,
-		targetName: segments[segments.length - 1]!,
-	};
+	try {
+		if (!(await handle.stat()).isFile()) return null;
+		return await handle.readFile("utf8");
+	} finally {
+		await handle.close();
+	}
 }
 
 /**
@@ -314,7 +447,7 @@ export async function removeCheckoutPath(repoDir: string, path: string): Promise
 	if (!parent) return;
 
 	const target = resolve(parent.parentDir, parent.targetName);
-	assertWithinRoot(target, parent.rootPrefix, path);
+	assertWithinRoot(target, parent.realRoot, path);
 
 	let targetStat;
 	try {
@@ -335,6 +468,6 @@ export async function removeCheckoutPath(repoDir: string, path: string): Promise
 		return;
 	}
 
-	assertWithinRoot(await realpath(target), parent.rootPrefix, path);
+	assertWithinRoot(await realpath(target), parent.realRoot, path);
 	await rm(target, { recursive: true, force: true });
 }
