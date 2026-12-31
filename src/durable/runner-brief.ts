@@ -54,6 +54,9 @@ export type DiffLineRange = [start: number, end: number];
 export type SerializedDiffLines = DiffLineRange[] | number[];
 export type DiffIndexFormat = "flat" | "ranges";
 
+/** Maximum unified diff size parsed in-process or on a runner (5 MiB). */
+export const MAX_DIFF_PARSE_BYTES = 5 * 1024 * 1024;
+
 /**
  * Upper bound on total expanded line entries across a single `SerializedDiffIndex`.
  * Generous for `MAX_DIFF_PARSE_BYTES` (5 MiB) while preventing corrupt or adversarial
@@ -298,7 +301,20 @@ export function reviewBriefResult(briefId: string): ReviewBriefResult {
 	};
 }
 
+/** Returns a failed work brief result if the brief targets the default branch. */
+export function defaultBranchRefusal(brief: WorkBriefRequest): WorkBriefResult | null {
+	if (brief.localBranch !== brief.defaultBranch) return null;
+	return {
+		...workBriefResult(brief.briefId),
+		status: "failed",
+		error: "Refusing to work directly on the repository default branch.",
+	};
+}
+
 /** The result of a canceled brief, in the shape its kind promises. */
+export function cancelledBriefResult(brief: ReviewBriefRequest): ReviewBriefResult;
+export function cancelledBriefResult(brief: WorkBriefRequest): WorkBriefResult;
+export function cancelledBriefResult(brief: RunnerBriefRequest): RunnerBriefResult;
 export function cancelledBriefResult(brief: RunnerBriefRequest): RunnerBriefResult {
 	if (brief.kind === "review") {
 		return {
@@ -340,7 +356,7 @@ export function caughtBriefResult<T extends ReviewBriefResult | WorkBriefResult>
 	base: T,
 	params: {
 		aborted: boolean;
-		abortedMessage: string;
+		abortedMessage?: string;
 		error: unknown;
 		retryable: boolean;
 	},
@@ -349,7 +365,7 @@ export function caughtBriefResult<T extends ReviewBriefResult | WorkBriefResult>
 		return {
 			...base,
 			status: "aborted",
-			error: params.abortedMessage,
+			error: params.abortedMessage ?? `The ${base.kind} brief was cancelled.`,
 		};
 	}
 	return {

@@ -210,12 +210,9 @@ function makeCodingContext(options: {
 		setCheckpoint: async (value) => {
 			context.checkpoint = value;
 		},
-		updateProgress: async () => {},
 		setProgressAnchor: () => {},
 		cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
-		listJobs: async () => [],
 		addEvent: async () => {},
-		now: () => Date.now(),
 		settings: {
 			model: { provider: "faux", modelId: "faux-1" },
 			thinking: null,
@@ -377,7 +374,6 @@ async function runJobTaskTest(options: {
 			configLoader: new RepoConfigLoader(30, logger),
 			models,
 			harness,
-			listJobs: async () => [],
 			cancelRepoJobs: async () => ({ cancelled: 0, running: 0 }),
 			coding:
 				options.codingHost === "remote"
@@ -746,7 +742,6 @@ test("fetchPullRequestContext runs comments, reviews, and review comments concur
 		workInstructions: "work",
 		reviewDiff: "git-diff-tool",
 		getGitToken: async () => "tok",
-		cancelBrief: async () => {},
 		runReviewBrief: async () => {
 			throw new Error("not used");
 		},
@@ -830,7 +825,6 @@ test("runReviewJob overlaps auto-review reaction, fetchChangedFiles, and getGitT
 			await barrier.arrive("brief.getGitToken");
 			return "git-tok";
 		},
-		cancelBrief: async () => {},
 		runWorkBrief: async () => {
 			throw new Error("not used");
 		},
@@ -920,7 +914,6 @@ test("runReviewJob overlaps auto-review reaction, prepareReview, and getGitToken
 				changedFiles: [{ filename: "src/app.ts", status: "modified", additions: 3, deletions: 1 }],
 			};
 		},
-		cancelBrief: async () => {},
 		runWorkBrief: async () => {
 			throw new Error("not used");
 		},
@@ -1002,7 +995,6 @@ test("runReviewJob always removes the auto-review eyes reaction even when fetchC
 				}
 				return "tok";
 			},
-			cancelBrief: async () => {},
 			runWorkBrief: async () => {
 				throw new Error("not used");
 			},
@@ -1289,7 +1281,6 @@ test("runWorkJob overlaps issue context, comments, bot author, and git token in 
 				await barrier.arrive("brief.getGitToken");
 				return "git-tok";
 			}),
-		cancelBrief: async () => {},
 		runReviewBrief: async () => {
 			throw new Error("not used");
 		},
@@ -1369,7 +1360,6 @@ test("runWorkJob preserves PermanentJobError precedence on closed or PR issue ta
 			getGitToken: async () => {
 				throw new Error("token failed");
 			},
-			cancelBrief: async () => {},
 			runReviewBrief: async () => {
 				throw new Error("not used");
 			},
@@ -1446,7 +1436,6 @@ test("runWorkJob overlaps PR setup in 2 pre-brief waves and skips the redundant 
 				await wave1Barrier.arrive("brief.getGitToken");
 				return "git-tok";
 			}),
-		cancelBrief: async () => {},
 		runReviewBrief: async () => {
 			throw new Error("not used");
 		},
@@ -1509,7 +1498,6 @@ test("runWorkJob preserves PermanentJobError on closed PR when brief.getGitToken
 		getGitToken: async () => {
 			throw new Error("token failed");
 		},
-		cancelBrief: async () => {},
 		runReviewBrief: async () => {
 			throw new Error("not used");
 		},
@@ -1656,7 +1644,6 @@ test("runReviewJob overlaps findExistingReview with pulls.listFiles and brief.ge
 			await barrier.arrive("brief.getGitToken");
 			return "git-tok";
 		},
-		cancelBrief: async () => {},
 		runWorkBrief: async () => {
 			throw new Error("not used");
 		},
@@ -1723,7 +1710,6 @@ test("fetchChangedFiles runs multi-page pulls.listFiles concurrently and self-co
 			workInstructions: "work",
 			reviewDiff: "git-diff-tool",
 			getGitToken: async () => "tok",
-			cancelBrief: async () => {},
 			runWorkBrief: async () => {
 				throw new Error("not used");
 			},
@@ -1794,7 +1780,6 @@ test("fetchChangedFiles runs multi-page pulls.listFiles concurrently and self-co
 			workInstructions: "work",
 			reviewDiff: "git-diff-tool",
 			getGitToken: async () => "tok",
-			cancelBrief: async () => {},
 			runWorkBrief: async () => {
 				throw new Error("not used");
 			},
@@ -1862,7 +1847,6 @@ test("fetchChangedFiles falls back to sequential pagination when changed_files i
 		workInstructions: "work",
 		reviewDiff: "git-diff-tool",
 		getGitToken: async () => "tok",
-		cancelBrief: async () => {},
 		runWorkBrief: async () => {
 			throw new Error("not used");
 		},
@@ -1944,7 +1928,6 @@ test("runReviewJob suppresses unhandled rejections, eyes reactions, and prepareR
 				getGitToken: async () => {
 					throw new Error("speculative getGitToken error");
 				},
-				cancelBrief: async () => {},
 				runWorkBrief: async () => {
 					throw new Error("not used");
 				},
@@ -2013,7 +1996,6 @@ test("runReviewJob suppresses unhandled rejections, eyes reactions, and prepareR
 					prepareCalled = true;
 					return { status: "ready", diffTruncated: false };
 				},
-				cancelBrief: async () => {},
 				runWorkBrief: async () => {
 					throw new Error("not used");
 				},
@@ -2067,7 +2049,6 @@ test("runReviewJob suppresses unhandled rejections, eyes reactions, and prepareR
 				getGitToken: async () => {
 					throw new Error("speculative token boom");
 				},
-				cancelBrief: async () => {},
 				runWorkBrief: async () => {
 					throw new Error("not used");
 				},
@@ -2271,7 +2252,6 @@ test("simulated waves: remote review setup uses 2 waves for 10-file and 150-file
 			workInstructions: "work",
 			reviewDiff: "git-diff-tool",
 			getGitToken: () => tracker.run("brief.getGitToken", () => "git-tok"),
-			cancelBrief: async () => {},
 			runWorkBrief: async () => {
 				throw new Error("not used");
 			},

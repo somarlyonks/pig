@@ -79,10 +79,8 @@ export interface BriefRunner {
 	prepareReview?(input: ReviewPreparationInput): Promise<ReviewPreparation>;
 	runReviewBrief(brief: ReviewBriefRequest, signal: AbortSignal): Promise<ReviewBriefResult>;
 	runWorkBrief(brief: WorkBriefRequest, signal: AbortSignal): Promise<WorkBriefResult>;
-	cancelBrief(briefId: string): Promise<void>;
 	/** Present only when the brief travels to another host that has to clone. */
 	getGitToken?(): Promise<string>;
-	recordCacheMetrics?(metrics: PromptCacheMetrics): Promise<void>;
 }
 
 /**
@@ -124,7 +122,7 @@ export interface BriefRunnerOptions {
 	remoteUrl: string;
 	getGitToken(): Promise<string>;
 	addEvent(level: string, message: string): Promise<void>;
-	recordCacheMetrics(metrics: PromptCacheMetrics): Promise<void>;
+	recordCacheMetrics?(metrics: PromptCacheMetrics): Promise<void>;
 	/**
 	 * The agent loop to run for a brief. Defaults to one durable conversation in
 	 * this process; tests and embedders can substitute it.

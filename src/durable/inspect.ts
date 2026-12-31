@@ -176,17 +176,9 @@ export async function listJobsForRepo(
 			jobs.push(jobIndexEntryToSummary(entry));
 			continue;
 		}
-		const live = liveRecords.get(entry.id);
-		if (live) {
-			jobs.push({
-				...jobIndexEntryToSummary(entry),
-				status: statusFromRecord(live),
-				attempts: taskAttempt(live, entry.attempts),
-			});
-			continue;
-		}
 		const taskId = Number(entry.id) as TaskId;
-		const record = await harness.getTask(taskId, BACKGROUND_CONTEXT);
+		const record =
+			liveRecords.get(entry.id) ?? (await harness.getTask(taskId, BACKGROUND_CONTEXT));
 		if (!record || record.kind !== taskName) {
 			jobs.push(jobIndexEntryToSummary(entry));
 			continue;
