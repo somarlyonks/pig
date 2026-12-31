@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+	chmodSync,
 	existsSync,
 	linkSync,
 	lstatSync,
@@ -367,10 +368,46 @@ test("revertWorkflowChanges unlinks final-component workflow symlinks without to
 	}
 });
 
-test("commits all changes and returns null for an empty tree", async () => {
+test("listChangedPaths detects modified, untracked, and assume-unchanged staged files", async () => {
 	const directory = temporaryDirectory();
 	try {
 		await runGit(["init", "-q"], { cwd: directory });
+		await runGit(["config", "user.email", "test@example.com"], { cwd: directory });
+		await runGit(["config", "user.name", "Test"], { cwd: directory });
+		writeFileSync(join(directory, "tracked.txt"), "initial\n");
+		await runGit(["add", "tracked.txt"], { cwd: directory });
+		await runGit(["commit", "-q", "-m", "initial"], { cwd: directory });
+
+		// 1. Modified tracked file
+		writeFileSync(join(directory, "tracked.txt"), "modified\n");
+		// 2. Untracked file
+		writeFileSync(join(directory, "untracked.txt"), "new\n");
+		// 3. Staged --assume-unchanged file (present in index, absent from HEAD and worktree)
+		const blob = (
+			await runGit(["hash-object", "-w", "/dev/null"], { cwd: directory })
+		).stdout.trim();
+		await runGit(["update-index", "--add", "--cacheinfo", `100644,${blob},assumed.txt`], {
+			cwd: directory,
+		});
+		await runGit(["update-index", "--assume-unchanged", "assumed.txt"], {
+			cwd: directory,
+		});
+
+		assert.deepEqual(await listChangedPaths(directory), [
+			"assumed.txt",
+			"tracked.txt",
+			"untracked.txt",
+		]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("commits all changes and returns null for an empty tree or clean repo", async () => {
+	const directory = temporaryDirectory();
+	try {
+		await runGit(["init", "-q"], { cwd: directory });
+		// Unborn HEAD with no files returns null.
 		assert.equal(
 			await commitAll({ cwd: directory, message: "nothing", name: "PiG", email: "pig@example.com" }),
 			null,
@@ -385,6 +422,44 @@ test("commits all changes and returns null for an empty tree", async () => {
 		assert.match(sha ?? "", /^[0-9a-f]{40}$/);
 		const log = await runGit(["log", "-1", "--format=%s%n%an"], { cwd: directory });
 		assert.equal(log.stdout.trim(), "feat: add file\nPiG");
+
+		// Clean repo with existing HEAD returns null without creating a new commit.
+		assert.equal(
+			await commitAll({ cwd: directory, message: "still nothing", name: "PiG", email: "pig@example.com" }),
+			null,
+		);
+		assert.equal((await runGit(["rev-parse", "HEAD"], { cwd: directory })).stdout.trim(), sha);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("commitAll propagates unexpected git diff --cached --quiet failures", async () => {
+	const directory = temporaryDirectory();
+	try {
+		await runGit(["init", "-q"], { cwd: directory });
+		await runGit(["config", "user.email", "test@example.com"], { cwd: directory });
+		await runGit(["config", "user.name", "Test"], { cwd: directory });
+		writeFileSync(join(directory, "file.txt"), "content\n");
+		await runGit(["add", "file.txt"], { cwd: directory });
+		await runGit(["commit", "-q", "-m", "initial"], { cwd: directory });
+
+		// Corrupt the HEAD tree object so `git add -A` succeeds while `git diff --cached --quiet` exits with 128.
+		const treeSha = (await runGit(["rev-parse", "HEAD^{tree}"], { cwd: directory })).stdout.trim();
+		const objectPath = join(directory, ".git", "objects", treeSha.slice(0, 2), treeSha.slice(2));
+		chmodSync(objectPath, 0o644);
+		writeFileSync(objectPath, "corrupt");
+
+		await assert.rejects(
+			() =>
+				commitAll({
+					cwd: directory,
+					message: "should fail",
+					name: "PiG",
+					email: "pig@example.com",
+				}),
+			(error: unknown) => error instanceof GitError && /^git diff failed:/.test(error.message),
+		);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
