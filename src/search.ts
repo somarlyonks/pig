@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { isWithinRoot } from "./checkout-path.ts";
 import { isSafeRepositoryPath } from "./diff.ts";
 import { errorMessage } from "./error-text.ts";
-import { runGit } from "./git/exec.ts";
+import { GIT_READONLY_FLAGS, gitEnvironment } from "./git/exec.ts";
 import { buildShellEnvironment } from "./shell-env.ts";
 import { runSpawnStream } from "./spawn-stream.ts";
 
@@ -23,6 +23,8 @@ const RG_STDERR_MAX_BYTES = 4 * 1024;
 const RG_SIGKILL_GRACE_MS = 500;
 const FS_BATCH_CONCURRENCY = 32;
 const GREP_READ_CONCURRENCY = 8;
+const DEFAULT_MAX_WALK_VISITED = 100_000;
+const GIT_HEAP_MIN_SLACK = 256;
 const PATH_COLLATOR = new Intl.Collator();
 
 export interface GrepOptions {
@@ -152,13 +154,20 @@ export function compileGlobMatcher(glob: string): (relPath: string) => boolean {
 	return (relPath: string) => regex.test(relPath.replace(/\\/g, "/"));
 }
 
+interface WalkState {
+	visited: number;
+	truncated: boolean;
+}
+
 async function walkFiles(
 	rootReal: string,
 	dir: string,
 	out: string[],
-	maxFiles: number,
+	globMatcher: ((relPath: string) => boolean) | null,
+	maxMatches: number,
+	maxVisited: number,
+	state: WalkState,
 ): Promise<boolean> {
-	let truncated = false;
 	const entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) =>
 		PATH_COLLATOR.compare(a.name, b.name),
 	);
@@ -180,19 +189,24 @@ async function walkFiles(
 		}
 		if (kind.isSymbolicLink()) continue;
 		if (kind.isDirectory()) {
-			if (await walkFiles(rootReal, full, out, maxFiles)) {
-				truncated = true;
-				break;
+			if (await walkFiles(rootReal, full, out, globMatcher, maxMatches, maxVisited, state)) {
+				return true;
 			}
 		} else if (kind.isFile()) {
-			if (out.length >= maxFiles) {
-				truncated = true;
-				break;
+			if (state.visited >= maxVisited) {
+				state.truncated = true;
+				return true;
 			}
-			out.push(relative(rootReal, full).replace(/\\/g, "/"));
+			state.visited += 1;
+			const rel = relative(rootReal, full).replace(/\\/g, "/");
+			if (globMatcher && !globMatcher(rel)) continue;
+			out.push(rel);
+			if (out.length >= maxMatches) {
+				return true;
+			}
 		}
 	}
-	return truncated;
+	return false;
 }
 
 function clampLimit(raw: number | undefined, fallback: number): number {
@@ -241,21 +255,22 @@ function createGrepOutputBudget(limit: number) {
 async function collectWalkedFiles(
 	rootReal: string,
 	target: string,
-	maxFiles: number,
+	maxMatches: number,
 	glob?: string,
+	maxVisited = DEFAULT_MAX_WALK_VISITED,
 ): Promise<{ files: string[]; truncated: boolean }> {
 	const files: string[] = [];
-	let truncated = false;
-	if ((await lstat(target)).isFile()) {
-		files.push(relative(rootReal, target).replace(/\\/g, "/"));
-	} else {
-		truncated = await walkFiles(rootReal, target, files, maxFiles);
-	}
 	const globMatcher = glob ? compileGlobMatcher(glob) : null;
-	return {
-		files: globMatcher ? files.filter(globMatcher) : files,
-		truncated,
-	};
+	if ((await lstat(target)).isFile()) {
+		const rel = relative(rootReal, target).replace(/\\/g, "/");
+		if (!globMatcher || globMatcher(rel)) {
+			files.push(rel);
+		}
+		return { files, truncated: false };
+	}
+	const state: WalkState = { visited: 0, truncated: false };
+	await walkFiles(rootReal, target, files, globMatcher, maxMatches, maxVisited, state);
+	return { files, truncated: state.truncated };
 }
 
 type RipgrepStreamOutcome =
@@ -480,6 +495,46 @@ function isInvalidFdGlobError(error: unknown, pattern: string | undefined): bool
 	);
 }
 
+/**
+ * Maintains a bounded max-heap of the `capacity` lexicographically smallest
+ * paths under `PATH_COLLATOR`, keeping the largest retained path at index 0.
+ * Returns `true` if any entry was dropped or replaced due to the capacity bound.
+ */
+function pushTopKPath(heap: string[], candidate: string, capacity: number): boolean {
+	if (heap.length < capacity) {
+		heap.push(candidate);
+		let idx = heap.length - 1;
+		while (idx > 0) {
+			const parent = (idx - 1) >> 1;
+			if (PATH_COLLATOR.compare(heap[idx]!, heap[parent]!) <= 0) break;
+			const tmp = heap[parent]!;
+			heap[parent] = heap[idx]!;
+			heap[idx] = tmp;
+			idx = parent;
+		}
+		return false;
+	}
+	if (capacity <= 0 || PATH_COLLATOR.compare(candidate, heap[0]!) >= 0) return true;
+	heap[0] = candidate;
+	let idx = 0;
+	const len = heap.length;
+	while (true) {
+		const left = idx * 2 + 1;
+		if (left >= len) break;
+		const right = left + 1;
+		let largest = left;
+		if (right < len && PATH_COLLATOR.compare(heap[right]!, heap[left]!) > 0) {
+			largest = right;
+		}
+		if (PATH_COLLATOR.compare(heap[largest]!, heap[idx]!) <= 0) break;
+		const tmp = heap[idx]!;
+		heap[idx] = heap[largest]!;
+		heap[largest] = tmp;
+		idx = largest;
+	}
+	return true;
+}
+
 async function listGitFiles(
 	rootReal: string,
 	relTarget: string,
@@ -487,9 +542,39 @@ async function listGitFiles(
 ): Promise<string[] | null> {
 	const git = await gitPath();
 	if (!git || !(await pathExists(join(rootReal, ".git")))) return null;
-	try {
-		const { stdout } = await runGit(
-			[
+
+	const globMatcher = options?.pattern ? compileGlobMatcher(options.pattern) : null;
+	const maxRegularFiles =
+		options?.limit !== undefined ? options.limit + 1 : Number.POSITIVE_INFINITY;
+	let heapCapacity = Number.isFinite(maxRegularFiles)
+		? maxRegularFiles + Math.max(GIT_HEAP_MIN_SLACK, maxRegularFiles)
+		: Number.POSITIVE_INFINITY;
+
+	while (true) {
+		const candidates: string[] = [];
+		const decoder = new StringDecoder("utf8");
+		let pending = "";
+		let evicted = false;
+
+		const processEntry = (raw: string): void => {
+			const trimmed = raw.trim();
+			if (!trimmed) return;
+			const normalized = trimmed.replace(/\\/g, "/");
+			if (normalized === ".git" || normalized.startsWith(".git/")) return;
+			if (globMatcher && !globMatcher(normalized)) return;
+			if (Number.isFinite(heapCapacity)) {
+				if (pushTopKPath(candidates, normalized, heapCapacity)) {
+					evicted = true;
+				}
+			} else {
+				candidates.push(normalized);
+			}
+		};
+
+		const res = await runSpawnStream({
+			command: git,
+			args: [
+				...GIT_READONLY_FLAGS,
 				"ls-files",
 				"--cached",
 				"--others",
@@ -498,27 +583,35 @@ async function listGitFiles(
 				"--",
 				relTarget,
 			],
-			{
-				cwd: rootReal,
-				gitPath: git,
-				timeoutMs: SEARCH_TIMEOUT_MS,
-				maxBuffer: 4 * 1024 * 1024,
+			cwd: rootReal,
+			env: gitEnvironment(undefined),
+			timeoutMs: SEARCH_TIMEOUT_MS,
+			maxStderrBytes: RG_STDERR_MAX_BYTES,
+			sigkillGraceMs: RG_SIGKILL_GRACE_MS,
+			onStdoutChunk: (chunk) => {
+				pending += decoder.write(chunk);
+				let start = 0;
+				while (true) {
+					const nul = pending.indexOf("\0", start);
+					if (nul === -1) break;
+					processEntry(pending.slice(start, nul));
+					start = nul + 1;
+				}
+				pending = pending.slice(start);
 			},
-		);
-		const globMatcher = options?.pattern ? compileGlobMatcher(options.pattern) : null;
-		const candidates: string[] = [];
-		for (const raw of stdout.split("\0")) {
-			const trimmed = raw.trim();
-			if (!trimmed) continue;
-			const normalized = trimmed.replace(/\\/g, "/");
-			if (normalized === ".git" || normalized.startsWith(".git/")) continue;
-			if (globMatcher && !globMatcher(normalized)) continue;
-			candidates.push(normalized);
+		});
+
+		if (res.spawnError || res.timedOut || res.aborted || res.hasCallbackError || res.code !== 0) {
+			return null;
 		}
+
+		pending += decoder.end();
+		if (pending !== "") {
+			processEntry(pending);
+		}
+
 		candidates.sort((a, b) => PATH_COLLATOR.compare(a, b));
 
-		const maxRegularFiles =
-			options?.limit !== undefined ? options.limit + 1 : Number.POSITIVE_INFINITY;
 		const files: string[] = [];
 		for (
 			let i = 0;
@@ -543,9 +636,13 @@ async function listGitFiles(
 				if (files.length >= maxRegularFiles) break;
 			}
 		}
+
+		if (evicted && files.length < maxRegularFiles) {
+			// Rejected symlinks/deleted entries under-filled the bounded heap; retry once unbounded.
+			heapCapacity = Number.POSITIVE_INFINITY;
+			continue;
+		}
 		return files;
-	} catch {
-		return null;
 	}
 }
 
@@ -600,7 +697,7 @@ export async function findRepositoryFiles(repoDir: string, options: FindOptions 
 	const { files: filtered, truncated: walkTruncated } = await collectWalkedFiles(
 		rootReal,
 		target,
-		10_000,
+		limit + 1,
 		options.pattern,
 	);
 	const truncated = walkTruncated || filtered.length > limit;
