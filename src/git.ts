@@ -293,40 +293,7 @@ async function streamGitStdout(
 			stderrBytes += slice.length;
 		});
 
-		child.on("error", (error) => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			if (aborted) {
-				rejectPromise(abortError(options.signal!));
-				return;
-			}
-			if (hasCallbackError) {
-				rejectPromise(callbackError);
-				return;
-			}
-			if (timedOut) {
-				rejectPromise(
-					new GitError(`git ${args[0] ?? "command"} timed out after ${timeoutMs}ms`, readStderr()),
-				);
-				return;
-			}
-			if (stoppedEarly) {
-				resolvePromise({ code: 0, stderr: readStderr(), stoppedEarly: true });
-				return;
-			}
-			const stderr = readStderr();
-			if (options.allowFailure) {
-				resolvePromise({ code: 1, stderr, stoppedEarly: false });
-				return;
-			}
-			const detail = stderr.trim() || error.message || "unknown git failure";
-			rejectPromise(
-				new GitError(`git ${args[0] ?? "command"} failed: ${detail.slice(0, 5000)}`, stderr),
-			);
-		});
-
-		child.on("close", (code, signal) => {
+		const finish = (code: number | null, fallbackDetail: string): void => {
 			if (settled) return;
 			settled = true;
 			cleanup();
@@ -357,12 +324,18 @@ async function streamGitStdout(
 				resolvePromise({ code: code ?? 1, stderr, stoppedEarly: false });
 				return;
 			}
-			const detail =
-				stderr.trim() ||
-				(signal ? `terminated by signal ${signal}` : `exited with code ${code ?? 1}`);
+			const detail = stderr.trim() || fallbackDetail;
 			rejectPromise(
 				new GitError(`git ${args[0] ?? "command"} failed: ${detail.slice(0, 5000)}`, stderr),
 			);
+		};
+
+		child.on("error", (error) => {
+			finish(null, error.message || "unknown git failure");
+		});
+
+		child.on("close", (code, signal) => {
+			finish(code, signal ? `terminated by signal ${signal}` : `exited with code ${code ?? 1}`);
 		});
 	});
 }
@@ -428,36 +401,51 @@ export interface PrepareRepositoryOptions {
 	remoteUrl?: string | undefined;
 }
 
-export async function prepareRepository(options: PrepareRepositoryOptions): Promise<void> {
-	assertSafeGitRef(options.ref);
+function assertCheckoutBranch(options: { detached?: boolean; localBranch?: string }): void {
 	if (!options.detached) {
 		if (!options.localBranch) {
 			throw new Error("localBranch is required when checking out a branch");
 		}
 		assertSafeGitRef(options.localBranch);
 	}
-	mkdirSync(options.dir, { recursive: true });
-	await runGit(["init", "-q"], { cwd: options.dir, signal: options.signal });
-	await runGit(["remote", "add", "origin", options.remoteUrl ?? repositoryUrl(options.fullName)], {
-		cwd: options.dir,
-		signal: options.signal,
-	});
+}
+
+async function initRepoWithOrigin(
+	dir: string,
+	remoteUrl: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	mkdirSync(dir, { recursive: true });
+	await runGit(["init", "-q"], { cwd: dir, signal });
+	await runGit(["remote", "add", "origin", remoteUrl], { cwd: dir, signal });
+}
+
+async function checkoutFetchHead(options: {
+	dir: string;
+	detached?: boolean;
+	localBranch?: string;
+	signal?: AbortSignal;
+}): Promise<void> {
+	const args = options.detached
+		? ["checkout", "-q", "--detach", "FETCH_HEAD"]
+		: ["checkout", "-q", "-B", options.localBranch!, "FETCH_HEAD"];
+	await runGit(args, { cwd: options.dir, signal: options.signal });
+	addLocalExclude(options.dir);
+}
+
+export async function prepareRepository(options: PrepareRepositoryOptions): Promise<void> {
+	assertSafeGitRef(options.ref);
+	assertCheckoutBranch(options);
+	await initRepoWithOrigin(
+		options.dir,
+		options.remoteUrl ?? repositoryUrl(options.fullName),
+		options.signal,
+	);
 	await runGit(
 		["fetch", "--no-tags", "--depth", String(options.depth ?? 30), "origin", options.ref],
 		{ cwd: options.dir, auth: options.auth, signal: options.signal },
 	);
-	if (options.detached) {
-		await runGit(["checkout", "-q", "--detach", "FETCH_HEAD"], {
-			cwd: options.dir,
-			signal: options.signal,
-		});
-	} else {
-		await runGit(["checkout", "-q", "-B", options.localBranch!, "FETCH_HEAD"], {
-			cwd: options.dir,
-			signal: options.signal,
-		});
-	}
-	addLocalExclude(options.dir);
+	await checkoutFetchHead(options);
 }
 
 export function resetLocalGitConfig(cwd: string, fullName: string): void {
@@ -633,8 +621,7 @@ export async function commitAll(options: CommitOptions): Promise<string | null> 
 		],
 		{ cwd: options.cwd, signal: options.signal },
 	);
-	const head = await runGit(["rev-parse", "HEAD"], { cwd: options.cwd, signal: options.signal });
-	return head.stdout.trim();
+	return headCommit(options.cwd, options.signal);
 }
 
 export async function pushBranch(options: {
@@ -893,12 +880,11 @@ async function checkoutFromMirrorWithFetch(
 	options: CheckoutFromMirrorOptions,
 	mirrorRef: string,
 ): Promise<void> {
-	mkdirSync(options.dir, { recursive: true });
-	await runGit(["init", "-q"], { cwd: options.dir, signal: options.signal });
-	await runGit(["remote", "add", "origin", options.remoteUrl ?? repositoryUrl(options.fullName)], {
-		cwd: options.dir,
-		signal: options.signal,
-	});
+	await initRepoWithOrigin(
+		options.dir,
+		options.remoteUrl ?? repositoryUrl(options.fullName),
+		options.signal,
+	);
 	for (const extra of options.extraRefs ?? []) {
 		const { srcRef, remoteRef } = extraRefTarget(extra);
 		const refspec = remoteRef ? `+${srcRef}:${remoteRef}` : srcRef;
@@ -911,18 +897,7 @@ async function checkoutFromMirrorWithFetch(
 		cwd: options.dir,
 		signal: options.signal,
 	});
-	if (options.detached) {
-		await runGit(["checkout", "-q", "--detach", "FETCH_HEAD"], {
-			cwd: options.dir,
-			signal: options.signal,
-		});
-	} else {
-		await runGit(["checkout", "-q", "-B", options.localBranch!, "FETCH_HEAD"], {
-			cwd: options.dir,
-			signal: options.signal,
-		});
-	}
-	addLocalExclude(options.dir);
+	await checkoutFetchHead(options);
 }
 
 export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Promise<void> {
@@ -930,12 +905,7 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 	for (const extra of options.extraRefs ?? []) {
 		assertSafeGitRef(extra);
 	}
-	if (!options.detached) {
-		if (!options.localBranch) {
-			throw new Error("localBranch is required when checking out a branch");
-		}
-		assertSafeGitRef(options.localBranch);
-	}
+	assertCheckoutBranch(options);
 	if (options.signal?.aborted) {
 		throw abortError(options.signal);
 	}
@@ -949,8 +919,7 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 	// Writable work checkouts (!options.detached) run in a read-write sandbox and must not share
 	// object inodes with the persistent host mirror. Pre-existing directories are also preserved
 	// via git init + fetch instead of attempting git clone into them.
-	const preexisting = existsSync(resolvedDir);
-	if (!options.detached || preexisting) {
+	if (!options.detached || existsSync(resolvedDir)) {
 		await checkoutFromMirrorWithFetch(options, mirrorRef);
 		return;
 	}
@@ -971,9 +940,7 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 			{ cwd: dirname(resolvedDir), signal: options.signal },
 		);
 	} catch (error) {
-		if (!preexisting) {
-			rmSync(resolvedDir, { recursive: true, force: true });
-		}
+		rmSync(resolvedDir, { recursive: true, force: true });
 		if (isAbortError(error, options.signal)) {
 			throw options.signal?.aborted ? abortError(options.signal) : error;
 		}
