@@ -16,7 +16,13 @@ import { MemoryStorage, type Extension, type Harness, type TaskId } from "@earen
 import type { AppConfig } from "../src/config.ts";
 import { createLocalBriefRunner, LocalBriefRunner } from "../src/durable/local-brief.ts";
 import { LocalJobWorkspace } from "../src/durable/local-workspace.ts";
-import { CheckoutPathError, RepoWorkspace, resolveCheckoutPath } from "../src/durable/repo-workspace.ts";
+import {
+	CheckoutPathError,
+	isPathInsideCheckout,
+	readCheckoutTextFile,
+	resolveCheckoutPath,
+} from "../src/checkout-path.ts";
+import { RepoWorkspace } from "../src/durable/repo-workspace.ts";
 import { briefIdFor } from "../src/jobs/brief.ts";
 import { PermanentJobError } from "../src/jobs/errors.ts";
 import { handleRunnerModelProxy } from "../src/cloudflare/model-proxy.ts";
@@ -48,9 +54,7 @@ import type { Logger } from "../src/logger.ts";
 import { defaultRepoConfig } from "../src/repo-config.ts";
 import { SecretMasker } from "../src/secrets.ts";
 import {
-	isPathInsideCheckout,
 	prepareReviewSetup,
-	readOptionalText,
 	RunnerBriefRuntime,
 } from "../src/runner/brief-runtime.ts";
 import {
@@ -1428,7 +1432,7 @@ test("RunnerBriefRuntime enforces the maxConcurrentBriefs cap", async () => {
 	}
 });
 
-test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dangling, and directory symlinks", async () => {
+test("resolveCheckoutPath, RepoWorkspace, and readCheckoutTextFile reject live, dangling, and directory symlinks", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pig-symlink-workspace-"));
 	const repoDir = join(root, "repo");
 	const outsideDir = join(root, "outside");
@@ -1455,9 +1459,9 @@ test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dang
 		await workspace.writeFile(".pig/result.json", '{"title":"ok","summary":"ok"}');
 
 		assert.equal(await workspace.readTextFile(".pig/context/pr.json"), '{"number":42}');
-		assert.equal(await readOptionalText(repoDir, ".pig/review.json"), '{"summary":"ok","verdict":"approve","findings":[]}');
+		assert.equal(await readCheckoutTextFile(repoDir, ".pig/review.json"), '{"summary":"ok","verdict":"approve","findings":[]}');
 		assert.equal(await workspace.readTextFile(".pig/missing.json"), null);
-		assert.equal(await readOptionalText(repoDir, ".pig/missing.json"), null);
+		assert.equal(await readCheckoutTextFile(repoDir, ".pig/missing.json"), null);
 
 		await workspace.removePath(".pig/context/pr.diff");
 		assert.equal(existsSync(join(repoDir, ".pig", "context", "pr.diff")), false);
@@ -1475,7 +1479,7 @@ test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dang
 		await assert.rejects(() => resolveCheckoutPath(repoDir, ".pig/context/pr.json"), /symbolic link/);
 		await assert.rejects(() => workspace.writeFile(".pig/context/pr.json", "OVERWRITE"), /symbolic link/);
 		await assert.rejects(() => workspace.readTextFile(".pig/context/pr.json"), /symbolic link/);
-		await assert.rejects(() => readOptionalText(repoDir, ".pig/context/pr.json"), /symbolic link/);
+		await assert.rejects(() => readCheckoutTextFile(repoDir, ".pig/context/pr.json"), /symbolic link/);
 		// Removing a final-component symlink unlinks only the link and leaves the outside target untouched.
 		await workspace.removePath(".pig/context/pr.json");
 		assert.equal(existsSync(join(repoDir, ".pig", "context", "pr.json")), false);
@@ -1486,7 +1490,7 @@ test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dang
 		await assert.rejects(() => resolveCheckoutPath(repoDir, ".pig/review.json"), /symbolic link/);
 		await assert.rejects(() => workspace.writeFile(".pig/review.json", "CREATED"), /symbolic link/);
 		await assert.rejects(() => workspace.readTextFile(".pig/review.json"), /symbolic link/);
-		await assert.rejects(() => readOptionalText(repoDir, ".pig/review.json"), /symbolic link/);
+		await assert.rejects(() => readCheckoutTextFile(repoDir, ".pig/review.json"), /symbolic link/);
 		await workspace.removePath(".pig/review.json");
 		assert.throws(() => lstatSync(join(repoDir, ".pig", "review.json")), { code: "ENOENT" });
 		assert.equal(existsSync(outsideMissingFile), false);
@@ -1499,7 +1503,7 @@ test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dang
 		await assert.rejects(() => workspace.readTextFile(".pig/secret.txt"), /symbolic link/);
 		// Removing through a symlinked parent directory is still rejected and leaves outside files untouched.
 		await assert.rejects(() => workspace.removePath(".pig/secret.txt"), /symbolic link/);
-		await assert.rejects(() => readOptionalText(repoDir, ".pig/secret.txt"), /symbolic link/);
+		await assert.rejects(() => readCheckoutTextFile(repoDir, ".pig/secret.txt"), /symbolic link/);
 		assert.equal(readFileSync(outsideExistingFile, "utf8"), "DO_NOT_MODIFY");
 		assert.equal(existsSync(join(outsideDir, "context")), false);
 		// Removing the final-component directory symlink itself unlinks only the symlink, leaving outsideDir intact.
@@ -1513,7 +1517,7 @@ test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dang
 		await assert.rejects(() => workspace.writeFile(".pig/context/pr.json", "ESCAPED"), /symbolic link/);
 		await assert.rejects(() => workspace.readTextFile(".pig/review.json"), /symbolic link/);
 		await assert.rejects(() => workspace.removePath(".pig/review.json"), /symbolic link/);
-		await assert.rejects(() => readOptionalText(repoDir, ".pig/review.json"), /symbolic link/);
+		await assert.rejects(() => readCheckoutTextFile(repoDir, ".pig/review.json"), /symbolic link/);
 		assert.equal(existsSync(outsideMissingDir), false);
 		// Removing a dangling final-component directory symlink unlinks only the symlink.
 		await workspace.removePath(".pig");
@@ -1524,13 +1528,13 @@ test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dang
 		mkdirSync(join(repoDir, ".pig", "review.json"), { recursive: true });
 		writeFileSync(join(repoDir, ".pig", "review.json", "x"), "nested", "utf8");
 		assert.equal(await workspace.readTextFile(".pig/review.json"), null);
-		assert.equal(await readOptionalText(repoDir, ".pig/review.json"), null);
+		assert.equal(await readCheckoutTextFile(repoDir, ".pig/review.json"), null);
 
 		// 6. Parent segment is a regular file (e.g. .pig is a file): read returns null and removePath is a no-op without throwing ENOTDIR.
 		rmSync(join(repoDir, ".pig"), { recursive: true, force: true });
 		writeFileSync(join(repoDir, ".pig"), "not-a-directory", "utf8");
 		assert.equal(await workspace.readTextFile(".pig/review.json"), null);
-		assert.equal(await readOptionalText(repoDir, ".pig/review.json"), null);
+		assert.equal(await readCheckoutTextFile(repoDir, ".pig/review.json"), null);
 		await workspace.removePath(".pig/review.json");
 		assert.equal(readFileSync(join(repoDir, ".pig"), "utf8"), "not-a-directory");
 
@@ -1541,7 +1545,7 @@ test("resolveCheckoutPath, RepoWorkspace, and readOptionalText reject live, dang
 			const fifoPath = join(repoDir, ".pig", "result.json");
 			execFileSync("mkfifo", [fifoPath]);
 			assert.equal(await workspace.readTextFile(".pig/result.json"), null);
-			assert.equal(await readOptionalText(repoDir, ".pig/result.json"), null);
+			assert.equal(await readCheckoutTextFile(repoDir, ".pig/result.json"), null);
 		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });

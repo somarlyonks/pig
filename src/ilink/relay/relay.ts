@@ -7,7 +7,7 @@ import {
 	type IlinkMediaRef,
 } from "../messages.ts";
 import { IlinkApiError, IlinkClient, type IlinkCredentials } from "../protocol.ts";
-import { isAllowedPeer, type IlinkCredentialsInput, type IlinkRelayState } from "../runtime.ts";
+import { isAllowedPeer, type IlinkCredentialsInput, type IlinkRelayState } from "../contracts.ts";
 import type { IlinkOutboxItem } from "../sender.ts";
 import { ILINK_SIGNATURE_HEADER, ILINK_TIMESTAMP_HEADER, verifyIlinkRequest } from "../signing.ts";
 import {

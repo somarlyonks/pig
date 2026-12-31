@@ -1,4 +1,3 @@
-import type { GitHubClient } from "../github/app.ts";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import {
 	extractJsonObject,
@@ -7,16 +6,17 @@ import {
 	type ReviewResult,
 } from "../agent/contract.ts";
 import { extractChangedFiles, parseDiff, truncateDiff } from "../diff.ts";
-import type {
-	BriefRunner,
-	BriefRunnerOptions,
-	ReviewPreparation,
-	ReviewPreparationInput,
+import {
+	fetchPullRequestDiff,
+	type BriefRunner,
+	type BriefRunnerOptions,
+	type ReviewPreparation,
+	type ReviewPreparationInput,
 } from "../jobs/brief.ts";
 import type { AgentRunResult } from "../jobs/context.ts";
 import { PermanentJobError } from "../jobs/errors.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
-import { isCheckoutPathError } from "./repo-workspace.ts";
+import { isCheckoutPathError } from "../checkout-path.ts";
 import type { JobWorkspace } from "./workspace.ts";
 import { runDurableAgent } from "./agent.ts";
 import {
@@ -39,24 +39,6 @@ const MAX_DIFF_PROMPT_BYTES = 512 * 1024;
 
 function modelRef(options: BriefRunnerOptions): ModelRef {
 	return { provider: options.model.provider, modelId: options.model.id };
-}
-
-async function fetchPullRequestDiff(
-	octokit: GitHubClient,
-	repoInfo: BriefRunnerOptions["repoInfo"],
-	pullNumber: number,
-): Promise<string> {
-	const response = await octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
-		owner: repoInfo.owner,
-		repo: repoInfo.name,
-		pull_number: pullNumber,
-		headers: { accept: "application/vnd.github.diff" },
-	});
-	const diff = typeof response.data === "string" ? response.data : "";
-	if (!diff) {
-		throw new Error("GitHub returned an empty diff for this pull request.");
-	}
-	return diff;
 }
 
 /**

@@ -6,6 +6,7 @@ import {
 	patchBoundedIndex,
 	upsertBoundedIndex,
 } from "../durable/summary-index.ts";
+import type { IlinkAccountStatus } from "./contracts.ts";
 import type { IlinkMediaRef } from "./messages.ts";
 
 /** Wakes a turn sleeping in its coalesce window when text/command shortens or seals its deadline. */
@@ -14,8 +15,6 @@ export const IlinkCoalesceSignal = defineSignal({
 	version: 1,
 	schema: { type: "boolean" as const },
 });
-
-export type IlinkAccountStatus = "unconfigured" | "active" | "expired";
 
 /** One iLink bot login: credentials the relay polls with, and its cursor. */
 export interface IlinkAccountValue {

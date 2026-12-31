@@ -1,11 +1,11 @@
-import type { IlinkAccountStatus } from "../docs.ts";
 import type {
+	IlinkAccountStatus,
 	IlinkAdmissionResult,
 	IlinkCredentialsInput,
 	IlinkOutboxActivity,
 	IlinkRelayState,
 	IlinkUpdateBatch,
-} from "../runtime.ts";
+} from "../contracts.ts";
 import type { IlinkOutboxItem } from "../sender.ts";
 import { signedIlinkHeaders } from "../signing.ts";
 

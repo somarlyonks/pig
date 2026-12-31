@@ -3,7 +3,7 @@ import {
 	type IlinkClient,
 	type IlinkQrCode,
 } from "../protocol.ts";
-import type { IlinkCredentialsInput } from "../runtime.ts";
+import type { IlinkCredentialsInput } from "../contracts.ts";
 import { sleep } from "../../sleep.ts";
 import type { IlinkWorkerClient } from "./worker-client.ts";
 

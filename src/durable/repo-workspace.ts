@@ -1,16 +1,8 @@
-import { constants, lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
-import { resolve } from "node:path";
 import {
-	assertNonSymlinkWithinRoot,
-	assertWithinRoot,
-	CheckoutPathError,
-	errorCode,
-	isCheckoutPathError,
-	isMissingPathError,
+	readCheckoutTextFile,
 	removeCheckoutPath,
-	rootPrefixFor,
+	writeCheckoutFile,
 } from "../checkout-path.ts";
-import { isSafeRepositoryPath } from "../diff.ts";
 import {
 	commitAll,
 	headCommit,
@@ -22,137 +14,6 @@ import {
 	withGitAskpass,
 } from "../git.ts";
 import type { WorkArtifactWorkspace } from "../jobs/work-artifact.ts";
-
-export { CheckoutPathError, isCheckoutPathError, removeCheckoutPath };
-
-/**
- * Resolves a repository-relative path inside `repoDir` while walking every
- * component with `lstat` and verifying `realpath` containment. Rejects
- * any existing or dangling symbolic link segment and any path that escapes the
- * checkout root.
- */
-export async function resolveCheckoutPath(repoDir: string, path: string): Promise<string> {
-	if (!isSafeRepositoryPath(path)) {
-		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
-	}
-	const realRoot = await realpath(repoDir);
-	const rootPrefix = rootPrefixFor(realRoot);
-	const segments = path.split("/");
-
-	let current = realRoot;
-	for (const segment of segments) {
-		current = resolve(current, segment);
-		assertWithinRoot(current, rootPrefix, path);
-
-		let stat;
-		try {
-			stat = await lstat(current);
-		} catch (error) {
-			if (errorCode(error) === "ENOENT") {
-				const finalPath = resolve(realRoot, ...segments);
-				assertWithinRoot(finalPath, rootPrefix, path);
-				return finalPath;
-			}
-			throw error;
-		}
-
-		await assertNonSymlinkWithinRoot(current, stat, rootPrefix, path);
-	}
-
-	return current;
-}
-
-/**
- * Safely writes a file inside `repoDir` in a single-pass parent walk, rejecting
- * symlinked parents or targets, creating missing parent directories, and opening
- * the target with `O_NOFOLLOW` to prevent TOCTOU symlink races.
- */
-export async function writeCheckoutFile(
-	repoDir: string,
-	path: string,
-	content: string | Uint8Array,
-): Promise<void> {
-	if (!isSafeRepositoryPath(path)) {
-		throw new CheckoutPathError(`Unsafe workspace path: ${path}`);
-	}
-	const realRoot = await realpath(repoDir);
-	const rootPrefix = rootPrefixFor(realRoot);
-	const segments = path.split("/");
-	const parentSegments = segments.slice(0, -1);
-
-	let current = realRoot;
-	for (const segment of parentSegments) {
-		current = resolve(current, segment);
-		assertWithinRoot(current, rootPrefix, path);
-		try {
-			await mkdir(current);
-		} catch (error) {
-			if (errorCode(error) !== "EEXIST") {
-				throw error;
-			}
-			const stat = await lstat(current);
-			if (!stat.isSymbolicLink() && !stat.isDirectory()) {
-				throw new CheckoutPathError(`Workspace path parent is not a directory: ${path}`);
-			}
-			await assertNonSymlinkWithinRoot(current, stat, rootPrefix, path);
-		}
-	}
-
-	const finalPath = resolve(current, segments[segments.length - 1]!);
-	assertWithinRoot(finalPath, rootPrefix, path);
-	try {
-		const targetStat = await lstat(finalPath);
-		await assertNonSymlinkWithinRoot(finalPath, targetStat, rootPrefix, path);
-	} catch (error) {
-		if (errorCode(error) !== "ENOENT") {
-			throw error;
-		}
-	}
-
-	const flags =
-		constants.O_WRONLY |
-		constants.O_CREAT |
-		constants.O_TRUNC |
-		(constants.O_NOFOLLOW ?? 0);
-	const handle = await open(finalPath, flags, 0o666);
-	try {
-		await handle.writeFile(content);
-	} finally {
-		await handle.close();
-	}
-}
-
-/**
- * Safely reads a UTF-8 text file inside `repoDir`, returning `null` if the file
- * does not exist, a parent segment is not a directory, or the target is not a
- * regular file (e.g. directory or FIFO), while rejecting any symlink traversal
- * or checkout escape.
- */
-export async function readCheckoutTextFile(repoDir: string, path: string): Promise<string | null> {
-	let absolute: string;
-	try {
-		absolute = await resolveCheckoutPath(repoDir, path);
-	} catch (error) {
-		if (isMissingPathError(error)) return null;
-		throw error;
-	}
-	let handle: FileHandle;
-	try {
-		handle = await open(
-			absolute,
-			constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-		);
-	} catch (error) {
-		if (isMissingPathError(error)) return null;
-		throw error;
-	}
-	try {
-		if (!(await handle.stat()).isFile()) return null;
-		return await handle.readFile("utf8");
-	} finally {
-		await handle.close();
-	}
-}
 
 export interface RepoWorkspaceOptions {
 	repoDir: string;
