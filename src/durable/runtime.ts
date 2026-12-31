@@ -106,8 +106,8 @@ export async function createPigRuntime(
 		models,
 		harness,
 		coding: codingHost,
-		cancelRepoJobs: (repo, except) =>
-			cancelJobsForRepo(harness, taskName, repo, except),
+		cancelRepoJobs: (repo, except, scope) =>
+			cancelJobsForRepo(harness, taskName, repo, except, scope),
 		...(options.decisionFetch ? { decisionFetch: options.decisionFetch } : {}),
 	});
 	registry.install({ name: taskName, tasks: [task] });
@@ -121,6 +121,7 @@ export async function createPigRuntime(
 		task,
 		allowedActors: config.allowedActors,
 		servedRepos: config.servedRepos,
+		schedulePolicy: config,
 		...(codingHost.kind === "none"
 			? { filterAdmission: constrainAdmissionWithoutCodingHost }
 			: {}),

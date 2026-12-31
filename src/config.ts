@@ -40,6 +40,10 @@ export interface AppConfig {
 	allowedActors: string[];
 	/** When non-empty, PiG serves only these repositories; others are ignored. */
 	servedRepos: string[];
+	/** Maximum concurrent review jobs per repository (defaults to 5). */
+	maxConcurrentReviews?: number | undefined;
+	/** Reserved for future concurrent work scheduling (defaults to 1 = serial per repository). */
+	maxConcurrentWork?: number | undefined;
 }
 
 function requireValue(env: NodeJS.ProcessEnv, name: string): string {

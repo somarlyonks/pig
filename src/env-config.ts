@@ -1,4 +1,5 @@
 import { parseModelGateway, type ModelGatewayConfig } from "./durable/model-gateway.ts";
+import { DEFAULT_MAX_CONCURRENT_REVIEWS } from "./durable/schedule.ts";
 import { parseRepoList } from "./repositories.ts";
 
 /** Workers- and Node-safe environment parsing helpers shared by both hosts. */
@@ -87,6 +88,7 @@ export interface SharedAppEnv {
 	EXA_API_KEY?: string | undefined;
 	PIG_MODEL_GATEWAY?: string | undefined;
 	PIG_ADMIN_TOKEN?: string | undefined;
+	PIG_MAX_CONCURRENT_REVIEWS?: string | undefined;
 }
 
 export function parseSharedAppConfig(env: SharedAppEnv): {
@@ -97,6 +99,7 @@ export function parseSharedAppConfig(env: SharedAppEnv): {
 	exaApiKey: string | undefined;
 	modelGateway: ModelGatewayConfig | null;
 	adminToken: string | undefined;
+	maxConcurrentReviews: number;
 } {
 	return {
 		model: env.PIG_MODEL?.trim() || undefined,
@@ -106,5 +109,10 @@ export function parseSharedAppConfig(env: SharedAppEnv): {
 		exaApiKey: env.EXA_API_KEY?.trim() || undefined,
 		modelGateway: parseModelGateway(env.PIG_MODEL_GATEWAY),
 		adminToken: env.PIG_ADMIN_TOKEN?.trim() || undefined,
+		maxConcurrentReviews: parsePositiveInt(
+			env.PIG_MAX_CONCURRENT_REVIEWS,
+			DEFAULT_MAX_CONCURRENT_REVIEWS,
+			"PIG_MAX_CONCURRENT_REVIEWS",
+		),
 	};
 }

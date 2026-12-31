@@ -1,11 +1,13 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness, TaskId, TaskRecord } from "@earendil-works/pi-durable";
+import type { CancelScope } from "../jobs/context.ts";
 import type {
 	JobDetail,
 	JobSummary,
 	JobSummaryStatus,
 } from "../jobs/read-model.ts";
 import type { JobRequest } from "../jobs/types.ts";
+import { asRecord } from "../json.ts";
 import { repoKey } from "../repositories.ts";
 import { commandDocKey } from "./admission.ts";
 import {
@@ -286,11 +288,31 @@ export async function findJobByCommandKey(
 	return null;
 }
 
+async function matchesCancelScope(
+	harness: Harness,
+	record: TaskRecord<unknown, unknown, unknown>,
+	input: JobTaskInput,
+	scope: CancelScope | undefined,
+): Promise<boolean> {
+	if (!scope || scope.type === "repository") return true;
+	const source = input.request.source;
+	if (source.type === "issue" || source.type === "pull_request") {
+		return source.type === scope.type && source.number === scope.number;
+	}
+	if (source.type === "generated" && scope.type === "issue") {
+		const doc = await harness.snapshot(JobDoc, String(record.id), BACKGROUND_CONTEXT);
+		const checkpoint = asRecord(doc?.checkpoint);
+		return checkpoint?.anchorNumber === scope.number;
+	}
+	return false;
+}
+
 export async function cancelJobsForRepo(
 	harness: Harness,
 	taskName: string,
 	repo: string,
 	exceptTaskId: TaskId,
+	scope?: CancelScope,
 ): Promise<{ cancelled: number; running: number }> {
 	const inspection = await harness.inspect(BACKGROUND_CONTEXT);
 	const key = repoKey(repo);
@@ -301,6 +323,9 @@ export async function cancelJobsForRepo(
 		const input = taskInput(record);
 		if (!repoMatches(input.repo, key) || record.id === exceptTaskId) continue;
 		if (record.state.status === "terminal" || record.state.status === "completing") {
+			continue;
+		}
+		if (!(await matchesCancelScope(harness, record, input, scope))) {
 			continue;
 		}
 		targets.push({

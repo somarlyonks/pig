@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { MemoryStorage } from "@earendil-works/pi-durable";
@@ -18,7 +19,7 @@ import {
 	cloudflareIlinkConfig,
 } from "../src/cloudflare/ilink-config.ts";
 import { isAllowedPeer, type IlinkMediaStore } from "../src/ilink/contracts.ts";
-import type { IlinkGitHubBridge } from "../src/ilink/github-tools.ts";
+import { createIlinkGitHubTools, type IlinkGitHubBridge } from "../src/ilink/github-tools.ts";
 import {
 	ILINK_ROUTE_PREFIX,
 	handleIlinkDoRequest,
@@ -979,6 +980,50 @@ test("WeChat chat dispatches GitHub jobs directly through the shared RepoDurable
 	} finally {
 		await runtime.shutdown();
 	}
+});
+
+test("github_cancel_jobs rejects malformed anchor inputs instead of widening to repo-wide cancel", async () => {
+	const dispatches: Array<Record<string, unknown>> = [];
+	const ext = createIlinkGitHubTools({
+		actor: "somarlyonks",
+		listJobs: async () => [],
+		dispatch: async (input) => {
+			dispatches.push(input.params);
+			return { status: 202, body: { ok: true, jobId: "1" } };
+		},
+	});
+	const cancelTool = ext.tools?.find((t) => t.name === "github_cancel_jobs");
+	assert.ok(cancelTool);
+	const api = { taskId: 7, callId: "call-1", now: () => 1000 } as never;
+
+	for (const bad of [
+		{ repo: "acme/app", anchor: "42", anchorType: "issue" },
+		{ repo: "acme/app", anchor: 42.5, anchorType: "pull_request" },
+		{ repo: "acme/app", anchor: 0, anchorType: "issue" },
+		{ repo: "acme/app", anchor: 42 },
+		{ repo: "acme/app", anchorType: "pull_request" },
+		{ repo: "acme/app", anchor: 42, anchorType: "commit" },
+	]) {
+		const res = await cancelTool.execute(bad, api, BACKGROUND_CONTEXT);
+		assert.equal(
+			(res as { isError?: boolean }).isError,
+			true,
+			`expected error for malformed cancel input: ${JSON.stringify(bad)}`,
+		);
+	}
+	assert.equal(dispatches.length, 0, "malformed cancel inputs must never dispatch");
+
+	const scoped = await cancelTool.execute(
+		{ repo: "acme/app", anchor: 42, anchorType: "pull_request" },
+		api,
+		BACKGROUND_CONTEXT,
+	);
+	assert.equal((scoped as { isError?: boolean }).isError, undefined);
+	assert.deepEqual(dispatches[0], { repo: "acme/app", anchor: 42, anchorType: "pull_request" });
+
+	const repoWide = await cancelTool.execute({ repo: "acme/app" }, api, BACKGROUND_CONTEXT);
+	assert.equal((repoWide as { isError?: boolean }).isError, undefined);
+	assert.deepEqual(dispatches[1], { repo: "acme/app" });
 });
 
 test("zero-port outbound relay polls outbox and bridges decrypted inbound media to R2", async () => {

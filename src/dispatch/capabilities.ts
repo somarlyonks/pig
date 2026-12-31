@@ -90,9 +90,25 @@ export const PIG_CAPABILITIES: CapabilityDescriptor[] = [
 	},
 	{
 		name: "pig.cancel",
-		description: "Cancel queued jobs and stop the running job for a repository.",
+		description:
+			"Cancel queued and running jobs for a repository, or only for a specific issue or pull request when anchor is set.",
 		scope: "repository",
 		dangerous: true,
-		parameters: [REPOSITORY_PARAMETER],
+		parameters: [
+			REPOSITORY_PARAMETER,
+			{
+				name: "anchor",
+				type: "number",
+				required: false,
+				description: "Optional issue or pull request number to scope cancellation to.",
+			},
+			{
+				name: "anchorType",
+				type: "string",
+				required: false,
+				description: "Required when anchor is set.",
+				values: ["issue", "pull_request"],
+			},
+		],
 	},
 ];

@@ -125,16 +125,16 @@ test("resolveMaxConcurrentBriefs and BriefSlotSemaphore enforce limits and abort
 	const previous = process.env.PIG_RUNNER_MAX_BRIEFS;
 	try {
 		delete process.env.PIG_RUNNER_MAX_BRIEFS;
-		assert.equal(resolveMaxConcurrentBriefs(undefined), 4);
+		assert.equal(resolveMaxConcurrentBriefs(undefined), 5);
 		assert.equal(resolveMaxConcurrentBriefs(2), 2);
-		assert.equal(resolveMaxConcurrentBriefs(0), 4);
+		assert.equal(resolveMaxConcurrentBriefs(0), 5);
 
 		process.env.PIG_RUNNER_MAX_BRIEFS = "7";
 		assert.equal(resolveMaxConcurrentBriefs(undefined), 7);
 		assert.equal(resolveMaxConcurrentBriefs(3), 3);
 
 		process.env.PIG_RUNNER_MAX_BRIEFS = "invalid";
-		assert.equal(resolveMaxConcurrentBriefs(undefined), 4);
+		assert.equal(resolveMaxConcurrentBriefs(undefined), 5);
 	} finally {
 		if (previous === undefined) delete process.env.PIG_RUNNER_MAX_BRIEFS;
 		else process.env.PIG_RUNNER_MAX_BRIEFS = previous;

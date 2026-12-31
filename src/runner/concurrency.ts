@@ -7,7 +7,7 @@ export function resolveMaxConcurrentBriefs(explicit: number | undefined): number
 		const parsed = Number.parseInt(raw, 10);
 		if (Number.isInteger(parsed) && parsed >= 1) return parsed;
 	}
-	return 4;
+	return 5;
 }
 
 export class BriefSlotSemaphore {

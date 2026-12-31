@@ -104,7 +104,7 @@ export interface RunnerBriefRuntimeOptions {
 	/** Optional per-brief microVM sandbox provider (defaults to PIG_RUNNER_SANDBOX env). */
 	sandbox?: BriefSandboxProvider | null;
 	secrets?: SecretMasker;
-	/** Maximum concurrently executing briefs on this runner (defaults to PIG_RUNNER_MAX_BRIEFS or 4). */
+	/** Maximum concurrently executing briefs on this runner (defaults to PIG_RUNNER_MAX_BRIEFS or 5). */
 	maxConcurrentBriefs?: number;
 }
 
