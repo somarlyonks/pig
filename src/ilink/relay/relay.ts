@@ -17,6 +17,8 @@ import {
 	randomMediaKey,
 } from "./media-crypto.ts";
 import { WorkerClientError, type IlinkWorkerClient } from "./worker-client.ts";
+import { asRecord } from "../../json.ts";
+import { sleep } from "../../sleep.ts";
 import { errorMessage } from "../../error-text.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -103,10 +105,8 @@ async function readBody(request: IncomingMessage): Promise<string> {
 
 function parseObject(text: string): Record<string, unknown> {
 	try {
-		const value: unknown = JSON.parse(text);
-		if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-			return value as Record<string, unknown>;
-		}
+		const record = asRecord(JSON.parse(text));
+		if (record) return record;
 	} catch {
 		// fall through
 	}
@@ -119,22 +119,6 @@ function requiredString(body: Record<string, unknown>, key: string, max: number)
 		throw new RelayHttpError(400, `${key} is required`);
 	}
 	return value;
-}
-
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-	return new Promise((resolve) => {
-		if (signal.aborted) {
-			resolve();
-			return;
-		}
-		const timer = setTimeout(done, ms);
-		function done() {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", done);
-			resolve();
-		}
-		signal.addEventListener("abort", done, { once: true });
-	});
 }
 
 function clampLongPollMs(value: number): number {
@@ -354,9 +338,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 				() => null,
 			);
 			perMessageSlots.push({ message, slots });
-			for (let attachmentIndex = 0; attachmentIndex < descriptors.length; attachmentIndex += 1) {
-				const descriptor = descriptors[attachmentIndex];
-				if (!descriptor) continue;
+			for (const [attachmentIndex, descriptor] of descriptors.entries()) {
 				tasks.push({
 					messageId: message.messageId,
 					descriptor,
@@ -573,12 +555,12 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		let backoffMs = 0;
 		while (!stop.signal.aborted) {
 			try {
-				if (state === null || state.transport !== "outbound" || !activeCredentials()) {
-					backoffMs = 0;
-					await waitForOutboxSignal(null);
-					continue;
-				}
-				if (outboxActiveTurns <= 0) {
+				if (
+					state === null ||
+					state.transport !== "outbound" ||
+					!activeCredentials() ||
+					outboxActiveTurns <= 0
+				) {
 					backoffMs = 0;
 					await waitForOutboxSignal(null);
 					continue;

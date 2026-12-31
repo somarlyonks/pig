@@ -1,8 +1,10 @@
 import type { JsonValue } from "@earendil-works/chord/json";
+import { asRecord } from "../json.ts";
 import {
 	ILINK_MAX_TEXT_BYTES,
 	IlinkItemType,
 	IlinkMessageType,
+	utf8ByteLength,
 	type IlinkRawItem,
 	type IlinkRawMessage,
 } from "./protocol.ts";
@@ -39,21 +41,16 @@ const MAX_INBOUND_TEXT = 8_000;
 const MAX_ID_LENGTH = 200;
 export const MAX_INBOUND_MEDIA_ITEMS = 16;
 
+const ITEM_KIND_NAMES: Record<number, string> = {
+	[IlinkItemType.text]: "text",
+	[IlinkItemType.image]: "image",
+	[IlinkItemType.voice]: "voice",
+	[IlinkItemType.file]: "file",
+	[IlinkItemType.video]: "video",
+};
+
 function itemKind(type: number | undefined): string {
-	switch (type) {
-		case IlinkItemType.text:
-			return "text";
-		case IlinkItemType.image:
-			return "image";
-		case IlinkItemType.voice:
-			return "voice";
-		case IlinkItemType.file:
-			return "file";
-		case IlinkItemType.video:
-			return "video";
-		default:
-			return "unknown";
-	}
+	return (type !== undefined ? ITEM_KIND_NAMES[type] : undefined) ?? "unknown";
 }
 
 function itemText(item: IlinkRawItem): string {
@@ -141,8 +138,8 @@ function isBoundedString(value: unknown, max: number): value is string {
 }
 
 function isMediaRef(value: unknown): value is IlinkMediaRef {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const record = value as Record<string, unknown>;
+	const record = asRecord(value);
+	if (!record) return false;
 	return (
 		isBoundedString(record.key, 256) &&
 		isBoundedString(record.kind, 32) &&
@@ -156,8 +153,8 @@ function isMediaRef(value: unknown): value is IlinkMediaRef {
 
 /** Validates a relay payload; the durable side never trusts the relay's shape. */
 export function isInboundMessage(value: unknown): value is IlinkInboundMessage {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const record = value as Record<string, unknown>;
+	const record = asRecord(value);
+	if (!record) return false;
 	return (
 		isBoundedString(record.messageId, MAX_ID_LENGTH) &&
 		isBoundedString(record.fromUserId, MAX_ID_LENGTH) &&
@@ -205,18 +202,12 @@ export function formatForWechat(markdown: string): string {
 	return output.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-const utf8Encoder = new TextEncoder();
-
-function utf8Bytes(text: string): number {
-	return utf8Encoder.encode(text).byteLength;
-}
-
 function hardSplit(text: string, maxChars: number, maxBytes: number): string[] {
 	const parts: string[] = [];
 	let current = "";
 	let currentBytes = 0;
 	for (const char of text) {
-		const charBytes = utf8Bytes(char);
+		const charBytes = utf8ByteLength(char);
 		if (
 			current !== "" &&
 			(current.length + char.length > maxChars || currentBytes + charBytes > maxBytes)
@@ -250,7 +241,7 @@ export function splitForWechat(
 	const trimmed = text.trim();
 	if (trimmed === "") return [];
 	const fits = (candidate: string): boolean =>
-		candidate.length <= maxChars && utf8Bytes(candidate) <= maxBytes;
+		candidate.length <= maxChars && utf8ByteLength(candidate) <= maxBytes;
 	const pieces: string[] = [];
 	for (const paragraph of trimmed.split(/\n{2,}/)) {
 		if (fits(paragraph)) {

@@ -4,6 +4,7 @@ import {
 	type IlinkQrCode,
 } from "../protocol.ts";
 import type { IlinkCredentialsInput } from "../runtime.ts";
+import { sleep } from "../../sleep.ts";
 import type { IlinkWorkerClient } from "./worker-client.ts";
 
 export interface IlinkLoginOptions {
@@ -20,19 +21,6 @@ export interface IlinkLoginOptions {
 export interface IlinkLoginResult {
 	credentials: IlinkCredentialsInput;
 	attempts: number;
-}
-
-function wait(ms: number, signal?: AbortSignal): Promise<void> {
-	if (ms <= 0 || signal?.aborted) return Promise.resolve();
-	return new Promise((resolve) => {
-		const timer = setTimeout(done, ms);
-		function done() {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", done);
-			resolve();
-		}
-		signal?.addEventListener("abort", done, { once: true });
-	});
 }
 
 /**
@@ -63,19 +51,15 @@ export async function runIlinkLogin(options: IlinkLoginOptions): Promise<IlinkLo
 				await options.worker.putCredentials(credentials);
 				return { credentials, attempts: attempt };
 			}
-			if (status.status === "scaned") {
-				if (!notifiedScanned) {
-					notifiedScanned = true;
-					options.onScanned?.();
-				}
-				await wait(pollDelayMs, options.signal);
-				continue;
-			}
 			if (status.status === "expired") {
 				options.onExpired?.(attempt);
 				break;
 			}
-			await wait(pollDelayMs, options.signal);
+			if (status.status === "scaned" && !notifiedScanned) {
+				notifiedScanned = true;
+				options.onScanned?.();
+			}
+			await sleep(pollDelayMs, options.signal);
 		}
 	}
 

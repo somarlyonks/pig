@@ -1,4 +1,5 @@
 import { readBoundedRequestBody } from "../bounded-body.ts";
+import { asRecord } from "../json.ts";
 import { bearerEquals } from "../webcrypto-auth.ts";
 import { isInboundMessage, type IlinkInboundMessage } from "./messages.ts";
 import type { IlinkAccountStatus } from "./docs.ts";
@@ -21,13 +22,13 @@ export type IlinkOperation =
 	| "outbox/ack"
 	| "turns";
 
-const RELAY_OPERATIONS: Record<string, { method: string; operation: IlinkOperation }> = {
-	state: { method: "GET", operation: "state" },
-	credentials: { method: "PUT", operation: "credentials" },
-	updates: { method: "POST", operation: "updates" },
-	status: { method: "POST", operation: "status" },
-	"outbox/poll": { method: "POST", operation: "outbox/poll" },
-	"outbox/ack": { method: "POST", operation: "outbox/ack" },
+const RELAY_OPERATION_METHODS: Partial<Record<IlinkOperation, string>> = {
+	state: "GET",
+	credentials: "PUT",
+	updates: "POST",
+	status: "POST",
+	"outbox/poll": "POST",
+	"outbox/ack": "POST",
 };
 
 const ACCOUNT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -172,9 +173,12 @@ export async function routeIlinkRequest(
 		});
 	}
 
-	const route = RELAY_OPERATIONS[opPath];
-	if (!route) return json({ error: "not found" }, 404);
-	if (request.method !== route.method) return json({ error: "method not allowed" }, 405);
+	const op = opPath as IlinkOperation;
+	const method = Object.hasOwn(RELAY_OPERATION_METHODS, op)
+		? RELAY_OPERATION_METHODS[op]
+		: undefined;
+	if (!method) return json({ error: "not found" }, 404);
+	if (request.method !== method) return json({ error: "method not allowed" }, 405);
 	const verified = await readVerifiedIlinkBody(request, url, options.secret, options.now(), {
 		readBody: true,
 		maxBytes: MAX_BODY_BYTES,
@@ -182,7 +186,7 @@ export async function routeIlinkRequest(
 	});
 	if (!verified.ok) return verified.response;
 	const body = new TextDecoder().decode(verified.buffer);
-	return options.forward(account, route.operation, {
+	return options.forward(account, op, {
 		method: request.method,
 		...(body === "" ? {} : { body }),
 	});
@@ -192,10 +196,7 @@ type ParseResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
 function objectBody(text: string): Record<string, unknown> | null {
 	try {
-		const value: unknown = JSON.parse(text);
-		return typeof value === "object" && value !== null && !Array.isArray(value)
-			? (value as Record<string, unknown>)
-			: null;
+		return asRecord(JSON.parse(text)) ?? null;
 	} catch {
 		return null;
 	}
@@ -281,40 +282,31 @@ export async function handleIlinkDoRequest(request: Request, runtime: IlinkRunti
 				account: await runtime.setStatus(parsed.value.status, parsed.value.reason),
 			});
 		}
-		if (request.method === "POST" && operation === "outbox/poll") {
-			const outbox = runtime.outbox;
-			if (!outbox) {
-				return json({ error: "this iLink account uses inbound relay push" }, 404);
-			}
-			const body = objectBody(await request.text()) ?? {};
-			const waitMs = Math.min(Math.max(Number(body.waitMs ?? 20_000), 0), 25_000);
-			const deadline = Date.now() + waitMs;
-			for (;;) {
-				const item = outbox.poll();
-				if (item) {
-					return json({ item, ...(await runtime.outboxActivity()) });
-				}
-				const activity = await runtime.outboxActivity();
-				const nowMs = Date.now();
-				if (activity.activeTurns === 0) {
-					return json({ item: null, ...activity });
-				}
-				if (activity.nextWakeAt !== null && activity.nextWakeAt > nowMs) {
-					return json({ item: null, ...activity });
-				}
-				const remaining = deadline - nowMs;
-				if (remaining <= 0) {
-					return json({ item: null, ...activity });
-				}
-				await outbox.waitForItem(remaining);
-			}
-		}
-		if (request.method === "POST" && operation === "outbox/ack") {
+		if (request.method === "POST" && (operation === "outbox/poll" || operation === "outbox/ack")) {
 			const outbox = runtime.outbox;
 			if (!outbox) {
 				return json({ error: "this iLink account uses inbound relay push" }, 404);
 			}
 			const body = objectBody(await request.text());
+			if (operation === "outbox/poll") {
+				const waitMs = Math.min(Math.max(Number(body?.waitMs ?? 20_000), 0), 25_000);
+				const deadline = Date.now() + waitMs;
+				for (;;) {
+					const item = outbox.poll();
+					if (item) return json({ item, ...(await runtime.outboxActivity()) });
+					const activity = await runtime.outboxActivity();
+					const nowMs = Date.now();
+					const remaining = deadline - nowMs;
+					if (
+						activity.activeTurns === 0 ||
+						(activity.nextWakeAt !== null && activity.nextWakeAt > nowMs) ||
+						remaining <= 0
+					) {
+						return json({ item: null, ...activity });
+					}
+					await outbox.waitForItem(remaining);
+				}
+			}
 			const id = typeof body?.id === "string" ? body.id : "";
 			if (!id) return json({ error: "id is required" }, 400);
 			const error = typeof body?.error === "string" ? body.error : null;
