@@ -5,6 +5,7 @@ import {
 	DEFAULT_MAX_INSTALLATION_CLIENTS,
 	type GitHubClients,
 } from "../src/github/app.ts";
+import { createGitHubClient } from "../src/github/client.ts";
 import { answerRunnerRepos, createRunnerReposHandler } from "../src/cloudflare/runner-repos.ts";
 import type { CloudflareEnv } from "../src/cloudflare/env.ts";
 import {
@@ -498,4 +499,126 @@ test("createGitHubClients evicts the least-recently-used installation client whe
 	clients.installation(DEFAULT_MAX_INSTALLATION_CLIENTS + 1);
 	assert.equal(clients.installation(1), first);
 	assert.notEqual(clients.installation(2), second);
+});
+
+test("resolveServedRepos shares the concurrency budget across multiple multi-page installations", async () => {
+	const installationIds = [1, 2, 3, 4];
+	const pagesPerInstallation = 4;
+
+	const buildClients = (failing?: { installationId: number; page: number }) => {
+		let inFlight = 0;
+		let maxInFlight = 0;
+		const instrumentedFetch: typeof globalThis.fetch = async (input, init) => {
+			inFlight += 1;
+			maxInFlight = Math.max(maxInFlight, inFlight);
+			try {
+				await new Promise((resolve) => setTimeout(resolve, 15));
+				const url = new URL(String(input));
+				const page = Number(url.searchParams.get("page") ?? "1");
+
+				if (url.pathname === "/app/installations") {
+					if (page === 1) {
+						return Response.json(
+							[
+								{ id: 1, suspended_at: null },
+								{ id: 2, suspended_at: null },
+							],
+							{
+								headers: {
+									link: '<https://api.github.com/app/installations?per_page=100&page=2>; rel="next", <https://api.github.com/app/installations?per_page=100&page=2>; rel="last"',
+								},
+							},
+						);
+					}
+					return Response.json([
+						{ id: 3, suspended_at: null },
+						{ id: 4, suspended_at: null },
+					]);
+				}
+
+				if (url.pathname === "/installation/repositories") {
+					const auth = (init?.headers as Record<string, string> | undefined)?.authorization ?? "";
+					const installationId = Number(auth.replace("Bearer inst-", ""));
+					if (
+						failing &&
+						failing.installationId === installationId &&
+						failing.page === page
+					) {
+						return Response.json({ message: "installation error" }, { status: 500 });
+					}
+					const headers =
+						page === 1
+							? {
+									link: `<https://api.github.com/installation/repositories?per_page=100&page=2>; rel="next", <https://api.github.com/installation/repositories?per_page=100&page=${pagesPerInstallation}>; rel="last"`,
+								}
+							: undefined;
+					return Response.json(
+						{
+							total_count: pagesPerInstallation,
+							repositories: [
+								{
+									full_name: `Org-${installationId}/Repo-P${page}`,
+									default_branch: "main",
+									archived: false,
+								},
+							],
+						},
+						headers ? { headers } : undefined,
+					);
+				}
+
+				return new Response("Not Found", { status: 404 });
+			} finally {
+				inFlight -= 1;
+			}
+		};
+
+		const app = createGitHubClient({
+			getToken: async () => "app-jwt",
+			fetch: instrumentedFetch,
+		});
+		const clients: GitHubClients = {
+			app,
+			installation: (id: number) =>
+				createGitHubClient({
+					getToken: async () => `inst-${id}`,
+					fetch: instrumentedFetch,
+				}),
+		};
+		return { clients, getMaxInFlight: () => maxInFlight };
+	};
+
+	const expectedRepos = installationIds
+		.flatMap((id) =>
+			Array.from({ length: pagesPerInstallation }, (_, idx) => `org-${id}/repo-p${idx + 1}`),
+		)
+		.sort();
+
+	// 1. Default concurrency (5): nested multi-page fan-out across 4 installations never exceeds 5.
+	const defaulted = buildClients();
+	const defaultResult = await resolveServedRepos({ clients: defaulted.clients });
+	assert.equal(defaultResult.complete, true);
+	assert.deepEqual(defaultResult.repos, expectedRepos);
+	assert.ok(
+		defaulted.getMaxInFlight() >= 2 &&
+			defaulted.getMaxInFlight() <= DEFAULT_INSTALLATION_CONCURRENCY,
+		`Expected maxInFlight in [2, ${DEFAULT_INSTALLATION_CONCURRENCY}], got ${defaulted.getMaxInFlight()}`,
+	);
+
+	// 2. Explicit concurrency cap (3) is respected across all installations and their pages.
+	const capped = buildClients();
+	const cappedResult = await resolveServedRepos({ clients: capped.clients, concurrency: 3 });
+	assert.equal(cappedResult.complete, true);
+	assert.deepEqual(cappedResult.repos, expectedRepos);
+	assert.equal(capped.getMaxInFlight(), 3);
+
+	// 3. A failed page in one installation preserves partial-failure handling for the others.
+	const partial = buildClients({ installationId: 2, page: 3 });
+	const partialResult = await resolveServedRepos({ clients: partial.clients, concurrency: 4 });
+	assert.equal(partialResult.complete, false);
+	assert.deepEqual(
+		partialResult.repos,
+		expectedRepos.filter((repo) => !repo.startsWith("org-2/")),
+	);
+	assert.ok(partial.getMaxInFlight() <= 4);
 });

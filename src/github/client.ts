@@ -4,6 +4,7 @@ export const DEFAULT_GITHUB_API_URL = "https://api.github.com";
 export const GITHUB_API_VERSION = "2022-11-28";
 export const GITHUB_USER_AGENT = "pig-github-app";
 export const MAX_PAGINATION_PAGES = 100;
+export const DEFAULT_PAGINATION_CONCURRENCY = 5;
 
 export type ResponseHeaders = Record<string, string>;
 
@@ -251,6 +252,58 @@ export interface GitHubRestNamespaces {
 	};
 }
 
+export interface ConcurrencyLimiter {
+	readonly maxConcurrency: number;
+	run<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+export interface PaginateOptions {
+	concurrency?: number | undefined;
+	limiter?: ConcurrencyLimiter | undefined;
+}
+
+export function normalizeConcurrency(value: number | undefined, fallback: number): number {
+	const raw = value ?? fallback;
+	return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 1;
+}
+
+export function createConcurrencyLimiter(maxConcurrency: number): ConcurrencyLimiter {
+	const limit = normalizeConcurrency(maxConcurrency, 1);
+	let active = 0;
+	const queue: (() => void)[] = [];
+
+	const acquire = async (): Promise<void> => {
+		if (active < limit) {
+			active += 1;
+			return;
+		}
+		await new Promise<void>((resolve) => {
+			queue.push(resolve);
+		});
+	};
+
+	const release = (): void => {
+		const next = queue.shift();
+		if (next) {
+			next();
+		} else {
+			active -= 1;
+		}
+	};
+
+	return {
+		maxConcurrency: limit,
+		async run<T>(fn: () => Promise<T>): Promise<T> {
+			await acquire();
+			try {
+				return await fn();
+			} finally {
+				release();
+			}
+		},
+	};
+}
+
 export interface GitHubClient extends GitHubRestNamespaces {
 	rest: GitHubRestNamespaces;
 	request<T = unknown>(
@@ -260,6 +313,7 @@ export interface GitHubClient extends GitHubRestNamespaces {
 	paginate<P, D>(
 		endpoint: (params?: P) => Promise<GitHubResponse<D>>,
 		params?: P,
+		options?: PaginateOptions,
 	): Promise<PaginatedItem<D>[]>;
 }
 
@@ -303,10 +357,52 @@ function collectResponseHeaders(headers: Headers): ResponseHeaders {
 	return result;
 }
 
-function extractNextLink(linkHeader: string | undefined): string | null {
+const NEXT_LINK_RE = /<([^>]+)>\s*;\s*[^,]*\brel=(?:"next"|next(?=[;\s,]|$))/i;
+const LAST_LINK_RE = /<([^>]+)>\s*;\s*[^,]*\brel=(?:"last"|last(?=[;\s,]|$))/i;
+
+function extractLink(linkHeader: string | undefined, rel: "next" | "last"): string | null {
 	if (!linkHeader) return null;
-	const match = /<([^>]+)>\s*;\s*[^,]*\brel="?next"?/i.exec(linkHeader);
+	const match = (rel === "next" ? NEXT_LINK_RE : LAST_LINK_RE).exec(linkHeader);
 	return match?.[1] ?? null;
+}
+
+function parsePositiveIntParam(url: URL, name: string): number | null {
+	const raw = url.searchParams.get(name);
+	if (!raw || !/^[1-9]\d*$/.test(raw)) return null;
+	const value = Number(raw);
+	return Number.isSafeInteger(value) ? value : null;
+}
+
+function haveSamePaginationBase(nextUrl: URL, lastUrl: URL): boolean {
+	if (nextUrl.pathname !== lastUrl.pathname) return false;
+	const stripPage = (url: URL): string => {
+		const params = new URLSearchParams(url.searchParams);
+		params.delete("page");
+		params.sort();
+		return params.toString();
+	};
+	return stripPage(nextUrl) === stripPage(lastUrl);
+}
+
+function buildParallelPageUrls(
+	parsedNext: URL,
+	parsedLast: URL,
+	initialUrl: string | undefined,
+): string[] | null {
+	const nextPage = parsePositiveIntParam(parsedNext, "page");
+	const lastPage = parsePositiveIntParam(parsedLast, "page");
+	if (nextPage !== 2 || lastPage === null || lastPage < 2) return null;
+	if (!haveSamePaginationBase(parsedNext, parsedLast)) return null;
+	if (initialUrl && parsedNext.toString() === initialUrl) return null;
+
+	const cappedLastPage = Math.min(lastPage, MAX_PAGINATION_PAGES);
+	const urls: string[] = [];
+	for (let page = 2; page <= cappedLastPage; page += 1) {
+		const pageUrl = new URL(parsedNext.toString());
+		pageUrl.searchParams.set("page", String(page));
+		urls.push(pageUrl.toString());
+	}
+	return urls;
 }
 
 function extractPageItems(data: unknown): unknown[] {
@@ -458,38 +554,108 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 		);
 	}
 
+	function resolvePaginationUrl(rawUrl: string): URL {
+		const parsed = new URL(rawUrl, `${baseUrl}/`);
+		if (parsed.origin !== baseOrigin) {
+			throw new Error(
+				`Refusing to follow cross-origin GitHub pagination link: ${parsed.origin}`,
+			);
+		}
+		return parsed;
+	}
+
 	async function paginate<P, D>(
 		endpoint: (params?: P) => Promise<GitHubResponse<D>>,
 		params?: P,
+		paginateOptions?: PaginateOptions,
 	): Promise<PaginatedItem<D>[]> {
+		const limiter =
+			paginateOptions?.limiter ??
+			createConcurrencyLimiter(
+				normalizeConcurrency(paginateOptions?.concurrency, DEFAULT_PAGINATION_CONCURRENCY),
+			);
+		const poolConcurrency =
+			paginateOptions?.concurrency !== undefined
+				? Math.min(
+						normalizeConcurrency(paginateOptions.concurrency, DEFAULT_PAGINATION_CONCURRENCY),
+						limiter.maxConcurrency,
+					)
+				: limiter.maxConcurrency;
+
 		const results: unknown[] = [];
 		const visited = new Set<string>();
-		let response: GitHubResponse<unknown> = await endpoint(params);
+		let response: GitHubResponse<unknown> = await limiter.run(() => endpoint(params));
 		const initialUrl = responseUrls.get(response);
 		if (initialUrl) {
 			visited.add(initialUrl);
 		}
 		results.push(...extractPageItems(response.data));
 
-		let pages = 1;
-		let nextUrl = extractNextLink(response.headers["link"]);
-		while (nextUrl && pages < MAX_PAGINATION_PAGES) {
-			const parsedNext = new URL(nextUrl, `${baseUrl}/`);
-			if (parsedNext.origin !== baseOrigin) {
-				throw new Error(
-					`Refusing to follow cross-origin GitHub pagination link: ${parsedNext.origin}`,
-				);
+		const linkHeader = response.headers["link"];
+		let nextUrl = extractLink(linkHeader, "next");
+		const lastUrl = extractLink(linkHeader, "last");
+		const parsedLast = lastUrl ? resolvePaginationUrl(lastUrl) : null;
+		if (!nextUrl) {
+			return results as PaginatedItem<D>[];
+		}
+
+		const parsedFirstNext = resolvePaginationUrl(nextUrl);
+		const parallelUrls = parsedLast
+			? buildParallelPageUrls(parsedFirstNext, parsedLast, initialUrl)
+			: null;
+
+		if (parallelUrls && parallelUrls.length > 0) {
+			const pageResults: unknown[][] = new Array(parallelUrls.length);
+			let nextIndex = 0;
+			let firstError: unknown = null;
+			let hasError = false;
+
+			const worker = async (): Promise<void> => {
+				while (!hasError && nextIndex < parallelUrls.length) {
+					const currentIndex = nextIndex;
+					nextIndex += 1;
+					const url = parallelUrls[currentIndex];
+					if (!url) continue;
+					try {
+						const pageResponse = await limiter.run(() => request(url));
+						pageResults[currentIndex] = extractPageItems(pageResponse.data);
+					} catch (error) {
+						if (!hasError) {
+							hasError = true;
+							firstError = error;
+						}
+						return;
+					}
+				}
+			};
+
+			const workerCount = Math.min(parallelUrls.length, poolConcurrency);
+			await Promise.all(Array.from({ length: workerCount }, () => worker()));
+			if (hasError) {
+				throw firstError;
 			}
+			for (const items of pageResults) {
+				if (items) {
+					results.push(...items);
+				}
+			}
+			return results as PaginatedItem<D>[];
+		}
+
+		let pages = 1;
+		let parsedNext: URL | null = parsedFirstNext;
+		while (parsedNext && pages < MAX_PAGINATION_PAGES) {
 			const resolvedNext = parsedNext.toString();
 			if (visited.has(resolvedNext)) {
 				logger?.debug(`Stopping GitHub pagination on repeated link: ${parsedNext.pathname}`);
 				break;
 			}
 			visited.add(resolvedNext);
-			response = await request(resolvedNext);
+			response = await limiter.run(() => request(resolvedNext));
 			pages += 1;
 			results.push(...extractPageItems(response.data));
-			nextUrl = extractNextLink(response.headers["link"]);
+			nextUrl = extractLink(response.headers["link"], "next");
+			parsedNext = nextUrl ? resolvePaginationUrl(nextUrl) : null;
 		}
 
 		return results as PaginatedItem<D>[];

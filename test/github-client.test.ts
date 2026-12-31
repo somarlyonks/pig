@@ -472,6 +472,260 @@ test("paginate resolves relative Link targets, stops on repeated/cyclic links, a
 	assert.equal(cappedItems.length, MAX_PAGINATION_PAGES);
 });
 
+test("paginate fetches numeric pages 2..N in parallel with bounded concurrency, exact order, query-param preservation, and MAX_PAGINATION_PAGES cap", async () => {
+	// 1. Bounded concurrency + out-of-order completion still preserves ascending page order.
+	let inFlight = 0;
+	let maxInFlight = 0;
+	const seenUrls: string[] = [];
+	const totalPages = 10;
+	const client = createGitHubClient({
+		baseUrl: "https://proxy.example/api/v3/",
+		getToken: async () => "parallel-token",
+		fetch: async (input) => {
+			const url = String(input);
+			seenUrls.push(url);
+			const parsed = new URL(url);
+			const page = Number(parsed.searchParams.get("page") ?? "1");
+			inFlight += 1;
+			maxInFlight = Math.max(maxInFlight, inFlight);
+			// Reverse delay so later pages resolve before earlier pages.
+			const delayMs = page === 1 ? 0 : (totalPages - page + 1) * 5;
+			await new Promise((resolve) => setTimeout(resolve, delayMs));
+			inFlight -= 1;
+
+			if (page === 1) {
+				return Response.json(
+					{
+						total_count: totalPages,
+						repositories: [
+							{ full_name: "acme/repo-01", default_branch: "main", archived: false },
+						],
+					},
+					{
+						headers: {
+							link: `<installation/repositories?per_page=100&state=open&page=2>; rel="next", <installation/repositories?per_page=100&state=open&page=${totalPages}>; rel="last"`,
+						},
+					},
+				);
+			}
+			return Response.json({
+				total_count: totalPages,
+				repositories: [
+					{
+						full_name: `acme/repo-${String(page).padStart(2, "0")}`,
+						default_branch: "main",
+						archived: false,
+					},
+				],
+			});
+		},
+	});
+
+	const repos = await client.paginate(
+		client.rest.apps.listReposAccessibleToInstallation,
+		{ per_page: 100 },
+		{ concurrency: 4 },
+	);
+	assert.equal(maxInFlight, 4);
+	assert.equal(seenUrls.length, totalPages);
+	assert.deepEqual(
+		repos.map((repo) => repo.full_name),
+		Array.from({ length: totalPages }, (_, index) => `acme/repo-${String(index + 1).padStart(2, "0")}`),
+	);
+	// Every generated page 2..N URL preserves baseUrl path prefix and extra query params from rel="next".
+	for (let page = 2; page <= totalPages; page += 1) {
+		assert.ok(
+			seenUrls.includes(
+				`https://proxy.example/api/v3/installation/repositories?per_page=100&state=open&page=${page}`,
+			),
+			`Expected generated URL for page ${page}`,
+		);
+	}
+
+	// 2. rel="last" beyond MAX_PAGINATION_PAGES is capped at MAX_PAGINATION_PAGES total pages.
+	const cappedPages: number[] = [];
+	const cappedClient = createGitHubClient({
+		getToken: async () => "cap-token",
+		fetch: async (input) => {
+			const page = Number(new URL(String(input)).searchParams.get("page") ?? "1");
+			cappedPages.push(page);
+			if (page === 1) {
+				return Response.json([{ id: 1 }], {
+					headers: {
+						link: `<https://api.github.com/app/installations?per_page=100&page=2>; rel="next", <https://api.github.com/app/installations?per_page=100&page=${MAX_PAGINATION_PAGES + 50}>; rel="last"`,
+					},
+				});
+			}
+			return Response.json([{ id: page }]);
+		},
+	});
+	const cappedItems = await cappedClient.paginate(
+		cappedClient.rest.apps.listInstallations,
+		{ per_page: 100 },
+		{ concurrency: 5 },
+	);
+	assert.equal(cappedPages.length, MAX_PAGINATION_PAGES);
+	assert.deepEqual(
+		cappedItems.map((item) => item.id),
+		Array.from({ length: MAX_PAGINATION_PAGES }, (_, index) => index + 1),
+	);
+});
+
+test("paginate enforces same-origin on rel=last, falls back sequentially on missing/non-numeric/inconsistent rel=last, and rejects cleanly on errors", async () => {
+	// 1. Cross-origin rel="last" (both absolute and protocol-relative) is rejected before any page 2 request runs.
+	for (const badLast of [
+		"https://evil.example.com/app/installations?page=5",
+		"//evil.example.com/app/installations?page=5",
+	]) {
+		let calls = 0;
+		const client = createGitHubClient({
+			getToken: async () => "secret-token",
+			fetch: async () => {
+				calls += 1;
+				return Response.json([{ id: 1 }], {
+					headers: {
+						link: `<https://api.github.com/app/installations?page=2>; rel="next", <${badLast}>; rel="last"`,
+					},
+				});
+			},
+		});
+		await assert.rejects(
+			() => client.paginate(client.rest.apps.listInstallations),
+			/cross-origin/i,
+		);
+		assert.equal(calls, 1);
+	}
+
+	// 2. Non-numeric, cursor-based, or inconsistent rel="last" falls back to sequential rel="next" traversal.
+	const fallbackCases = [
+		'<https://api.github.com/app/installations?page=2>; rel="next", <https://api.github.com/app/installations?page=abc>; rel="last"',
+		'<https://api.github.com/app/installations?cursor=c2>; rel="next", <https://api.github.com/app/installations?cursor=c3>; rel="last"',
+		'<https://api.github.com/app/installations?page=2>; rel="next", <https://api.github.com/app/installations?page=1>; rel="last"',
+		'<https://api.github.com/app/installations?page=2>; rel="next", <https://api.github.com/other/path?page=3>; rel="last"',
+		'<https://api.github.com/app/installations?per_page=100&page=2>; rel="next", <https://api.github.com/app/installations?per_page=50&page=3>; rel="last"',
+	];
+	for (const page1Link of fallbackCases) {
+		let inFlight = 0;
+		let maxInFlight = 0;
+		let step = 0;
+		const client = createGitHubClient({
+			getToken: async () => "seq-token",
+			fetch: async () => {
+				step += 1;
+				inFlight += 1;
+				maxInFlight = Math.max(maxInFlight, inFlight);
+				await new Promise((resolve) => setTimeout(resolve, 5));
+				inFlight -= 1;
+				if (step === 1) {
+					return Response.json([{ id: 1 }], { headers: { link: page1Link } });
+				}
+				if (step === 2) {
+					return Response.json([{ id: 2 }], {
+						headers: {
+							link: '<https://api.github.com/app/installations?page=3>; rel="next"',
+						},
+					});
+				}
+				return Response.json([{ id: 3 }]);
+			},
+		});
+		const items = await client.paginate(client.rest.apps.listInstallations, undefined, {
+			concurrency: 5,
+		});
+		assert.equal(maxInFlight, 1);
+		assert.deepEqual(
+			items.map((item) => item.id),
+			[1, 2, 3],
+		);
+	}
+
+	// 3. Mid-pagination failure rejects cleanly without launching remaining unstarted pages.
+	const requestedPages: number[] = [];
+	const failingClient = createGitHubClient({
+		getToken: async () => "err-token",
+		fetch: async (input) => {
+			const page = Number(new URL(String(input)).searchParams.get("page") ?? "1");
+			requestedPages.push(page);
+			if (page === 1) {
+				return Response.json([{ id: 1 }], {
+					headers: {
+						link: '<https://api.github.com/app/installations?page=2>; rel="next", <https://api.github.com/app/installations?page=10>; rel="last"',
+					},
+				});
+			}
+			if (page === 3) {
+				return Response.json({ message: "boom on page 3" }, { status: 500 });
+			}
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			return Response.json([{ id: page }]);
+		},
+	});
+	await assert.rejects(
+		() => failingClient.paginate(failingClient.rest.apps.listInstallations, undefined, { concurrency: 2 }),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 500 && /boom on page 3/.test(error.message),
+	);
+	assert.ok(
+		requestedPages.length < 10,
+		`Expected unstarted pages to be skipped after failure, got ${requestedPages.length} requests`,
+	);
+});
+
+test("paginate delivers >= 2.5x speedup over sequential execution on 10 pages at 100ms simulated RTT", async () => {
+	const totalPages = 10;
+	const rttMs = 100;
+	const runWithConcurrency = async (concurrency: number) => {
+		let requestCount = 0;
+		const client = createGitHubClient({
+			getToken: async () => "bench-token",
+			fetch: async (input) => {
+				requestCount += 1;
+				const page = Number(new URL(String(input)).searchParams.get("page") ?? "1");
+				await new Promise((resolve) => setTimeout(resolve, rttMs));
+				const headers =
+					page < totalPages
+						? {
+								link: `<https://api.github.com/installation/repositories?per_page=100&page=${page + 1}>; rel="next", <https://api.github.com/installation/repositories?per_page=100&page=${totalPages}>; rel="last"`,
+							}
+						: undefined;
+				return Response.json(
+					{
+						total_count: totalPages * 100,
+						repositories: Array.from({ length: 100 }, (_, idx) => ({
+							full_name: `acme/repo-${String((page - 1) * 100 + idx + 1).padStart(4, "0")}`,
+							default_branch: "main",
+							archived: false,
+						})),
+					},
+					headers ? { headers } : undefined,
+				);
+			},
+		});
+		const start = performance.now();
+		const repos = await client.paginate(
+			client.rest.apps.listReposAccessibleToInstallation,
+			{ per_page: 100 },
+			{ concurrency },
+		);
+		const elapsedMs = performance.now() - start;
+		return { repos, requestCount, elapsedMs };
+	};
+
+	const sequential = await runWithConcurrency(1);
+	const parallel = await runWithConcurrency(5);
+
+	assert.equal(parallel.requestCount, totalPages);
+	assert.equal(parallel.requestCount, sequential.requestCount);
+	assert.deepEqual(
+		parallel.repos.map((r) => r.full_name),
+		sequential.repos.map((r) => r.full_name),
+	);
+	const speedup = sequential.elapsedMs / parallel.elapsedMs;
+	assert.ok(
+		speedup >= 2.5,
+		`Expected >= 2.5x speedup at 100ms RTT (sequential=${sequential.elapsedMs.toFixed(1)}ms, parallel=${parallel.elapsedMs.toFixed(1)}ms, speedup=${speedup.toFixed(2)}x)`,
+	);
+});
+
 test("rejects dot-segment traversal in route parameters and preserves baseUrl path prefixes", async () => {
 	const requests: string[] = [];
 	const client = createGitHubClient({

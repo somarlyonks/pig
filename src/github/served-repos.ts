@@ -1,6 +1,7 @@
 import type { Logger } from "../logger.ts";
 import { repoKey } from "../repositories.ts";
 import type { GitHubClients } from "./app.ts";
+import { createConcurrencyLimiter, normalizeConcurrency } from "./client.ts";
 import { errorMessage } from "../error-text.ts";
 
 /**
@@ -35,9 +36,15 @@ export async function resolveServedRepos(options: {
 	logger?: Logger;
 	concurrency?: number;
 }): Promise<ServedRepos> {
+	const maxConcurrency = normalizeConcurrency(
+		options.concurrency,
+		DEFAULT_INSTALLATION_CONCURRENCY,
+	);
+	const limiter = createConcurrencyLimiter(maxConcurrency);
 	const installations = await options.clients.app.paginate(
 		options.clients.app.rest.apps.listInstallations,
 		{ per_page: 100 },
+		{ limiter },
 	);
 	const keys = new Set<string>();
 	let failures = 0;
@@ -53,9 +60,6 @@ export async function resolveServedRepos(options: {
 	});
 	options.clients.pruneInstallations?.(new Set(usable.map((installation) => installation.id)));
 
-	const rawConcurrency = options.concurrency ?? DEFAULT_INSTALLATION_CONCURRENCY;
-	const maxConcurrency =
-		Number.isFinite(rawConcurrency) && rawConcurrency >= 1 ? Math.floor(rawConcurrency) : 1;
 	const workerCount = Math.min(usable.length, maxConcurrency);
 	let nextIndex = 0;
 
@@ -69,6 +73,7 @@ export async function resolveServedRepos(options: {
 				const repositories = await client.paginate(
 					client.rest.apps.listReposAccessibleToInstallation,
 					{ per_page: 100 },
+					{ limiter },
 				);
 				for (const repository of repositories) {
 					// Archived repositories stay in the set: admission accepts them too, and
