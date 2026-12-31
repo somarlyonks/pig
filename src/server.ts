@@ -1,14 +1,12 @@
-import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AppConfig } from "./config.ts";
 import { PIG_CAPABILITIES } from "./dispatch/capabilities.ts";
 import { parseDispatchEnvelope } from "./dispatch/input.ts";
 import { dispatchIdempotencyKey, isValidDispatchKey } from "./dispatch/plan.ts";
 import type { PigApp } from "./durable/runtime-types.ts";
+import { checkAdminBearer, MAX_JSON_BODY_BYTES, parsePageLimit } from "./http-api.ts";
 import type { Logger } from "./logger.ts";
 import { verifyWebhookSignature } from "./webhooks/verify.ts";
-
-const MAX_BODY_BYTES = 10 * 1024 * 1024;
 
 export interface HttpServerOptions {
 	config: AppConfig;
@@ -50,20 +48,6 @@ async function readRawBody(request: IncomingMessage, limit: number): Promise<Buf
 function headerValue(request: IncomingMessage, name: string): string | undefined {
 	const value = request.headers[name];
 	return Array.isArray(value) ? value[0] : value;
-}
-
-function tokenEquals(provided: string, expected: string): boolean {
-	const left = Buffer.from(provided);
-	const right = Buffer.from(expected);
-	if (left.length !== right.length) return false;
-	return timingSafeEqual(left, right);
-}
-
-function isAdmin(request: IncomingMessage, token: string | undefined): boolean {
-	if (!token) return false;
-	const authorization = headerValue(request, "authorization");
-	if (!authorization?.startsWith("Bearer ")) return false;
-	return tokenEquals(authorization.slice("Bearer ".length).trim(), token);
 }
 
 export function startHttpServer(options: HttpServerOptions): Promise<RunningServer> {
@@ -113,14 +97,18 @@ export function startHttpServer(options: HttpServerOptions): Promise<RunningServ
 			return;
 		}
 
-		const requireAdmin = (): boolean => {
-			if (isAdmin(request, options.config.adminToken)) return true;
-			sendJson(response, options.config.adminToken ? 401 : 404, { error: "not found" });
+		const requireAdmin = async (): Promise<boolean> => {
+			const denied = await checkAdminBearer(
+				headerValue(request, "authorization"),
+				options.config.adminToken,
+			);
+			if (!denied) return true;
+			sendJson(response, denied.status, denied.body);
 			return false;
 		};
 
 		if (request.method === "GET" && url.pathname === "/api/capabilities") {
-			if (!requireAdmin()) return;
+			if (!(await requireAdmin())) return;
 			sendJson(response, 200, {
 				worker: { name: "PiG", version: options.version },
 				capabilities: PIG_CAPABILITIES,
@@ -128,9 +116,13 @@ export function startHttpServer(options: HttpServerOptions): Promise<RunningServ
 			return;
 		}
 
-		if (request.method === "POST" && url.pathname === "/api/dispatch") {
-			if (!requireAdmin()) return;
-			const rawBody = await readRawBody(request, MAX_BODY_BYTES);
+		if (url.pathname === "/api/dispatch") {
+			if (request.method !== "POST") {
+				sendJson(response, 405, { error: "method not allowed" });
+				return;
+			}
+			if (!(await requireAdmin())) return;
+			const rawBody = await readRawBody(request, MAX_JSON_BODY_BYTES);
 			if (!rawBody) {
 				sendJson(response, 413, { error: "payload too large" });
 				return;
@@ -152,37 +144,35 @@ export function startHttpServer(options: HttpServerOptions): Promise<RunningServ
 			return;
 		}
 
-		if (url.pathname === "/api/jobs" && url.searchParams.get("dispatchKey") !== null) {
-			if (!requireAdmin()) return;
-			const dispatchKey = url.searchParams.get("dispatchKey");
-			if (!isValidDispatchKey(dispatchKey)) {
-				sendJson(response, 400, { error: "invalid dispatchKey" });
+		if (url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/")) {
+			if (request.method !== "GET") {
+				sendJson(response, 405, { error: "method not allowed" });
 				return;
 			}
-			const detail = await options.app.getJobByCommandKey(
-				dispatchIdempotencyKey(dispatchKey),
-			);
-			if (!detail) {
-				sendJson(response, 404, { error: "job not found" });
+			if (!(await requireAdmin())) return;
+			if (url.pathname === "/api/jobs" && url.searchParams.get("dispatchKey") !== null) {
+				const dispatchKey = url.searchParams.get("dispatchKey");
+				if (!isValidDispatchKey(dispatchKey)) {
+					sendJson(response, 400, { error: "invalid dispatchKey" });
+					return;
+				}
+				const detail = await options.app.getJobByCommandKey(
+					dispatchIdempotencyKey(dispatchKey),
+				);
+				if (!detail) {
+					sendJson(response, 404, { error: "job not found" });
+					return;
+				}
+				sendJson(response, 200, detail);
 				return;
 			}
-			sendJson(response, 200, detail);
-			return;
-		}
-
-		if (
-			request.method === "GET" &&
-			(url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/"))
-		) {
-			if (!requireAdmin()) return;
 			if (url.pathname === "/api/jobs") {
 				const repo = url.searchParams.get("repo");
 				if (!repo) {
 					sendJson(response, 400, { error: "repo query parameter is required" });
 					return;
 				}
-				const rawLimit = Number(url.searchParams.get("limit") ?? 20);
-				const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+				const limit = parsePageLimit(url.searchParams.get("limit"));
 				const jobs = await options.app.listJobs(repo, limit);
 				sendJson(response, 200, { jobs });
 				return;
@@ -202,7 +192,7 @@ export function startHttpServer(options: HttpServerOptions): Promise<RunningServ
 				sendJson(response, 405, { error: "method not allowed" });
 				return;
 			}
-			const rawBody = await readRawBody(request, MAX_BODY_BYTES);
+			const rawBody = await readRawBody(request, MAX_JSON_BODY_BYTES);
 			if (!rawBody) {
 				sendJson(response, 413, { error: "payload too large" });
 				return;

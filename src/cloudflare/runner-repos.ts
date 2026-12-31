@@ -5,7 +5,7 @@ import { resolveServedRepos, type ServedRepos } from "../github/served-repos.ts"
 import { createConsoleLogger, type Logger } from "../logger.ts";
 import { cloudflareConfig } from "./config.ts";
 import type { CloudflareEnv } from "./env.ts";
-import { bearerEquals } from "../webcrypto-auth.ts";
+import { checkRunnerBearer } from "../http-api.ts";
 
 /** Enumerating installations is a handful of HTTPS calls; a runner asks once a minute. */
 const CACHE_MS = 60_000;
@@ -42,12 +42,9 @@ export async function answerRunnerRepos(options: {
 	now: number;
 	cache: ServedReposCache | null;
 }): Promise<RunnerReposAnswer> {
-	const expected = options.runnerToken?.trim();
-	if (!expected) {
-		return { status: 404, body: { error: "no runner is configured" }, cache: options.cache };
-	}
-	if (!bearerEquals(options.authorization, expected)) {
-		return { status: 401, body: { error: "unauthorized" }, cache: options.cache };
+	const denied = await checkRunnerBearer(options.authorization, options.runnerToken);
+	if (denied) {
+		return { status: denied.status, body: denied.body, cache: options.cache };
 	}
 	if (options.method !== "GET") {
 		return { status: 405, body: { error: "method not allowed" }, cache: options.cache };
