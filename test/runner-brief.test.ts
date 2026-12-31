@@ -53,10 +53,8 @@ import type { ReviewJobRequest, WorkJobRequest } from "../src/jobs/types.ts";
 import type { Logger } from "../src/logger.ts";
 import { defaultRepoConfig } from "../src/repo-config.ts";
 import { SecretMasker } from "../src/secrets.ts";
-import {
-	prepareReviewSetup,
-	RunnerBriefRuntime,
-} from "../src/runner/brief-runtime.ts";
+import { RunnerBriefRuntime } from "../src/runner/brief-runtime.ts";
+import { prepareReviewSetup } from "../src/runner/review-setup.ts";
 import {
 	AppleContainerSandboxProvider,
 	buildAppleContainerStartArgs,

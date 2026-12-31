@@ -332,11 +332,18 @@ export interface LocalToolsOptions {
 	name?: string;
 }
 
-function normalizeOptions(
-	input?: WebToolsOptions | LocalToolsOptions | null,
-): LocalToolsOptions {
-	if (!input) return {};
-	if ("apiKey" in input || "exaApiKey" in input) return { webTools: input };
+export interface ReviewToolsOptions extends LocalToolsOptions {
+	/** Additional review tools appended to the base review toolset (e.g. git_diff, submit_review, sandbox bash). */
+	extraTools?: readonly ToolRegistration[];
+	/** Include checkout-bounded host `write` tool and `reviewWriteGuard` (default `true`; set `false` for read-only sandboxes). */
+	allowWrite?: boolean;
+}
+
+function normalizeOptions<T extends LocalToolsOptions>(
+	input?: WebToolsOptions | T | null,
+): T {
+	if (!input) return {} as T;
+	if ("apiKey" in input || "exaApiKey" in input) return { webTools: input } as T;
 	return input;
 }
 
@@ -399,19 +406,30 @@ export const reviewWriteGuard = hook(ToolTask, {
 });
 
 export function createReviewTools(
-	options?: WebToolsOptions | LocalToolsOptions | null,
+	options?: WebToolsOptions | ReviewToolsOptions | null,
 ): Extension {
-	const { webTools, secrets } = normalizeOptions(options);
+	const {
+		webTools,
+		secrets,
+		name,
+		extraTools = [],
+		allowWrite = true,
+	} = normalizeOptions<ReviewToolsOptions>(options);
+	const hooks = [
+		...(allowWrite ? [reviewWriteGuard] : []),
+		...(secrets ? [createSecretMaskingHook(secrets)] : []),
+	];
 	return defineExtension({
-		name: "pig.review-tools",
+		name: name ?? "pig.review-tools",
 		tools: [
 			wrapCheckoutBoundedTool(createReadTool()),
 			createGrepTool(),
 			createFindTool(),
-			wrapCheckoutBoundedTool(createWriteTool()),
+			...(allowWrite ? [wrapCheckoutBoundedTool(createWriteTool())] : []),
+			...extraTools,
 			...(webTools ? createWebTools(webTools) : []),
 		],
-		hooks: secrets ? [reviewWriteGuard, createSecretMaskingHook(secrets)] : [reviewWriteGuard],
+		...(hooks.length > 0 ? { hooks } : {}),
 	});
 }
 
