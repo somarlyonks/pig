@@ -2,17 +2,38 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
-import type { TaskInspection } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+	createRegistry,
+	Harness,
+	MemoryStorage,
+	type SessionEnd,
+	type TaskInspection,
+	type Wake,
+} from "@earendil-works/pi-durable";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import {
+	DoRuntimeHost,
+	type AlarmedRuntime,
+	type DoHostContext,
+} from "../src/cloudflare/do-host.ts";
+import { handleRunnerModelProxy } from "../src/cloudflare/model-proxy.ts";
 import { openDoModels } from "../src/cloudflare/models.ts";
+import {
+	CLOUDFLARE_PROVIDERS,
+	getCloudflareProvider,
+} from "../src/cloudflare/providers.ts";
+import { createDurableRunnerBridge } from "../src/cloudflare/runner-bridge.ts";
 import { handleRunner, handleRunnerComplete } from "../src/cloudflare/runner-complete.ts";
 import { handleWebhook, type WebhookEnv } from "../src/cloudflare/webhook.ts";
 import type { CloudflareEnv } from "../src/cloudflare/env.ts";
 import { nextAlarmForTasks } from "../src/durable/alarm.ts";
 import { ModelResolutionError, resolveModel } from "../src/durable/model-resolution.ts";
+import { RunnerCallQueueDoc } from "../src/durable/outbound-runner.ts";
 import { wrapModelsWithCacheRetention } from "../src/durable/prompt-cache.ts";
 import { extractRepository } from "../src/webhooks/extract.ts";
 import { verifyWebhookSignatureWebCrypto } from "../src/webhooks/verify-webcrypto.ts";
+import { createNoModels as noModels } from "./support/no-models.ts";
 
 const SECRET = "cloudflare-secret";
 
@@ -723,4 +744,414 @@ test("handleWebhook pre-filters ignored events without waking RepoDurableObject 
 		deliveryId: "d-admit-1",
 		payload: mentionPayload,
 	});
+});
+
+test("DoRuntimeHost manages startup, failure aborts, requireRuntime(), and alarm rescheduling", async () => {
+	const events: string[] = [];
+	const alarms: Array<number | Date | "deleted"> = [];
+	const aborts: Array<string | undefined> = [];
+	let blockPromise: Promise<unknown> | null = null;
+	let releaseInit!: () => void;
+	const initGate = new Promise<void>((resolve) => {
+		releaseInit = resolve;
+	});
+	let resolveClosed!: (end: SessionEnd) => void;
+	const closed = new Promise<SessionEnd>((resolve) => {
+		resolveClosed = resolve;
+	});
+
+	let nextAlarmValue: number | undefined = 1_700_000_000_000;
+	const fakeRuntime: AlarmedRuntime & { id: string } = {
+		id: "rt-1",
+		nextAlarm: async () => {
+			events.push("nextAlarm");
+			return nextAlarmValue;
+		},
+		wake: (): Wake => {
+			events.push("wake");
+			return { active: false, at: 1_600_000_000_000 };
+		},
+		resume: () => {
+			events.push("resume");
+		},
+		closed,
+	};
+
+	const ctx: DoHostContext = {
+		storage: {
+			setAlarm: async (scheduledTime) => {
+				events.push("setAlarm");
+				alarms.push(scheduledTime);
+			},
+			deleteAlarm: async () => {
+				events.push("deleteAlarm");
+				alarms.push("deleted");
+			},
+		},
+		blockConcurrencyWhile: <T>(callback: () => Promise<T>): Promise<T> => {
+			events.push("blockConcurrencyWhile");
+			const promise = callback();
+			blockPromise = promise;
+			return promise;
+		},
+		abort: (reason) => {
+			aborts.push(reason);
+		},
+	};
+
+	const host = new DoRuntimeHost({
+		ctx,
+		label: "PiG",
+		recoveryMs: 30_000,
+		initialize: async () => {
+			events.push("initialize:start");
+			await initGate;
+			events.push("initialize:done");
+			return fakeRuntime;
+		},
+	});
+
+	// Before initialization finishes, requireRuntime() throws with the host label.
+	assert.throws(() => host.requireRuntime(), /PiG runtime is not initialized/);
+
+	releaseInit();
+	assert.ok(blockPromise);
+	await blockPromise;
+
+	assert.equal(host.requireRuntime(), fakeRuntime);
+	assert.deepEqual(events, [
+		"blockConcurrencyWhile",
+		"initialize:start",
+		"initialize:done",
+		"wake",
+		"setAlarm",
+		"resume",
+	]);
+	assert.deepEqual(alarms, [1_600_000_000_000]);
+
+	// alarm() reschedules via nextAlarm() and calls resume().
+	await host.alarm();
+	assert.deepEqual(alarms, [1_600_000_000_000, 1_700_000_000_000]);
+	assert.equal(events.at(-1), "resume");
+
+	// When nextAlarm() returns undefined, alarm() deletes the alarm and resumes.
+	nextAlarmValue = undefined;
+	await host.alarm();
+	assert.deepEqual(alarms, [1_600_000_000_000, 1_700_000_000_000, "deleted"]);
+
+	// runtime.closed resolving with kind: "failed" aborts the DO context.
+	assert.deepEqual(aborts, []);
+	resolveClosed({ kind: "failed", error: new Error("boom") } as SessionEnd);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(aborts, ["PiG harness failed"]);
+
+	// Clean session shutdown does not call ctx.abort().
+	const cleanAborts: Array<string | undefined> = [];
+	let cleanBlock: Promise<unknown> | null = null;
+	let resolveCleanClosed!: (end: SessionEnd) => void;
+	const cleanHost = new DoRuntimeHost({
+		ctx: {
+			storage: {
+				setAlarm: async () => {},
+				deleteAlarm: async () => {},
+			},
+			blockConcurrencyWhile: <T>(cb: () => Promise<T>): Promise<T> => {
+				const p = cb();
+				cleanBlock = p;
+				return p;
+			},
+			abort: (reason) => cleanAborts.push(reason),
+		},
+		label: "iLink",
+		initialize: async () => ({
+			nextAlarm: async () => undefined,
+			wake: () => ({ active: false }),
+			resume: () => {},
+			closed: new Promise<SessionEnd>((resolve) => {
+				resolveCleanClosed = resolve;
+			}),
+		}),
+	});
+	await cleanBlock;
+	assert.ok(cleanHost.requireRuntime());
+	resolveCleanClosed({ kind: "closed" } as SessionEnd);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(cleanAborts, []);
+
+	// Both DOs compose DoRuntimeHost and RepoDurableObject has no #dispatchSocketCursor.
+	const repoDoSource = readFileSync(new URL("../src/cloudflare/repo-do.ts", import.meta.url), "utf8");
+	const ilinkDoSource = readFileSync(new URL("../src/cloudflare/ilink-do.ts", import.meta.url), "utf8");
+	assert.match(repoDoSource, /new DoRuntimeHost\(/);
+	assert.match(ilinkDoSource, /new DoRuntimeHost\(/);
+	assert.doesNotMatch(repoDoSource, /#dispatchSocketCursor/);
+});
+
+test("DoRuntimeHost defers startup past constructor assignment and runs afterInitialize with requireRuntime() before alarm arming and resume()", async () => {
+	const events: string[] = [];
+	const alarms: Array<number | Date | "deleted"> = [];
+	let blockPromise: Promise<unknown> | null = null;
+	let releaseAfterInit!: () => void;
+	const afterInitGate = new Promise<void>((resolve) => {
+		releaseAfterInit = resolve;
+	});
+	let markAfterInitStarted!: () => void;
+	const afterInitStarted = new Promise<void>((resolve) => {
+		markAfterInitStarted = resolve;
+	});
+	const fakeRuntime: AlarmedRuntime & { id: string } = {
+		id: "rt-after-init",
+		nextAlarm: async () => undefined,
+		wake: (): Wake => {
+			events.push("wake");
+			return { active: false, at: 1_650_000_000_000 };
+		},
+		resume: () => {
+			events.push("resume");
+		},
+		closed: new Promise<SessionEnd>(() => {}),
+	};
+
+	let hostRef: DoRuntimeHost<typeof fakeRuntime> | undefined;
+	let sawAssignedHostInInitialize = false;
+	let runtimeSeenInAfterInitialize: typeof fakeRuntime | null = null;
+
+	hostRef = new DoRuntimeHost({
+		ctx: {
+			storage: {
+				setAlarm: async (scheduledTime) => {
+					events.push("setAlarm");
+					alarms.push(scheduledTime);
+				},
+				deleteAlarm: async () => {
+					events.push("deleteAlarm");
+					alarms.push("deleted");
+				},
+			},
+			blockConcurrencyWhile: <T>(callback: () => Promise<T>): Promise<T> => {
+				events.push("blockConcurrencyWhile");
+				const promise = callback();
+				blockPromise = promise;
+				return promise;
+			},
+			abort: () => {},
+		},
+		label: "PiG",
+		initialize: async () => {
+			events.push("initialize");
+			sawAssignedHostInInitialize = hostRef !== undefined;
+			return fakeRuntime;
+		},
+		afterInitialize: async (runtime) => {
+			events.push("afterInitialize:start");
+			assert.equal(runtime, fakeRuntime);
+			runtimeSeenInAfterInitialize = hostRef!.requireRuntime();
+			markAfterInitStarted();
+			await afterInitGate;
+			events.push("afterInitialize:done");
+		},
+	});
+
+	// initialize() must not run synchronously during new DoRuntimeHost().
+	assert.deepEqual(events, ["blockConcurrencyWhile"]);
+
+	// Wait until afterInitialize is actively awaiting its gate.
+	await afterInitStarted;
+	assert.equal(sawAssignedHostInInitialize, true);
+	assert.equal(runtimeSeenInAfterInitialize, fakeRuntime);
+	assert.equal(hostRef.requireRuntime(), fakeRuntime);
+	// Alarm arming and resume() must not happen until afterInitialize resolves.
+	assert.deepEqual(events, ["blockConcurrencyWhile", "initialize", "afterInitialize:start"]);
+	assert.deepEqual(alarms, []);
+
+	releaseAfterInit();
+	assert.ok(blockPromise);
+	await blockPromise;
+
+	assert.deepEqual(events, [
+		"blockConcurrencyWhile",
+		"initialize",
+		"afterInitialize:start",
+		"afterInitialize:done",
+		"wake",
+		"setAlarm",
+		"resume",
+	]);
+	assert.deepEqual(alarms, [1_650_000_000_000]);
+});
+
+test("createDurableRunnerBridge strips secrets from storage, restores on claim, and mutates queue with shallow copies", async () => {
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{ models: noModels(), registry: createRegistry() },
+		BACKGROUND_CONTEXT,
+	);
+	let nowMs = 1_000;
+	let persistedNotifications = 0;
+	let resolveBothPersisted!: () => void;
+	const bothPersisted = new Promise<void>((resolve) => {
+		resolveBothPersisted = resolve;
+	});
+	const bridge = createDurableRunnerBridge({
+		getHarness: () => harness,
+		now: () => {
+			nowMs += 10;
+			return nowMs;
+		},
+		onCallPersisted: () => {
+			persistedNotifications += 1;
+			if (persistedNotifications === 2) resolveBothPersisted();
+		},
+	});
+
+	try {
+		const callerArgs1: Record<string, unknown> = {
+			repo: "acme/app",
+			gitToken: "ghs_secret_git_token",
+			token: "ghs_secret_api_token",
+			nested: { ref: "main" },
+		};
+		const callerArgs2: Record<string, unknown> = {
+			briefId: "brief-2",
+		};
+
+		const pending1 = bridge.call("run-brief", callerArgs1, { timeoutMs: 5_000 });
+		const pending2 = bridge.call("cancel-brief", callerArgs2, { timeoutMs: 5_000 });
+		await bothPersisted;
+		assert.equal(persistedNotifications, 2);
+
+		// Caller args must not be mutated when secrets are stripped.
+		assert.equal(callerArgs1.gitToken, "ghs_secret_git_token");
+		assert.equal(callerArgs1.token, "ghs_secret_api_token");
+
+		// Persisted RunnerCallQueueDoc must never contain the raw tokens.
+		const snapshotAfterPersist = await harness.snapshot(RunnerCallQueueDoc, BACKGROUND_CONTEXT);
+		assert.ok(snapshotAfterPersist);
+		const records = Object.values(snapshotAfterPersist.calls);
+		assert.equal(records.length, 2);
+		const persisted1 = records.find((r) => r.operation === "run-brief");
+		assert.ok(persisted1);
+		assert.equal(persisted1.deliveredAt, null);
+		assert.equal((persisted1.args as Record<string, unknown>).gitToken, "");
+		assert.equal((persisted1.args as Record<string, unknown>).token, "");
+		assert.equal(JSON.stringify(snapshotAfterPersist).includes("ghs_secret_"), false);
+
+		// Claiming returns the oldest call with ephemeral secrets restored and marks deliveredAt.
+		const claimed1 = await bridge.claimNextCall();
+		assert.ok(claimed1);
+		assert.equal(claimed1.operation, "run-brief");
+		assert.equal(claimed1.args.gitToken, "ghs_secret_git_token");
+		assert.equal(claimed1.args.token, "ghs_secret_api_token");
+
+		const snapshotAfterClaim1 = await harness.snapshot(RunnerCallQueueDoc, BACKGROUND_CONTEXT);
+		assert.ok(snapshotAfterClaim1);
+		assert.notEqual(snapshotAfterClaim1.calls[claimed1.id]?.deliveredAt, null);
+
+		// Second call is still queued and claimable.
+		const claimed2 = await bridge.claimNextCall();
+		assert.ok(claimed2);
+		assert.equal(claimed2.operation, "cancel-brief");
+		assert.deepEqual(claimed2.args, { briefId: "brief-2" });
+		assert.equal(await bridge.claimNextCall(), null);
+
+		// Completing both calls resolves their promises and clears them from storage.
+		assert.equal(await bridge.complete(claimed1.id, { ok: 1 }, null), true);
+		assert.equal(await bridge.complete(claimed2.id, { ok: 2 }, null), true);
+		assert.deepEqual(await pending1, { ok: 1 });
+		assert.deepEqual(await pending2, { ok: 2 });
+
+		const snapshotAfterClear = await harness.snapshot(RunnerCallQueueDoc, BACKGROUND_CONTEXT);
+		assert.ok(snapshotAfterClear);
+		assert.deepEqual(snapshotAfterClear.calls, {});
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("openDoModels skips process.env writes when directProviders is empty and seeds when directProviders are supplied", () => {
+	const saved = new Map<string, string | undefined>();
+	for (const { envKey } of CLOUDFLARE_PROVIDERS) {
+		saved.set(envKey, process.env[envKey]);
+		delete process.env[envKey];
+	}
+
+	try {
+		const env = makeCloudflareEnv({
+			PIG_MODEL_GATEWAY: JSON.stringify({
+				baseUrl: "https://gateway.example/v1",
+				apiKey: "sk-gw",
+				models: ["test/model"],
+			}),
+			ANTHROPIC_API_KEY: "sk-ant-test",
+			OPENAI_API_KEY: "sk-openai-test",
+			DEEPSEEK_API_KEY: "sk-deepseek-test",
+			GEMINI_API_KEY: "sk-gemini-test",
+			OPENROUTER_API_KEY: "sk-openrouter-test",
+		});
+
+		// Default (gateway-only, empty directProviders): process.env remains untouched.
+		openDoModels(env);
+		for (const { envKey } of CLOUDFLARE_PROVIDERS) {
+			assert.equal(process.env[envKey], undefined, `expected ${envKey} not to be written to process.env`);
+		}
+
+		// With explicit directProviders: process.env is seeded before the factory runs.
+		let seenInFactory: string | undefined;
+		openDoModels(env, {
+			directProviders: [
+				() => {
+					seenInFactory = process.env.OPENAI_API_KEY;
+					return fauxProvider({ models: [{ id: "direct-1" }] }).provider;
+				},
+			],
+		});
+		assert.equal(seenInFactory, "sk-openai-test");
+		assert.equal(process.env.ANTHROPIC_API_KEY, "sk-ant-test");
+		assert.equal(process.env.DEEPSEEK_API_KEY, "sk-deepseek-test");
+		assert.equal(process.env.GEMINI_API_KEY, "sk-gemini-test");
+		assert.equal(process.env.OPENROUTER_API_KEY, "sk-openrouter-test");
+	} finally {
+		for (const [envKey, value] of saved) {
+			if (value === undefined) delete process.env[envKey];
+			else process.env[envKey] = value;
+		}
+	}
+});
+
+test("CLOUDFLARE_PROVIDERS is the shared catalog for models and model-proxy", async () => {
+	assert.deepEqual(
+		CLOUDFLARE_PROVIDERS.map((p) => p.id),
+		["anthropic", "openai", "deepseek", "google", "openrouter"],
+	);
+	assert.equal(getCloudflareProvider("constructor"), undefined);
+	assert.equal(getCloudflareProvider("toString"), undefined);
+	assert.equal(getCloudflareProvider("google")?.envKey, "GEMINI_API_KEY");
+	assert.equal(getCloudflareProvider("google")?.authHeaderName, "x-goog-api-key");
+	assert.equal(getCloudflareProvider("google")?.bearer, false);
+
+	const forwardedHeaders: Array<{ url: string; headers: Headers }> = [];
+	const response = await handleRunnerModelProxy(
+		new Request("https://pig.example/api/runner/model-proxy/google/v1beta/models", {
+			method: "GET",
+			headers: { "x-goog-api-key": "runner-token" },
+		}),
+		{
+			PIG_RUNNER_TOKEN: "runner-token",
+			GEMINI_API_KEY: "gem-real-key",
+		},
+		new URL("https://pig.example/api/runner/model-proxy/google/v1beta/models"),
+		async (input, init) => {
+			forwardedHeaders.push({
+				url: String(input),
+				headers: new Headers(init?.headers),
+			});
+			return new Response(JSON.stringify({ models: [] }), { status: 200 });
+		},
+	);
+	assert.equal(response.status, 200);
+	assert.equal(forwardedHeaders.length, 1);
+	assert.equal(
+		forwardedHeaders[0]?.url,
+		"https://generativelanguage.googleapis.com/v1beta/models",
+	);
+	assert.equal(forwardedHeaders[0]?.headers.get("x-goog-api-key"), "gem-real-key");
 });

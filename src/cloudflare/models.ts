@@ -5,45 +5,7 @@ import {
 	type UnbundledProviderHint,
 } from "../durable/model-resolution.ts";
 import type { CloudflareEnv } from "./env.ts";
-
-interface DirectProviderEnvBinding {
-	readonly envKey:
-		| "ANTHROPIC_API_KEY"
-		| "OPENAI_API_KEY"
-		| "DEEPSEEK_API_KEY"
-		| "GEMINI_API_KEY"
-		| "OPENROUTER_API_KEY";
-	readonly providerId: string;
-	readonly subpath: string;
-}
-
-const DIRECT_PROVIDER_BINDINGS: readonly DirectProviderEnvBinding[] = [
-	{
-		envKey: "ANTHROPIC_API_KEY",
-		providerId: "anthropic",
-		subpath: "@earendil-works/pi-ai/providers/anthropic",
-	},
-	{
-		envKey: "OPENAI_API_KEY",
-		providerId: "openai",
-		subpath: "@earendil-works/pi-ai/providers/openai",
-	},
-	{
-		envKey: "DEEPSEEK_API_KEY",
-		providerId: "deepseek",
-		subpath: "@earendil-works/pi-ai/providers/deepseek",
-	},
-	{
-		envKey: "GEMINI_API_KEY",
-		providerId: "google",
-		subpath: "@earendil-works/pi-ai/providers/google",
-	},
-	{
-		envKey: "OPENROUTER_API_KEY",
-		providerId: "openrouter",
-		subpath: "@earendil-works/pi-ai/providers/openrouter",
-	},
-];
+import { CLOUDFLARE_PROVIDERS } from "./providers.ts";
 
 export type CloudflareProviderFactory = () => Provider;
 
@@ -69,7 +31,7 @@ export interface OpenDoModelsOptions {
 export const CLOUDFLARE_DIRECT_PROVIDERS: readonly CloudflareProviderFactory[] = [];
 
 export function seedProviderEnv(env: CloudflareEnv): void {
-	for (const { envKey } of DIRECT_PROVIDER_BINDINGS) {
+	for (const { envKey } of CLOUDFLARE_PROVIDERS) {
 		const value = env[envKey];
 		if (typeof value === "string" && value !== "") {
 			process.env[envKey] = value;
@@ -81,28 +43,30 @@ export function openDoModels(
 	env: CloudflareEnv,
 	options?: OpenDoModelsOptions,
 ): MutableModels {
-	seedProviderEnv(env);
 	const models = createModels();
 	const directProviders = options?.directProviders ?? CLOUDFLARE_DIRECT_PROVIDERS;
-	for (const createDirectProvider of directProviders) {
-		models.setProvider(createDirectProvider());
+	if (directProviders.length > 0) {
+		seedProviderEnv(env);
+		for (const createDirectProvider of directProviders) {
+			models.setProvider(createDirectProvider());
+		}
 	}
 	const gateway = parseModelGateway(env.PIG_MODEL_GATEWAY);
 	if (gateway) {
 		registerModelGateway(models, gateway);
 	}
 	const unbundledHints: UnbundledProviderHint[] = [];
-	for (const binding of DIRECT_PROVIDER_BINDINGS) {
-		const value = env[binding.envKey];
+	for (const provider of CLOUDFLARE_PROVIDERS) {
+		const value = env[provider.envKey];
 		if (
 			typeof value === "string" &&
 			value.trim() !== "" &&
-			!models.getProvider(binding.providerId)
+			!models.getProvider(provider.id)
 		) {
 			unbundledHints.push({
-				envKey: binding.envKey,
-				providerId: binding.providerId,
-				subpath: binding.subpath,
+				envKey: provider.envKey,
+				providerId: provider.id,
+				subpath: provider.subpath,
 			});
 		}
 	}

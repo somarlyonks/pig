@@ -11,15 +11,18 @@ import {
 	RunnerBridge,
 	RunnerCallQueueDoc,
 	staleQueuedCalls,
-	takeNextCallForDispatch,
-	type RunnerCall,
-	type RunnerCallRecord,
 } from "../durable/outbound-runner.ts";
 import { cloudflareConfig } from "./config.ts";
-import { AlarmScheduler, RECOVERY_ALARM_MS, openDoStorage } from "./do-host.ts";
+import {
+	DoRuntimeHost,
+	RECOVERY_ALARM_MS,
+	openDoStorage,
+	type AlarmScheduler,
+} from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { createConsoleLogger } from "../logger.ts";
 import { openDoModels } from "./models.ts";
+import { createDurableRunnerBridge } from "./runner-bridge.ts";
 import { handleRunnerComplete } from "./runner-complete.ts";
 import { errorMessage } from "../error-text.ts";
 import { parsePageLimit } from "../http-api.ts";
@@ -48,106 +51,24 @@ function reportStaleCall(call: StaleRunnerCall): void {
 }
 
 export class RepoDurableObject extends DurableObject<CloudflareEnv> {
-	#runtime: CloudflareRuntime | null = null;
+	readonly #host: DoRuntimeHost<CloudflareRuntime>;
 	#runnerBridge: RunnerBridge | null = null;
-	#alarms: AlarmScheduler;
 	#dispatchQueue: Promise<void> = Promise.resolve();
-	#dispatchSocketCursor = 0;
 
 	constructor(ctx: DurableObjectState, env: CloudflareEnv) {
 		super(ctx, env);
-		this.#alarms = new AlarmScheduler(ctx.storage, "PiG", RECOVERY_ALARM_MS);
 		// Answer keepalive pings at the Cloudflare edge without waking the DO.
 		this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-		void ctx.blockConcurrencyWhile(() => this.#initialize());
-	}
-
-	#createRunnerBridge(): RunnerBridge {
-		// Pending calls live in the Harness storage, not in this instance's
-		// memory: a replacement instance has to know which calls were already handed out.
-		// Short-lived GitHub installation tokens stay in memory only and are never
-		// persisted at rest in Durable Object SQLite.
-		const ephemeralSecrets = new Map<string, { gitToken?: string; token?: string }>();
-		const cloneCalls = (calls: Record<string, RunnerCallRecord> | undefined) =>
-			JSON.parse(JSON.stringify(calls ?? {})) as Record<string, RunnerCallRecord>;
-		return new RunnerBridge({
-			now: () => Date.now(),
-			persist: async (call: RunnerCall) => {
-				const persistedArgs = JSON.parse(JSON.stringify(call.args ?? {})) as Record<
-					string,
-					unknown
-				>;
-				const secrets: { gitToken?: string; token?: string } = {};
-				if (typeof persistedArgs.gitToken === "string" && persistedArgs.gitToken) {
-					secrets.gitToken = persistedArgs.gitToken;
-					persistedArgs.gitToken = "";
-				}
-				if (typeof persistedArgs.token === "string" && persistedArgs.token) {
-					secrets.token = persistedArgs.token;
-					persistedArgs.token = "";
-				}
-				if (secrets.gitToken !== undefined || secrets.token !== undefined) {
-					ephemeralSecrets.set(call.id, secrets);
-				}
-				const harness = this.#requireRuntime().harness;
-				await harness.commit(async (tx) => {
-					const doc = await tx.doc(RunnerCallQueueDoc);
-					const current = cloneCalls(doc.calls);
-					current[call.id] = {
-						callId: call.id,
-						operation: call.operation,
-						args: persistedArgs as never,
-						createdAt: Date.now(),
-						deliveredAt: null,
-					};
-					doc.calls = current;
-					return undefined;
-				}, BACKGROUND_CONTEXT);
-			},
-			clear: async (callId: string) => {
-				ephemeralSecrets.delete(callId);
-				const harness = this.#requireRuntime().harness;
-				await harness.commit(async (tx) => {
-					const doc = await tx.doc(RunnerCallQueueDoc);
-					if (!(callId in doc.calls)) return undefined;
-					const next = cloneCalls(doc.calls);
-					delete next[callId];
-					doc.calls = next;
-					return undefined;
-				}, BACKGROUND_CONTEXT);
-			},
-			claim: async (): Promise<RunnerCall | null> => {
-				const harness = this.#requireRuntime().harness;
-				const claimed = await harness.commit(async (tx) => {
-					const doc = await tx.doc(RunnerCallQueueDoc);
-					const call = takeNextCallForDispatch(doc);
-					if (!call) return null;
-					const next = cloneCalls(doc.calls);
-					const existing = next[call.id];
-					if (!existing) return null;
-					next[call.id] = {
-						...existing,
-						deliveredAt: Date.now(),
-					};
-					doc.calls = next;
-					return call;
-				}, BACKGROUND_CONTEXT);
-				if (!claimed) return null;
-				const secrets = ephemeralSecrets.get(claimed.id);
-				if (secrets) {
-					ephemeralSecrets.delete(claimed.id);
-					if (secrets.gitToken !== undefined) claimed.args.gitToken = secrets.gitToken;
-					if (secrets.token !== undefined) claimed.args.token = secrets.token;
-				}
-				return claimed;
-			},
-			onCallPersisted: () => {
-				void this.#dispatchPendingToWebSocket();
-			},
+		this.#host = new DoRuntimeHost({
+			ctx,
+			label: "PiG",
+			recoveryMs: RECOVERY_ALARM_MS,
+			initialize: (alarms) => this.#initialize(alarms),
+			afterInitialize: (runtime) => this.#dropInheritedRunnerCall(runtime),
 		});
 	}
 
-	async #initialize(): Promise<void> {
+	async #initialize(alarms: AlarmScheduler): Promise<CloudflareRuntime> {
 		const logger = createConsoleLogger("info");
 		const config = cloudflareConfig(this.env);
 		const clients = createGitHubClients(config, logger);
@@ -155,11 +76,18 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		// The runner opens the connection to this Worker; the presence of its token
 		// is the only switch between full mode and orchestration-only mode.
 		const runnerToken = this.env.PIG_RUNNER_TOKEN?.trim();
-		const bridge = runnerToken ? this.#createRunnerBridge() : null;
+		const bridge = runnerToken
+			? createDurableRunnerBridge({
+					getHarness: () => this.#host.requireRuntime().harness,
+					onCallPersisted: () => {
+						void this.#dispatchPendingToWebSocket();
+					},
+				})
+			: null;
 		const runner = bridge ? new OutboundRunnerClient(bridge) : null;
 		this.#runnerBridge = bridge;
 		const storage = await openDoStorage(this.ctx, config.tablePrefix);
-		const runtime = await createCloudflareRuntime({
+		return createCloudflareRuntime({
 			storage,
 			config,
 			clients,
@@ -167,17 +95,8 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 			models,
 			...(runner ? { runner } : {}),
 			recoveryMs: RECOVERY_ALARM_MS,
-			onWake: this.#alarms.onWake,
+			onWake: alarms.onWake,
 		});
-		this.#runtime = runtime;
-		await this.#dropInheritedRunnerCall();
-		void runtime.closed.then((end) => {
-			if (end.kind === "failed") {
-				this.ctx.abort("PiG harness failed");
-			}
-		});
-		await this.#alarms.arm(runtime.wake());
-		runtime.resume();
 	}
 
 	/**
@@ -187,8 +106,8 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 	 * are reported once, then cleared, so a loss stays visible without warning on
 	 * every restart.
 	 */
-	async #dropInheritedRunnerCall(): Promise<void> {
-		const harness = this.#requireRuntime().harness;
+	async #dropInheritedRunnerCall(runtime: CloudflareRuntime): Promise<void> {
+		const harness = runtime.harness;
 		const queueDoc = await harness.snapshot(RunnerCallQueueDoc, BACKGROUND_CONTEXT);
 		const staleQueue = staleQueuedCalls(queueDoc ?? null);
 		if (staleQueue.length === 0) return;
@@ -201,17 +120,12 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		}, BACKGROUND_CONTEXT);
 	}
 
-	#requireRuntime(): CloudflareRuntime {
-		if (!this.#runtime) {
-			throw new Error("PiG runtime is not initialized");
-		}
-		return this.#runtime;
-	}
-
-	#openRunnerSockets(): WebSocket[] {
-		return this.ctx
-			.getWebSockets(RUNNER_WS_TAG)
-			.filter((socket) => socket.readyState === WS_READY_STATE_OPEN);
+	#openRunnerSocket(): WebSocket | null {
+		return (
+			this.ctx
+				.getWebSockets(RUNNER_WS_TAG)
+				.find((socket) => socket.readyState === WS_READY_STATE_OPEN) ?? null
+		);
 	}
 
 	#dispatchPendingToWebSocket(): Promise<void> {
@@ -219,10 +133,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 			const bridge = this.#runnerBridge;
 			if (!bridge) return;
 			for (;;) {
-				const sockets = this.#openRunnerSockets();
-				if (sockets.length === 0) return;
-				const target = sockets[this.#dispatchSocketCursor % sockets.length];
-				this.#dispatchSocketCursor += 1;
+				const target = this.#openRunnerSocket();
 				if (!target) return;
 				const call = await bridge.claimNextCall();
 				if (!call) return;
@@ -248,9 +159,8 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		return next;
 	}
 
-	override async alarm(): Promise<void> {
-		await this.#alarms.setAt(await this.#requireRuntime().nextAlarm(Date.now()));
-		this.#requireRuntime().resume();
+	override alarm(): Promise<void> {
+		return this.#host.alarm();
 	}
 
 	override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -276,7 +186,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 	}
 
 	override async fetch(request: Request): Promise<Response> {
-		const runtime = this.#requireRuntime();
+		const runtime = this.#host.requireRuntime();
 		const url = new URL(request.url);
 		try {
 			if (request.method === "GET" && url.pathname === "/runner/connect") {
