@@ -630,6 +630,64 @@ writeBulk();
 	}
 });
 
+test("findRepositoryFiles retries unbounded git stream when >256 smallest entries are symlinks or deleted tracked files", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-search-git-underfill-"));
+	const repoDir = join(root, "repo");
+	const gitOnlyBin = join(root, "bin-git-only");
+	try {
+		mkdirSync(repoDir, { recursive: true });
+		mkdirSync(gitOnlyBin, { recursive: true });
+
+		const systemGit = (process.env.PATH ?? "")
+			.split(delimiter)
+			.filter(Boolean)
+			.map((dir) => join(dir, "git"))
+			.find((candidate) => existsSync(candidate));
+		assert.ok(systemGit, "expected system git binary on PATH");
+		symlinkSync(systemGit, join(gitOnlyBin, "git"));
+
+		await execFileAsync(systemGit, ["init", "-q"], { cwd: repoDir });
+		// Exclude a lexicographically-earlier file via .git/info/exclude so we verify
+		// the retry stays on git ls-files and never falls back to .gitignore-unaware walkFiles.
+		writeFileSync(join(repoDir, ".git", "info", "exclude"), "a_ignored.ts\n", "utf8");
+		writeFileSync(join(repoDir, "a_ignored.ts"), "export const ignored = true;\n", "utf8");
+
+		// 260 symlinks + 40 deleted tracked files = 300 entries (> 256 slack) sorting before z0.ts..z9.ts.
+		for (let i = 0; i < 260; i += 1) {
+			symlinkSync(`target_${i}`, join(repoDir, `a${String(i).padStart(3, "0")}.ts`));
+		}
+		const deletedPaths: string[] = [];
+		for (let i = 260; i < 300; i += 1) {
+			const rel = `a${String(i).padStart(3, "0")}.ts`;
+			writeFileSync(join(repoDir, rel), "export const deleted = true;\n", "utf8");
+			deletedPaths.push(rel);
+		}
+		await execFileAsync(systemGit, ["add", "--", ...deletedPaths], { cwd: repoDir });
+		for (const rel of deletedPaths) {
+			rmSync(join(repoDir, rel));
+		}
+
+		for (let i = 0; i < 10; i += 1) {
+			writeFileSync(join(repoDir, `z${i}.ts`), `export const n = ${i};\n`, "utf8");
+		}
+
+		await withPath(gitOnlyBin, async () => {
+			const res = await findRepositoryFiles(repoDir, { limit: 5 });
+			assert.deepEqual(res.files, ["z0.ts", "z1.ts", "z2.ts", "z3.ts", "z4.ts"]);
+			assert.equal(res.truncated, true);
+
+			const exact = await findRepositoryFiles(repoDir, { limit: 10 });
+			assert.deepEqual(
+				exact.files,
+				Array.from({ length: 10 }, (_, i) => `z${i}.ts`),
+			);
+			assert.equal(exact.truncated, false);
+		});
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("findRepositoryFiles fallback stops early at limit + 1, finds late glob matches past 10,000 files, and reports truncated accurately", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pig-search-walk-inline-"));
 	const repoDir = join(root, "repo");

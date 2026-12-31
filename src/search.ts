@@ -498,8 +498,9 @@ function isInvalidFdGlobError(error: unknown, pattern: string | undefined): bool
 /**
  * Maintains a bounded max-heap of the `capacity` lexicographically smallest
  * paths under `PATH_COLLATOR`, keeping the largest retained path at index 0.
+ * Returns `true` if any entry was dropped or replaced due to the capacity bound.
  */
-function pushTopKPath(heap: string[], candidate: string, capacity: number): void {
+function pushTopKPath(heap: string[], candidate: string, capacity: number): boolean {
 	if (heap.length < capacity) {
 		heap.push(candidate);
 		let idx = heap.length - 1;
@@ -511,9 +512,9 @@ function pushTopKPath(heap: string[], candidate: string, capacity: number): void
 			heap[idx] = tmp;
 			idx = parent;
 		}
-		return;
+		return false;
 	}
-	if (capacity <= 0 || PATH_COLLATOR.compare(candidate, heap[0]!) >= 0) return;
+	if (capacity <= 0 || PATH_COLLATOR.compare(candidate, heap[0]!) >= 0) return true;
 	heap[0] = candidate;
 	let idx = 0;
 	const len = heap.length;
@@ -531,6 +532,7 @@ function pushTopKPath(heap: string[], candidate: string, capacity: number): void
 		heap[largest] = tmp;
 		idx = largest;
 	}
+	return true;
 }
 
 async function listGitFiles(
@@ -544,93 +546,104 @@ async function listGitFiles(
 	const globMatcher = options?.pattern ? compileGlobMatcher(options.pattern) : null;
 	const maxRegularFiles =
 		options?.limit !== undefined ? options.limit + 1 : Number.POSITIVE_INFINITY;
-	const heapCapacity = Number.isFinite(maxRegularFiles)
+	let heapCapacity = Number.isFinite(maxRegularFiles)
 		? maxRegularFiles + Math.max(GIT_HEAP_MIN_SLACK, maxRegularFiles)
 		: Number.POSITIVE_INFINITY;
 
-	const candidates: string[] = [];
-	const decoder = new StringDecoder("utf8");
-	let pending = "";
+	while (true) {
+		const candidates: string[] = [];
+		const decoder = new StringDecoder("utf8");
+		let pending = "";
+		let evicted = false;
 
-	const processEntry = (raw: string): void => {
-		const trimmed = raw.trim();
-		if (!trimmed) return;
-		const normalized = trimmed.replace(/\\/g, "/");
-		if (normalized === ".git" || normalized.startsWith(".git/")) return;
-		if (globMatcher && !globMatcher(normalized)) return;
-		if (Number.isFinite(heapCapacity)) {
-			pushTopKPath(candidates, normalized, heapCapacity);
-		} else {
-			candidates.push(normalized);
-		}
-	};
-
-	const res = await runSpawnStream({
-		command: git,
-		args: [
-			...GIT_READONLY_FLAGS,
-			"ls-files",
-			"--cached",
-			"--others",
-			"--exclude-standard",
-			"-z",
-			"--",
-			relTarget,
-		],
-		cwd: rootReal,
-		env: gitEnvironment(undefined),
-		timeoutMs: SEARCH_TIMEOUT_MS,
-		maxStderrBytes: RG_STDERR_MAX_BYTES,
-		sigkillGraceMs: RG_SIGKILL_GRACE_MS,
-		onStdoutChunk: (chunk) => {
-			pending += decoder.write(chunk);
-			let start = 0;
-			while (true) {
-				const nul = pending.indexOf("\0", start);
-				if (nul === -1) break;
-				processEntry(pending.slice(start, nul));
-				start = nul + 1;
-			}
-			pending = pending.slice(start);
-		},
-	});
-
-	if (res.spawnError || res.timedOut || res.aborted || res.hasCallbackError || res.code !== 0) {
-		return null;
-	}
-
-	pending += decoder.end();
-	if (pending !== "") {
-		processEntry(pending);
-	}
-
-	candidates.sort((a, b) => PATH_COLLATOR.compare(a, b));
-
-	const files: string[] = [];
-	for (
-		let i = 0;
-		i < candidates.length && files.length < maxRegularFiles;
-		i += FS_BATCH_CONCURRENCY
-	) {
-		const batch = candidates.slice(i, i + FS_BATCH_CONCURRENCY);
-		const results = await Promise.all(
-			batch.map(async (rel) => {
-				try {
-					const stats = await lstat(join(rootReal, rel));
-					return stats.isFile() && !stats.isSymbolicLink() ? rel : null;
-				} catch {
-					// Deleted tracked file or unreadable path.
-					return null;
+		const processEntry = (raw: string): void => {
+			const trimmed = raw.trim();
+			if (!trimmed) return;
+			const normalized = trimmed.replace(/\\/g, "/");
+			if (normalized === ".git" || normalized.startsWith(".git/")) return;
+			if (globMatcher && !globMatcher(normalized)) return;
+			if (Number.isFinite(heapCapacity)) {
+				if (pushTopKPath(candidates, normalized, heapCapacity)) {
+					evicted = true;
 				}
-			}),
-		);
-		for (const rel of results) {
-			if (rel === null) continue;
-			files.push(rel);
-			if (files.length >= maxRegularFiles) break;
+			} else {
+				candidates.push(normalized);
+			}
+		};
+
+		const res = await runSpawnStream({
+			command: git,
+			args: [
+				...GIT_READONLY_FLAGS,
+				"ls-files",
+				"--cached",
+				"--others",
+				"--exclude-standard",
+				"-z",
+				"--",
+				relTarget,
+			],
+			cwd: rootReal,
+			env: gitEnvironment(undefined),
+			timeoutMs: SEARCH_TIMEOUT_MS,
+			maxStderrBytes: RG_STDERR_MAX_BYTES,
+			sigkillGraceMs: RG_SIGKILL_GRACE_MS,
+			onStdoutChunk: (chunk) => {
+				pending += decoder.write(chunk);
+				let start = 0;
+				while (true) {
+					const nul = pending.indexOf("\0", start);
+					if (nul === -1) break;
+					processEntry(pending.slice(start, nul));
+					start = nul + 1;
+				}
+				pending = pending.slice(start);
+			},
+		});
+
+		if (res.spawnError || res.timedOut || res.aborted || res.hasCallbackError || res.code !== 0) {
+			return null;
 		}
+
+		pending += decoder.end();
+		if (pending !== "") {
+			processEntry(pending);
+		}
+
+		candidates.sort((a, b) => PATH_COLLATOR.compare(a, b));
+
+		const files: string[] = [];
+		for (
+			let i = 0;
+			i < candidates.length && files.length < maxRegularFiles;
+			i += FS_BATCH_CONCURRENCY
+		) {
+			const batch = candidates.slice(i, i + FS_BATCH_CONCURRENCY);
+			const results = await Promise.all(
+				batch.map(async (rel) => {
+					try {
+						const stats = await lstat(join(rootReal, rel));
+						return stats.isFile() && !stats.isSymbolicLink() ? rel : null;
+					} catch {
+						// Deleted tracked file or unreadable path.
+						return null;
+					}
+				}),
+			);
+			for (const rel of results) {
+				if (rel === null) continue;
+				files.push(rel);
+				if (files.length >= maxRegularFiles) break;
+			}
+		}
+
+		if (evicted && files.length < maxRegularFiles) {
+			// Rejected symlinks/deleted entries under-filled the bounded heap; retry once unbounded.
+			heapCapacity = Number.POSITIVE_INFINITY;
+			continue;
+		}
+		return files;
 	}
-	return files;
 }
 
 /**
