@@ -87,7 +87,9 @@ export async function collectWorkResult(options: {
 	if (!brief.allowWorkflowChanges) {
 		const guard = await workspace.revertWorkflowChanges(changedPaths);
 		revertedWorkflows = guard.reverted;
-		changedPaths = await workspace.listChangedPaths();
+		if (revertedWorkflows.length > 0) {
+			changedPaths = await workspace.listChangedPaths();
+		}
 	}
 
 	const finish = (commitSha: string | null, pushed: boolean): WorkBriefResult => ({

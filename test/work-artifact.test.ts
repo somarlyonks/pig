@@ -68,12 +68,14 @@ interface FakeWorkspace extends WorkArtifactWorkspace {
 	readonly pushes: { branch: string; force: boolean }[];
 	readonly commits: { message: string }[];
 	readonly removed: string[];
+	listChangedPathsCalls: number;
 	resetConfigCalls: number;
 }
 
 function fakeWorkspace(options: {
 	resultJson?: string | null;
 	changedPaths?: string[];
+	changedPathsSequence?: string[][];
 	workflowRevert?: string[];
 	commitSha?: string | null;
 	pushError?: Error;
@@ -84,6 +86,7 @@ function fakeWorkspace(options: {
 		pushes: [],
 		commits: [],
 		removed: [],
+		listChangedPathsCalls: 0,
 		resetConfigCalls: 0,
 		async headCommit() {
 			return BASE_SHA;
@@ -96,6 +99,15 @@ function fakeWorkspace(options: {
 			workspace.removed.push(path);
 		},
 		async listChangedPaths() {
+			const callIndex = workspace.listChangedPathsCalls;
+			workspace.listChangedPathsCalls += 1;
+			if (options.changedPathsSequence) {
+				return (
+					options.changedPathsSequence[callIndex] ??
+					options.changedPathsSequence[options.changedPathsSequence.length - 1] ??
+					[]
+				);
+			}
 			return changedPaths;
 		},
 		async revertWorkflowChanges() {
@@ -228,6 +240,48 @@ test("does not try to publish when the agent changed nothing", async () => {
 	assert.equal(result.pushed, false);
 	assert.equal(result.commitSha, null);
 	assert.deepEqual(workspace.commits, []);
+});
+
+test("skips the second listChangedPaths scan when no workflow files were reverted", async () => {
+	const workspace = fakeWorkspace({
+		resultJson: JSON.stringify({ title: "Update a", summary: "Updated" }),
+		changedPaths: ["src/a.ts"],
+		workflowRevert: [],
+	});
+
+	const result = await collectWorkResult({
+		workspace,
+		brief: workBrief({ allowWorkflowChanges: false }),
+		baseSha: BASE_SHA,
+		finalText: "done",
+	});
+
+	assert.equal(result.status, "done");
+	assert.equal(result.pushed, true);
+	assert.deepEqual(result.changedPaths, ["src/a.ts"]);
+	assert.deepEqual(result.revertedWorkflows, []);
+	assert.equal(workspace.listChangedPathsCalls, 1);
+});
+
+test("rescans changed paths when revertWorkflowChanges reverted workflow files", async () => {
+	const workspace = fakeWorkspace({
+		resultJson: JSON.stringify({ title: "Update a", summary: "Updated" }),
+		changedPathsSequence: [[".github/workflows/ci.yml", "src/a.ts"], ["src/a.ts"]],
+		workflowRevert: [".github/workflows/ci.yml"],
+	});
+
+	const result = await collectWorkResult({
+		workspace,
+		brief: workBrief({ allowWorkflowChanges: false }),
+		baseSha: BASE_SHA,
+		finalText: "done",
+	});
+
+	assert.equal(result.status, "done");
+	assert.equal(result.pushed, true);
+	assert.deepEqual(result.changedPaths, ["src/a.ts"]);
+	assert.deepEqual(result.revertedWorkflows, [".github/workflows/ci.yml"]);
+	assert.equal(workspace.listChangedPathsCalls, 2);
 });
 
 test("treats locked refs and rejected pushes as races on a head branch", () => {

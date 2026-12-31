@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { runGit, type GitAuth } from "./exec.ts";
+import { GitError, runGit, type GitAuth } from "./exec.ts";
 import { assertSafeGitRef } from "./safety.ts";
 
 export function repositoryUrl(fullName: string): string {
@@ -82,11 +82,13 @@ export async function listChangedPaths(
 	cwd: string,
 	signal?: AbortSignal | undefined,
 ): Promise<string[]> {
-	const tracked = await runGit(["diff", "--name-only", "-z", "HEAD"], { cwd, signal });
-	const untracked = await runGit(["ls-files", "--others", "--exclude-standard", "-z"], {
-		cwd,
-		signal,
-	});
+	const [tracked, untracked] = await Promise.all([
+		runGit(["diff", "--name-only", "-z", "HEAD"], { cwd, signal }),
+		runGit(["ls-files", "--others", "--exclude-standard", "-z"], {
+			cwd,
+			signal,
+		}),
+	]);
 	const paths = `${tracked.stdout}\0${untracked.stdout}`
 		.split("\0")
 		.filter((path) => path.length > 0);
@@ -116,12 +118,17 @@ export async function resetSoftTo(
 
 export async function commitAll(options: CommitOptions): Promise<string | null> {
 	await runGit(["add", "-A"], { cwd: options.cwd, signal: options.signal });
-	const status = await runGit(["status", "--porcelain"], {
+	const diff = await runGit(["diff", "--cached", "--quiet"], {
 		cwd: options.cwd,
 		signal: options.signal,
+		allowFailure: true,
 	});
-	if (status.stdout.trim() === "") {
+	if (diff.code === 0) {
 		return null;
+	}
+	if (diff.code !== 1) {
+		const detail = diff.stderr.trim() || `exited with code ${diff.code}`;
+		throw new GitError(`git diff failed: ${detail.slice(0, 5000)}`, diff.stderr);
 	}
 	await runGit(
 		[
