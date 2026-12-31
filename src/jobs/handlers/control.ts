@@ -1,4 +1,4 @@
-import type { JobOutcome, OrchestrationContext } from "../context.ts";
+import type { CancelScope, JobOutcome, OrchestrationContext } from "../context.ts";
 import type { ControlJobRequest } from "../types.ts";
 
 const HELP_TEXT = `### PiG — Pi-durable In GitHub
@@ -9,7 +9,7 @@ Recent jobs are not shown here; read them from the operator console or the admin
 
 - \`@pig fix <instructions>\` — make the change and open a PR, or update the PR this comment is on.
 - \`@pig review [focus]\` — review the pull request. Focus is optional extra context.
-- \`@pig cancel\` — cancel queued jobs and stop the running job.
+- \`@pig cancel\` — cancel queued and running jobs for this issue or pull request.
 - \`@pig help\` — show this message.
 
 A plain comment such as \`@pig add tests for the parser\` is treated as a \`fix\` request. Only users with write access can start jobs. Repository behavior can be tuned in a \`.pig.yml\` file on the default branch.`;
@@ -22,8 +22,13 @@ export async function runControlJob(ctx: OrchestrationContext): Promise<JobOutco
 			comment = HELP_TEXT;
 			break;
 		case "cancel": {
-			const counts = await ctx.cancelRepositoryJobs();
-			comment = `### Cancellation requested\n\nCancelled ${counts.cancelled} job${counts.cancelled === 1 ? "" : "s"}. ${
+			const scope: CancelScope =
+				request.source.type === "issue" || request.source.type === "pull_request"
+					? { type: request.source.type, number: request.source.number }
+					: { type: "repository" };
+			const counts = await ctx.cancelRepositoryJobs(scope);
+			const scopeLabel = scope.type === "repository" ? "" : ` for #${scope.number}`;
+			comment = `### Cancellation requested\n\nCancelled ${counts.cancelled} job${counts.cancelled === 1 ? "" : "s"}${scopeLabel}. ${
 				counts.running > 0
 					? `${counts.running} running job${counts.running === 1 ? " is" : "s are"} stopping now.`
 					: "No jobs were running."

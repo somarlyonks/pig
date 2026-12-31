@@ -16,6 +16,7 @@ export interface CloudflareEnv {
 	PIG_THINKING?: string;
 	PIG_DECISION_MODEL?: string;
 	PIG_MODEL_GATEWAY?: string;
+	PIG_MAX_CONCURRENT_REVIEWS?: string;
 	PIG_RUNNER_TOKEN?: string;
 	PIG_ILINK_SECRET?: string;
 	PIG_ILINK_RELAY_URL?: string;

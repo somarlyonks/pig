@@ -20,14 +20,17 @@ export interface JobTaskInput {
 	idempotencyKey: string;
 	maxAttempts: number;
 	previousTaskId: number | null;
+	/** Set when a job attaches to multiple lanes (e.g. a PR-anchored work job sharing the PR's review lane). */
+	previousTaskIds?: number[];
 	createdAt: number;
 }
 
 export interface JobTaskCheckpoint {
 	phase: "run";
 	previousTaskId: number | null;
+	previousTaskIds?: number[];
 	attempt: number;
-	/** Set once an unchained intent task has attached to the repository job chain. */
+	/** Set once an unchained intent task has attached to its target lane(s). */
 	chained?: boolean;
 }
 
