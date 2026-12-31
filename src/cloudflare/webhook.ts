@@ -2,8 +2,9 @@ import { readBoundedRequestBody } from "../bounded-body.ts";
 import type { PigApp } from "../durable/runtime-types.ts";
 import { parseAllowedActors, parseServedRepos } from "../env-config.ts";
 import { asRecord } from "../json.ts";
-import { isRepositoryName, repoKey } from "../repositories.ts";
-import { planWebhook, type AdmissionPlan } from "../webhooks/plan.ts";
+import { repoKey } from "../repositories.ts";
+import { isAdmissionPlan, planWebhook } from "../webhooks/plan.ts";
+export { isAdmissionPlan };
 import {
 	hasValidWebhookSignatureHeader,
 	verifyWebhookSignatureWebCrypto,
@@ -25,9 +26,6 @@ export interface WebhookPlanConfig {
 }
 
 const MAX_WEBHOOK_BODY_BYTES = 10 * 1024 * 1024;
-const JOB_KINDS = new Set(["review", "work", "control", "intent"]);
-const JOB_ORIGINS = new Set(["github", "console"]);
-const SOURCE_TYPES = new Set(["issue", "pull_request", "generated", "repository"]);
 
 export function webhookPlanConfig(
 	env: Pick<WebhookEnv, "PIG_APP_SLUG" | "PIG_ALLOWED_ACTORS" | "PIG_REPOS">,
@@ -37,41 +35,6 @@ export function webhookPlanConfig(
 		allowedActors: parseAllowedActors(env.PIG_ALLOWED_ACTORS),
 		servedRepos: parseServedRepos(env.PIG_REPOS),
 	};
-}
-
-export function isAdmissionPlan(value: unknown): value is AdmissionPlan {
-	const plan = asRecord(value);
-	if (!plan) return false;
-	if (typeof plan.installationId !== "number" || !Number.isInteger(plan.installationId)) {
-		return false;
-	}
-	if (!isRepositoryName(plan.repo)) return false;
-	if (typeof plan.jobKind !== "string" || !JOB_KINDS.has(plan.jobKind)) return false;
-	if (typeof plan.idempotencyKey !== "string" || plan.idempotencyKey.length === 0) {
-		return false;
-	}
-	if (
-		typeof plan.maxAttempts !== "number" ||
-		!Number.isInteger(plan.maxAttempts) ||
-		plan.maxAttempts <= 0
-	) {
-		return false;
-	}
-	if (typeof plan.chained !== "boolean") return false;
-	const request = asRecord(plan.request);
-	if (!request) return false;
-	if (request.kind !== plan.jobKind) return false;
-	if (typeof request.origin !== "string" || !JOB_ORIGINS.has(request.origin)) return false;
-	if (typeof request.actor !== "string" || request.actor.length === 0) return false;
-	if (typeof request.receivedAt !== "number" || !Number.isFinite(request.receivedAt)) {
-		return false;
-	}
-	const source = asRecord(request.source);
-	if (!source || typeof source.type !== "string" || !SOURCE_TYPES.has(source.type)) {
-		return false;
-	}
-	if (!asRecord(request.trigger)) return false;
-	return true;
 }
 
 export async function handleWebhook<Id>(

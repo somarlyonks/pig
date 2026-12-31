@@ -858,6 +858,120 @@ test("handleRepoAdmit routes pre-planned admissions without calling runtime.admi
 				admission: { ...planned.admission, request: null },
 			}),
 		},
+		{
+			name: "malformed trigger (missing fields)",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: {
+					...planned.admission,
+					request: { ...planned.admission.request, trigger: {} },
+				},
+			}),
+		},
+		{
+			name: "malformed trigger.reviewComment",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: {
+					...planned.admission,
+					request: {
+						...planned.admission.request,
+						trigger: {
+							...planned.admission.request.trigger,
+							reviewComment: { id: 1, path: "a.ts", line: "bad", body: "x" },
+						},
+					},
+				},
+			}),
+		},
+		{
+			name: "malformed source (issue missing number)",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: {
+					...planned.admission,
+					request: {
+						...planned.admission.request,
+						source: { type: "issue", title: "Fix bug" },
+					},
+				},
+			}),
+		},
+		{
+			name: "malformed work request (missing instructions)",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: {
+					...planned.admission,
+					request: { ...planned.admission.request, instructions: undefined },
+				},
+			}),
+		},
+		{
+			name: "malformed work request (invalid target)",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: {
+					...planned.admission,
+					request: { ...planned.admission.request, target: "invalid" },
+				},
+			}),
+		},
+		{
+			name: "malformed review request (issue anchor)",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: {
+					...planned.admission,
+					jobKind: "review",
+					request: {
+						...planned.admission.request,
+						kind: "review",
+						auto: false,
+						headSha: null,
+						focus: null,
+					},
+				},
+			}),
+		},
+		{
+			name: "malformed control request (invalid action)",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: {
+					...planned.admission,
+					jobKind: "control",
+					request: {
+						...planned.admission.request,
+						kind: "control",
+						action: "unknown",
+						message: null,
+					},
+				},
+			}),
+		},
+		{
+			name: "malformed intent request (missing text)",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: {
+					...planned.admission,
+					jobKind: "intent",
+					request: {
+						...planned.admission.request,
+						kind: "intent",
+					},
+				},
+			}),
+		},
 	];
 	for (const tc of badBodies) {
 		const res = await handleRepoAdmit(
