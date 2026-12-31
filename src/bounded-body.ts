@@ -29,6 +29,11 @@ export interface ReadBoundedBodyOptions {
 }
 
 export interface ReadBoundedStreamOptions extends ReadBoundedBodyOptions {
+	/**
+	 * Trusted size hint in bytes (e.g. R2 `object.size`). Used to reject
+	 * oversized streams up front and pre-allocate a single contiguous buffer.
+	 * Never pass an untrusted HTTP `content-length` header here.
+	 */
 	declaredLength?: number | null;
 }
 
@@ -64,8 +69,8 @@ function concatChunks(chunks: Uint8Array[], totalBytes: number): ArrayBuffer {
 
 /**
  * Reads a Web stream up to `maxBytes`. Pre-allocates one contiguous buffer when
- * a valid `declaredLength` is provided and chunks arrive incrementally, cancelling
- * the reader as soon as accumulated bytes exceed `maxBytes`.
+ * a trusted `declaredLength` is provided and chunks arrive incrementally,
+ * cancelling the reader as soon as accumulated bytes exceed `maxBytes`.
  */
 export async function readBoundedStream(
 	stream: BoundedBodyStream,
@@ -101,7 +106,7 @@ export async function readBoundedStream(
 				if (nextTotal <= preallocated.byteLength) {
 					preallocated.set(value, totalBytes);
 				} else {
-					chunks = totalBytes > 0 ? [preallocated.subarray(0, totalBytes), value] : [value];
+					chunks = totalBytes > 0 ? [preallocated.slice(0, totalBytes), value] : [value];
 					preallocated = null;
 				}
 			} else if (
@@ -133,8 +138,9 @@ export async function readBoundedStream(
 
 /**
  * Reads a Fetch Request body up to `maxBytes`. Checks `content-length` before
- * touching the stream, then reads chunk by chunk and cancels the reader as soon
- * as accumulated bytes exceed `maxBytes`.
+ * touching the stream to reject declared oversized payloads early, then reads
+ * chunk by chunk without pre-allocating from the untrusted header and cancels
+ * the reader as soon as accumulated bytes exceed `maxBytes`.
  */
 export async function readBoundedRequestBody(
 	request: BoundedBodyRequest,
@@ -159,8 +165,9 @@ export async function readBoundedRequestBody(
 		}
 		return { ok: true, buffer };
 	}
-	return readBoundedStream(request.body, maxBytes, {
-		...(options?.onChunk ? { onChunk: options.onChunk } : {}),
-		declaredLength,
-	});
+	return readBoundedStream(
+		request.body,
+		maxBytes,
+		options?.onChunk ? { onChunk: options.onChunk } : undefined,
+	);
 }

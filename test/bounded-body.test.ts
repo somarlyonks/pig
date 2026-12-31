@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { registerHooks } from "node:module";
-import { readBoundedRequestBody } from "../src/bounded-body.ts";
+import { readBoundedRequestBody, readBoundedStream } from "../src/bounded-body.ts";
 import type { CloudflareEnv } from "../src/cloudflare/env.ts";
 import {
 	ILINK_MAX_SKEW_MS,
@@ -158,7 +158,7 @@ test("readBoundedRequestBody enforces content-length and streaming byte limits",
 		assert.equal(emptyRes.buffer.byteLength, 0);
 	}
 
-	// Accurate content-length across multiple chunks pre-allocates and notifies onChunk.
+	// Multi-chunk body notifies onChunk in order and concatenates chunks.
 	const chunkBytes = [
 		Uint8Array.from([1, 2, 3, 4]),
 		Uint8Array.from([5, 6, 7, 8]),
@@ -191,7 +191,37 @@ test("readBoundedRequestBody enforces content-length and streaming byte limits",
 	}
 	assert.deepEqual(seenChunks, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
-	// Over-reported content-length trims to actual bytes received.
+	// Spoofed large content-length (within maxBytes) with a tiny body does not pre-allocate.
+	const tinyChunk = Uint8Array.from([42]);
+	const tinySeen: number[] = [];
+	const spoofedLargeStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(tinyChunk);
+			controller.close();
+		},
+	});
+	const spoofedLargeRes = await readBoundedRequestBody(
+		makeStreamingRequest(
+			"https://pig.example/test",
+			"PUT",
+			{ "content-length": String(20 * 1024 * 1024) },
+			spoofedLargeStream,
+		),
+		20 * 1024 * 1024,
+		{
+			onChunk: (chunk) => {
+				tinySeen.push(...chunk);
+			},
+		},
+	);
+	assert.equal(spoofedLargeRes.ok, true);
+	if (spoofedLargeRes.ok) {
+		assert.equal(spoofedLargeRes.buffer, tinyChunk.buffer);
+		assert.deepEqual(Array.from(new Uint8Array(spoofedLargeRes.buffer)), [42]);
+	}
+	assert.deepEqual(tinySeen, [42]);
+
+	// Over-reported content-length with multiple small chunks returns only actual bytes received.
 	const shortStream = new ReadableStream<Uint8Array>({
 		start(controller) {
 			controller.enqueue(Uint8Array.from([11, 12]));
@@ -200,15 +230,20 @@ test("readBoundedRequestBody enforces content-length and streaming byte limits",
 		},
 	});
 	const shortRes = await readBoundedRequestBody(
-		makeStreamingRequest("https://pig.example/test", "PUT", { "content-length": "20" }, shortStream),
-		64,
+		makeStreamingRequest(
+			"https://pig.example/test",
+			"PUT",
+			{ "content-length": String(20 * 1024 * 1024) },
+			shortStream,
+		),
+		20 * 1024 * 1024,
 	);
 	assert.equal(shortRes.ok, true);
 	if (shortRes.ok) {
 		assert.deepEqual(Array.from(new Uint8Array(shortRes.buffer)), [11, 12, 13]);
 	}
 
-	// Under-reported content-length still within maxBytes falls back cleanly without truncating.
+	// Under-reported content-length still within maxBytes returns full body without truncating.
 	const longerStream = new ReadableStream<Uint8Array>({
 		start(controller) {
 			controller.enqueue(Uint8Array.from([21, 22]));
@@ -224,6 +259,72 @@ test("readBoundedRequestBody enforces content-length and streaming byte limits",
 	if (longerRes.ok) {
 		assert.deepEqual(Array.from(new Uint8Array(longerRes.buffer)), [21, 22, 23, 24, 25, 26]);
 	}
+});
+
+test("readBoundedStream supports trusted declaredLength exact, over, and under-reported cases", async () => {
+	// Oversized trusted declaredLength rejects upfront and cancels without pulling bytes.
+	const tooLarge = createCountingStream(1024, 64);
+	const tooLargeRes = await readBoundedStream(tooLarge.stream, 200, { declaredLength: 500 });
+	assert.deepEqual(tooLargeRes, { ok: false, reason: "too_large" });
+	assert.equal(tooLarge.bytesPulled(), 0);
+	assert.equal(tooLarge.cancelled(), true);
+
+	// Exact trusted declaredLength across multiple chunks pre-allocates once and notifies onChunk.
+	const seen: number[] = [];
+	const exactStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(Uint8Array.from([1, 2, 3, 4]));
+			controller.enqueue(Uint8Array.from([5, 6, 7, 8]));
+			controller.enqueue(Uint8Array.from([9, 10]));
+			controller.close();
+		},
+	});
+	const exactRes = await readBoundedStream(exactStream, 64, {
+		declaredLength: 10,
+		onChunk: (chunk) => {
+			seen.push(...chunk);
+		},
+	});
+	assert.equal(exactRes.ok, true);
+	if (exactRes.ok) {
+		assert.deepEqual(Array.from(new Uint8Array(exactRes.buffer)), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+	}
+	assert.deepEqual(seen, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+	// Over-reported trusted declaredLength trims to actual bytes received.
+	const overStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(Uint8Array.from([11, 12]));
+			controller.enqueue(Uint8Array.from([13]));
+			controller.close();
+		},
+	});
+	const overRes = await readBoundedStream(overStream, 64, { declaredLength: 20 });
+	assert.equal(overRes.ok, true);
+	if (overRes.ok) {
+		assert.deepEqual(Array.from(new Uint8Array(overRes.buffer)), [11, 12, 13]);
+	}
+
+	// Under-reported trusted declaredLength within maxBytes falls back cleanly without truncating.
+	const underStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(Uint8Array.from([21, 22]));
+			controller.enqueue(Uint8Array.from([23, 24, 25, 26]));
+			controller.close();
+		},
+	});
+	const underRes = await readBoundedStream(underStream, 64, { declaredLength: 3 });
+	assert.equal(underRes.ok, true);
+	if (underRes.ok) {
+		assert.deepEqual(Array.from(new Uint8Array(underRes.buffer)), [21, 22, 23, 24, 25, 26]);
+	}
+
+	// Under-reported trusted declaredLength that exceeds maxBytes still cancels and returns too_large.
+	const overflow = createCountingStream(1024, 64);
+	const overflowRes = await readBoundedStream(overflow.stream, 200, { declaredLength: 100 });
+	assert.deepEqual(overflowRes, { ok: false, reason: "too_large" });
+	assert.equal(overflow.cancelled(), true);
+	assert.ok(overflow.bytesPulled() <= 200 + 64, `pulled ${overflow.bytesPulled()} bytes`);
 });
 
 test("pre-read header validation helpers check format and skew", () => {
