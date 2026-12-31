@@ -7,10 +7,11 @@ import { OutboundRelaySender, OutboxBridge, RelaySender } from "../ilink/sender.
 import { repoKey } from "../repositories.ts";
 import { createIlinkWebTools, resolveWebToolsOptions } from "../ilink/web-tools.ts";
 import {
-	AlarmScheduler,
+	DoRuntimeHost,
 	RECOVERY_ALARM_MS,
 	openDoStorage,
 	r2MediaStore,
+	type AlarmScheduler,
 } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { cloudflareIlinkConfig } from "./ilink-config.ts";
@@ -23,13 +24,16 @@ import { openDoModels } from "./models.ts";
  * direct internal access to `RepoDurableObject` for cross-channel GitHub tasks.
  */
 export class IlinkDurableObject extends DurableObject<CloudflareEnv> {
-	#runtime: IlinkRuntime | null = null;
-	#alarms: AlarmScheduler;
+	readonly #host: DoRuntimeHost<IlinkRuntime>;
 
 	constructor(ctx: DurableObjectState, env: CloudflareEnv) {
 		super(ctx, env);
-		this.#alarms = new AlarmScheduler(ctx.storage, "iLink", RECOVERY_ALARM_MS);
-		void ctx.blockConcurrencyWhile(() => this.#initialize());
+		this.#host = new DoRuntimeHost({
+			ctx,
+			label: "iLink",
+			recoveryMs: RECOVERY_ALARM_MS,
+			initialize: (alarms) => this.#initialize(alarms),
+		});
 	}
 
 	#createGitHubBridge(actor: string): IlinkGitHubBridge {
@@ -59,7 +63,7 @@ export class IlinkDurableObject extends DurableObject<CloudflareEnv> {
 		};
 	}
 
-	async #initialize(): Promise<void> {
+	async #initialize(alarms: AlarmScheduler): Promise<IlinkRuntime> {
 		const logger = createConsoleLogger("info");
 		const config = cloudflareIlinkConfig(this.env);
 		const models = openDoModels(this.env);
@@ -81,7 +85,7 @@ export class IlinkDurableObject extends DurableObject<CloudflareEnv> {
 		);
 		const extensions = webTools ? [createIlinkWebTools(webTools)] : [];
 
-		const runtime = await createIlinkRuntime({
+		return createIlinkRuntime({
 			storage,
 			models,
 			sender,
@@ -93,31 +97,15 @@ export class IlinkDurableObject extends DurableObject<CloudflareEnv> {
 			...(media ? { media } : {}),
 			mediaEnabled: Boolean(media),
 			recoveryMs: RECOVERY_ALARM_MS,
-			onWake: this.#alarms.onWake,
+			onWake: alarms.onWake,
 		});
-		this.#runtime = runtime;
-		void runtime.closed.then((end) => {
-			if (end.kind === "failed") {
-				this.ctx.abort("iLink harness failed");
-			}
-		});
-		await this.#alarms.arm(runtime.wake());
-		runtime.resume();
 	}
 
-	#requireRuntime(): IlinkRuntime {
-		if (!this.#runtime) {
-			throw new Error("iLink runtime is not initialized");
-		}
-		return this.#runtime;
-	}
-
-	override async alarm(): Promise<void> {
-		await this.#alarms.setAt(await this.#requireRuntime().nextAlarm(Date.now()));
-		this.#requireRuntime().resume();
+	override alarm(): Promise<void> {
+		return this.#host.alarm();
 	}
 
 	override async fetch(request: Request): Promise<Response> {
-		return handleIlinkDoRequest(request, this.#requireRuntime());
+		return handleIlinkDoRequest(request, this.#host.requireRuntime());
 	}
 }

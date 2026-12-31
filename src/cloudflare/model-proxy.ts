@@ -2,17 +2,16 @@ import { readBoundedRequestBody } from "../bounded-body.ts";
 import { parseModelGateway } from "../durable/model-gateway.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
 import { constantTimeEquals } from "../webcrypto-auth.ts";
+import {
+	getCloudflareProvider,
+	type CloudflareProviderEnvKey,
+} from "./providers.ts";
 
 const MAX_MODEL_PROXY_BODY_BYTES = 20 * 1024 * 1024;
 
-export interface ModelProxyEnv {
+export interface ModelProxyEnv extends Partial<Record<CloudflareProviderEnvKey, string | undefined>> {
 	PIG_RUNNER_TOKEN?: string | undefined;
 	PIG_MODEL_GATEWAY?: string | undefined;
-	OPENAI_API_KEY?: string | undefined;
-	ANTHROPIC_API_KEY?: string | undefined;
-	DEEPSEEK_API_KEY?: string | undefined;
-	GEMINI_API_KEY?: string | undefined;
-	OPENROUTER_API_KEY?: string | undefined;
 }
 
 interface UpstreamTarget {
@@ -57,49 +56,6 @@ function extractRunnerToken(request: Request): string | null {
 	return null;
 }
 
-interface StaticProviderTarget {
-	envKey:
-		| "OPENAI_API_KEY"
-		| "ANTHROPIC_API_KEY"
-		| "DEEPSEEK_API_KEY"
-		| "GEMINI_API_KEY"
-		| "OPENROUTER_API_KEY";
-	baseUrl: string;
-	authHeaderName: string;
-	bearer?: boolean;
-}
-
-const PROVIDER_TARGETS: Record<string, StaticProviderTarget> = {
-	openai: {
-		envKey: "OPENAI_API_KEY",
-		baseUrl: "https://api.openai.com/v1",
-		authHeaderName: "authorization",
-		bearer: true,
-	},
-	anthropic: {
-		envKey: "ANTHROPIC_API_KEY",
-		baseUrl: "https://api.anthropic.com",
-		authHeaderName: "x-api-key",
-	},
-	deepseek: {
-		envKey: "DEEPSEEK_API_KEY",
-		baseUrl: "https://api.deepseek.com",
-		authHeaderName: "authorization",
-		bearer: true,
-	},
-	google: {
-		envKey: "GEMINI_API_KEY",
-		baseUrl: "https://generativelanguage.googleapis.com",
-		authHeaderName: "x-goog-api-key",
-	},
-	openrouter: {
-		envKey: "OPENROUTER_API_KEY",
-		baseUrl: "https://openrouter.ai/api/v1",
-		authHeaderName: "authorization",
-		bearer: true,
-	},
-};
-
 function resolveUpstreamTarget(provider: string, env: ModelProxyEnv): UpstreamTarget | null {
 	if (provider === "gateway") {
 		try {
@@ -114,8 +70,8 @@ function resolveUpstreamTarget(provider: string, env: ModelProxyEnv): UpstreamTa
 			return null;
 		}
 	}
-	if (!Object.hasOwn(PROVIDER_TARGETS, provider)) return null;
-	const target = PROVIDER_TARGETS[provider]!;
+	const target = getCloudflareProvider(provider);
+	if (!target) return null;
 	const apiKey = env[target.envKey]?.trim();
 	if (!apiKey) return null;
 	return {

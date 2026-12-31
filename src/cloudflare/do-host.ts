@@ -1,6 +1,9 @@
 import type { R2Bucket } from "@cloudflare/workers-types";
-import type { Storage, Wake } from "@earendil-works/pi-durable";
-import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
+import type { SessionEnd, Storage, Wake } from "@earendil-works/pi-durable";
+import {
+	openDurableObjectSqliteStorage,
+	type DurableObjectSqliteStorage,
+} from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import type { IlinkMediaStore } from "../ilink/http.ts";
 
 export function r2MediaStore(bucket: R2Bucket): IlinkMediaStore {
@@ -21,7 +24,35 @@ export function r2MediaStore(bucket: R2Bucket): IlinkMediaStore {
 
 export const RECOVERY_ALARM_MS = 60_000;
 
-export function openDoStorage(ctx: DurableObjectState, tablePrefix: string): Promise<Storage> {
+export interface AlarmStorage {
+	setAlarm(scheduledTime: number | Date): Promise<void>;
+	deleteAlarm(): Promise<void>;
+}
+
+export interface DoHostContext {
+	readonly storage: AlarmStorage;
+	blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+	abort(reason?: string): void;
+}
+
+export interface AlarmedRuntime {
+	nextAlarm(now?: number): Promise<number | undefined>;
+	wake(): Wake;
+	resume(): void;
+	closed: Promise<SessionEnd>;
+}
+
+export interface DoRuntimeHostOptions<TRuntime extends AlarmedRuntime> {
+	ctx: DoHostContext;
+	label: string;
+	recoveryMs?: number;
+	initialize: (alarms: AlarmScheduler) => Promise<TRuntime>;
+}
+
+export function openDoStorage(
+	ctx: { storage: DurableObjectSqliteStorage },
+	tablePrefix: string,
+): Promise<Storage> {
 	return openDurableObjectSqliteStorage(
 		ctx.storage,
 		tablePrefix === "" ? {} : { prefix: tablePrefix },
@@ -33,12 +64,12 @@ export function openDoStorage(ctx: DurableObjectState, tablePrefix: string): Pro
  * from `pi-durable` never race and leave a stale deadline armed.
  */
 export class AlarmScheduler {
-	private readonly storage: DurableObjectStorage;
+	private readonly storage: AlarmStorage;
 	private readonly label: string;
 	private readonly recoveryMs: number;
 	private queue: Promise<void> = Promise.resolve();
 
-	constructor(storage: DurableObjectStorage, label: string, recoveryMs = RECOVERY_ALARM_MS) {
+	constructor(storage: AlarmStorage, label: string, recoveryMs = RECOVERY_ALARM_MS) {
 		this.storage = storage;
 		this.label = label;
 		this.recoveryMs = recoveryMs;
@@ -72,5 +103,55 @@ export class AlarmScheduler {
 		const next = this.queue.then(run, run);
 		this.queue = next.catch(() => {});
 		return next;
+	}
+}
+
+/**
+ * Shared Durable Object runtime host managing `blockConcurrencyWhile()` startup,
+ * `AlarmScheduler` wiring, `runtime.closed` failure aborts, `requireRuntime()`,
+ * and `alarm()` rescheduling.
+ */
+export class DoRuntimeHost<TRuntime extends AlarmedRuntime> {
+	readonly alarms: AlarmScheduler;
+	#runtime: TRuntime | null = null;
+	readonly #ctx: DoHostContext;
+	readonly #label: string;
+	readonly #initialize: (alarms: AlarmScheduler) => Promise<TRuntime>;
+
+	constructor(options: DoRuntimeHostOptions<TRuntime>) {
+		this.#ctx = options.ctx;
+		this.#label = options.label;
+		this.#initialize = options.initialize;
+		this.alarms = new AlarmScheduler(
+			options.ctx.storage,
+			options.label,
+			options.recoveryMs ?? RECOVERY_ALARM_MS,
+		);
+		void this.#ctx.blockConcurrencyWhile(() => this.#start());
+	}
+
+	async #start(): Promise<void> {
+		const runtime = await this.#initialize(this.alarms);
+		this.#runtime = runtime;
+		void runtime.closed.then((end) => {
+			if (end.kind === "failed") {
+				this.#ctx.abort(`${this.#label} harness failed`);
+			}
+		});
+		await this.alarms.arm(runtime.wake());
+		runtime.resume();
+	}
+
+	requireRuntime(): TRuntime {
+		if (!this.#runtime) {
+			throw new Error(`${this.#label} runtime is not initialized`);
+		}
+		return this.#runtime;
+	}
+
+	async alarm(): Promise<void> {
+		const runtime = this.requireRuntime();
+		await this.alarms.setAt(await runtime.nextAlarm(Date.now()));
+		runtime.resume();
 	}
 }
