@@ -7,18 +7,15 @@ import {
 import type { CloudflareEnv } from "./env.ts";
 
 interface DirectProviderEnvBinding {
-	readonly envKey: (typeof PROVIDER_ENV_KEYS)[number];
+	readonly envKey:
+		| "ANTHROPIC_API_KEY"
+		| "OPENAI_API_KEY"
+		| "DEEPSEEK_API_KEY"
+		| "GEMINI_API_KEY"
+		| "OPENROUTER_API_KEY";
 	readonly providerId: string;
 	readonly subpath: string;
 }
-
-const PROVIDER_ENV_KEYS = [
-	"ANTHROPIC_API_KEY",
-	"OPENAI_API_KEY",
-	"DEEPSEEK_API_KEY",
-	"GEMINI_API_KEY",
-	"OPENROUTER_API_KEY",
-] as const;
 
 const DIRECT_PROVIDER_BINDINGS: readonly DirectProviderEnvBinding[] = [
 	{
@@ -72,10 +69,10 @@ export interface OpenDoModelsOptions {
 export const CLOUDFLARE_DIRECT_PROVIDERS: readonly CloudflareProviderFactory[] = [];
 
 export function seedProviderEnv(env: CloudflareEnv): void {
-	for (const key of PROVIDER_ENV_KEYS) {
-		const value = env[key];
+	for (const { envKey } of DIRECT_PROVIDER_BINDINGS) {
+		const value = env[envKey];
 		if (typeof value === "string" && value !== "") {
-			process.env[key] = value;
+			process.env[envKey] = value;
 		}
 	}
 }

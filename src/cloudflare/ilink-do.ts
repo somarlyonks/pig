@@ -9,13 +9,13 @@ import { createIlinkWebTools, resolveWebToolsOptions } from "../ilink/web-tools.
 import {
 	AlarmScheduler,
 	RECOVERY_ALARM_MS,
-	openDoModels,
 	openDoStorage,
 	r2MediaStore,
 } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";
 import { cloudflareIlinkConfig } from "./ilink-config.ts";
 import { createConsoleLogger } from "./logger.ts";
+import { openDoModels } from "./models.ts";
 
 /**
  * One WeChat iLink account owns one `pi-durable` SQLite storage inside this
