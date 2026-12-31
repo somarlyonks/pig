@@ -15,14 +15,10 @@ import {
 	repoServed,
 	type AdmissionPlan,
 } from "../webhooks/plan.ts";
-import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc, RepoJobIndexDoc } from "./docs.ts";
+import { CommandDoc, DeliveryDoc, JobDoc, RepoJobIndexDoc } from "./docs.ts";
 import { upsertRepoJobIndex } from "./job-docs.ts";
-import {
-	getLanePredecessors,
-	jobScheduleForRequest,
-	setLaneTails,
-	type JobSchedulePolicy,
-} from "./schedule.ts";
+import { attachRepoChain } from "./repo-chain.ts";
+import { jobScheduleForRequest, type JobSchedulePolicy } from "./schedule.ts";
 import type { JobTaskInput } from "./task-types.ts";
 
 export interface WebhookInput {
@@ -137,7 +133,6 @@ async function commitAdmission<S extends { phase: string }, R>(
 			// brief id, the checkout name — hangs off this one value, and folding on
 			// read is only for records written before the key was canonical.
 			const repo = repoKey(admission.repo);
-			const repoDoc = await tx.doc(RepoDoc, repo, null);
 			const jobIndex = await tx.doc(RepoJobIndexDoc, repo, null);
 			let markJobIndexInitialized = false;
 			if (!jobIndex.initialized) {
@@ -153,27 +148,28 @@ async function commitAdmission<S extends { phase: string }, R>(
 						...(deps.schedulePolicy ? { policy: deps.schedulePolicy } : {}),
 					})
 				: null;
-			const predecessors = schedule ? getLanePredecessors(repoDoc, schedule.lanes) : [];
-			const previousTaskId = predecessors[0] ?? null;
-			const taskInput: JobTaskInput = {
-				installationId: admission.installationId,
-				repo,
-				request: admission.request,
-				idempotencyKey: admission.idempotencyKey,
-				maxAttempts: admission.maxAttempts,
-				previousTaskId,
-				...(predecessors.length > 1 ? { previousTaskIds: predecessors } : {}),
-				createdAt: admission.request.receivedAt,
+			const createAdmissionTask = (predecessors: number[]): Promise<number> => {
+				const previousTaskId = predecessors[0] ?? null;
+				const taskInput: JobTaskInput = {
+					installationId: admission.installationId,
+					repo,
+					request: admission.request,
+					idempotencyKey: admission.idempotencyKey,
+					maxAttempts: admission.maxAttempts,
+					previousTaskId,
+					...(predecessors.length > 1 ? { previousTaskIds: predecessors } : {}),
+					createdAt: admission.request.receivedAt,
+				};
+				return tx.createTask(deps.task, taskInput, {
+					ownership: { kind: "conversation" },
+					conversationId: deps.rootId,
+				});
 			};
-			taskId = await tx.createTask(deps.task, taskInput, {
-				ownership: { kind: "conversation" },
-				conversationId: deps.rootId,
-			});
+			taskId = schedule
+				? (await attachRepoChain(tx, repo, schedule.lanes, createAdmissionTask)).taskId
+				: await createAdmissionTask([]);
 			command.taskId = taskId;
 			command.at = options.now;
-			if (schedule) {
-				setLaneTails(repoDoc, schedule.lanes, taskId);
-			}
 			const jobDoc = await tx.doc(JobDoc, String(taskId), null);
 			jobDoc.status = "queued";
 			jobDoc.updatedAt = options.now;

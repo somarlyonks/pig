@@ -20,6 +20,7 @@ import {
 import { PermanentJobError } from "../jobs/errors.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
 import { isCheckoutPathError } from "../checkout-path.ts";
+import type { PromptCacheMetrics } from "./prompt-cache.ts";
 import type { JobWorkspace } from "./workspace.ts";
 import {
 	runDurableAgent,
@@ -62,6 +63,7 @@ export interface LocalBriefRunnerOptions {
 	context: Context;
 	remoteUrl: string;
 	addEvent(level: string, message: string): Promise<void>;
+	recordCacheMetrics?(metrics: PromptCacheMetrics): Promise<void>;
 	/**
 	 * The agent loop to run for a brief. Defaults to one durable conversation in
 	 * this process; tests and embedders can substitute it.
@@ -226,27 +228,30 @@ export class LocalBriefRunner implements BriefRunner {
 			signal,
 			onLog: (message: string) => void options.addEvent("debug", message),
 		};
-		if (options.runAgent) {
-			return options.runAgent(runOptions);
+		const result = options.runAgent
+			? await options.runAgent(runOptions)
+			: await runDurableAgent(
+					{
+						harness: options.harness,
+						jobId: options.jobId,
+						taskId: options.taskId,
+						attempt: options.attempt,
+						model: modelRef(options),
+						thinking: options.thinking,
+						maxTurns: brief.maxTurns,
+						instructions: brief.instructions,
+						toolExtensions: this.toolExtensions,
+						logger: options.logger,
+					},
+					runOptions,
+					options.context,
+				);
+		if (result.cacheMetrics && options.recordCacheMetrics) {
+			await options.recordCacheMetrics(result.cacheMetrics).catch((error) => {
+				options.logger.debug("Could not persist prompt cache metrics", { error });
+			});
 		}
-		return runDurableAgent(
-			{
-				harness: options.harness,
-				jobId: options.jobId,
-				taskId: options.taskId,
-				attempt: options.attempt,
-				model: modelRef(options),
-				thinking: options.thinking,
-				maxTurns: brief.maxTurns,
-				instructions: brief.instructions,
-				toolExtensions: this.toolExtensions,
-				initConversation: (tx, conversationId) =>
-					this.workspace.initConversation(tx, conversationId),
-				logger: options.logger,
-			},
-			runOptions,
-			options.context,
-		);
+		return result;
 	}
 }
 

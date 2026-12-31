@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import type { ConversationId, Tx } from "@earendil-works/pi-durable";
 import { headCommit, prepareRepository, repositoryUrl, withGitAskpass } from "../git.ts";
 import { RepoWorkspace } from "./repo-workspace.ts";
 import type {
@@ -113,10 +112,6 @@ export class LocalJobWorkspace extends RepoWorkspace implements JobWorkspace {
 			"utf8",
 		);
 		return { repoDir: this.repoDir, baseSha };
-	}
-
-	async initConversation(_tx: Tx, _conversationId: ConversationId): Promise<void> {
-		// Local tools use the conversation cwd; no extra conversation state is needed.
 	}
 
 	async cleanup(): Promise<void> {

@@ -34,6 +34,10 @@ import { resolveBotCommitAuthor } from "../src/jobs/handlers/work.ts";
 import type { JobRequest } from "../src/jobs/types.ts";
 import { createLocalBriefRunner } from "../src/durable/local-brief.ts";
 import { createLocalWorkspace } from "../src/durable/local-workspace.ts";
+import { createCodingHostAdapter } from "../src/durable/coding-host.ts";
+import { runDurableAgent } from "../src/durable/agent.ts";
+import type { PromptCacheMetrics } from "../src/durable/prompt-cache.ts";
+import type { JobWorkspace } from "../src/durable/workspace.ts";
 import { createPigRuntime } from "../src/durable/runtime.ts";
 import type { RunnerBriefTransport } from "../src/durable/outbound-runner.ts";
 import {
@@ -1563,6 +1567,257 @@ test("resolveBotCommitAuthor caches settled bot user id per octokit client, isol
 	});
 	assert.deepEqual(cachedAfterRecovery, recovered);
 	assert.equal(flakyCalls, 4, "should retry after error and invalid ids, then cache recovered id");
+});
+
+test("LocalBriefRunner persists cacheMetrics via recordCacheMetrics and runDurableAgent does not commit JobDoc.cacheMetrics directly", async () => {
+	const models = createModels();
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	faux.setResponses([fauxAssistantMessage("All done.")]);
+	models.setProvider(faux.provider);
+	const registry = createRegistry();
+	registry.install(WorkTools);
+	registry.install(ReviewTools);
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{ models, registry, settings: { extensions: [] } },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		const probeTask = defineTask<Record<string, never>, { phase: "done" }, Record<string, never>>({
+			name: "probe.cache",
+			version: 1,
+			initial: () => ({ phase: "done" }),
+			phases: {
+				done: async (_task, runtime, context) => {
+					await runtime.commit(
+						() => ({ status: "terminal", outcome: { status: "completed", result: {} } }),
+						context,
+					);
+				},
+			},
+			abort: async (_task, runtime, context) => {
+				await runtime.commit(
+					() => ({ status: "terminal", outcome: { status: "aborted", reason: "cancelled" } }),
+					context,
+				);
+			},
+		});
+		registry.install({ name: "probe.cache", tasks: [probeTask] });
+		const taskId = await harness.commit(
+			(tx) =>
+				tx.createTask(probeTask, {}, {
+					ownership: { kind: "conversation" },
+					conversationId: root.id,
+				}),
+			BACKGROUND_CONTEXT,
+		);
+		const model = (await models.getAvailable())[0]!;
+
+		// 1. Direct runDurableAgent returns cacheMetrics without mutating JobDoc.cacheMetrics.
+		const agentRun = await runDurableAgent(
+			{
+				harness,
+				jobId: String(taskId),
+				taskId,
+				attempt: 1,
+				model: { provider: model.provider, modelId: model.id },
+				thinking: null,
+				maxTurns: 3,
+				instructions: "Reply concisely.",
+				toolExtensions: { work: WorkTools, review: ReviewTools },
+				logger: silentLogger(),
+			},
+			{
+				cwd: "/tmp",
+				prompt: "Say hello",
+				tools: "work",
+				timeoutMs: 30_000,
+				signal: new AbortController().signal,
+			},
+			BACKGROUND_CONTEXT,
+		);
+		assert.equal(agentRun.status, "done");
+		assert.ok(agentRun.cacheMetrics && agentRun.cacheMetrics.requests > 0);
+		const docAfterAgent = await harness.snapshot(JobDoc, String(taskId), BACKGROUND_CONTEXT);
+		assert.equal(docAfterAgent?.cacheMetrics ?? null, null);
+
+		// 2. LocalBriefRunner invokes recordCacheMetrics with the returned metrics.
+		const recorded: PromptCacheMetrics[] = [];
+		const sampleMetrics: PromptCacheMetrics = {
+			requests: 2,
+			inputTokens: 100,
+			outputTokens: 50,
+			cacheReadTokens: 80,
+			cacheWriteTokens: 20,
+			costUsd: 0.01,
+			missedRequests: 0,
+			missedCostUsd: 0,
+		};
+		const baseSha = "a".repeat(40);
+		const workspace: JobWorkspace = {
+			id: "ws-1",
+			prepareCheckout: async () => ({ repoDir: "/tmp/fake-repo", baseSha }),
+			writeFile: async () => {},
+			headCommit: async () => baseSha,
+			resetSoftTo: async () => {},
+			readTextFile: async () => null,
+			removePath: async () => {},
+			listChangedPaths: async () => [],
+			revertWorkflowChanges: async () => ({ reverted: [] }),
+			commitAll: async () => null,
+			pushBranch: async () => {},
+			resetConfig: async () => {},
+			cleanup: async () => {},
+		};
+		const runner = createLocalBriefRunner({
+			logger: silentLogger(),
+			harness,
+			octokit: {} as Octokit,
+			repoInfo: { owner: "acme", name: "app", fullName: "acme/app", defaultBranch: "main", archived: false },
+			jobId: String(taskId),
+			taskId,
+			attempt: 2,
+			model,
+			thinking: null,
+			instructions: { work: "work", review: "review" },
+			toolExtensions: { work: WorkTools, review: ReviewTools },
+			workspace,
+			context: BACKGROUND_CONTEXT,
+			remoteUrl: "https://github.com/acme/app.git",
+			addEvent: async () => {},
+			recordCacheMetrics: async (metrics) => {
+				recorded.push(metrics);
+			},
+			runAgent: async () => ({
+				status: "done",
+				finalText: "No changes needed.",
+				error: null,
+				retryable: false,
+				cacheMetrics: sampleMetrics,
+			}),
+		});
+		const result = await runner.runWorkBrief(
+			{
+				kind: "work",
+				briefId: "brief-1",
+				jobId: String(taskId),
+				repo: "acme/app",
+				attempt: 2,
+				remoteUrl: "https://github.com/acme/app.git",
+				gitToken: "tok",
+				checkoutRef: "main",
+				localBranch: "pig/1-fix",
+				defaultBranch: "main",
+				target: "new",
+				allowWorkflowChanges: false,
+				commitAuthor: { name: "pig[bot]", email: "1+pig[bot]@users.noreply.github.com" },
+				fallbackCommitTitle: "Fix",
+				fallbackPrTitle: "Fix",
+				prompt: "Fix",
+				instructions: "work",
+				model: runner.model,
+				maxTurns: 4,
+				timeoutMs: 30_000,
+			},
+			new AbortController().signal,
+		);
+		assert.equal(result.status, "done");
+		assert.equal(result.commitSha, null);
+		assert.deepEqual(recorded, [sampleMetrics]);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("createCodingHostAdapter unifies none, local, and remote host lifecycles", async () => {
+	const noneAdapter = createCodingHostAdapter({ kind: "none" });
+	assert.equal(noneAdapter.canRunCoding(), false);
+	assert.equal(
+		await noneAdapter.openAttemptSession({} as Parameters<typeof noneAdapter.openAttemptSession>[0]),
+		null,
+	);
+	assert.throws(
+		() => noneAdapter.createBriefRunner({} as Parameters<typeof noneAdapter.createBriefRunner>[0]),
+		/No model is configured/,
+	);
+
+	const cancelledBriefs: string[] = [];
+	const remoteAdapter = createCodingHostAdapter({
+		kind: "remote",
+		transport: {
+			runBrief: async () => {
+				throw new Error("not used");
+			},
+			cancelBrief: async (briefId) => {
+				cancelledBriefs.push(briefId);
+			},
+		},
+	});
+	assert.equal(remoteAdapter.canRunCoding(), true);
+	assert.equal(
+		await remoteAdapter.openAttemptSession({} as Parameters<typeof remoteAdapter.openAttemptSession>[0]),
+		null,
+	);
+	await remoteAdapter.abortAttempt({
+		config: {} as AppConfig,
+		input: {
+			installationId: 1,
+			repo: "acme/app",
+			request: workRequest(),
+			idempotencyKey: "k",
+			maxAttempts: 1,
+			previousTaskId: null,
+			createdAt: 0,
+		},
+		taskId: 7 as TaskId,
+		jobId: "7",
+		attempt: 2,
+		signal: new AbortController().signal,
+		getGitToken: async () => "tok",
+		logger: silentLogger(),
+	});
+	assert.equal(cancelledBriefs.length, 1);
+
+	let cleaned = 0;
+	const fakeWorkspace = {
+		cleanup: async () => {
+			cleaned += 1;
+		},
+	} as unknown as JobWorkspace;
+	const localAdapter = createCodingHostAdapter({
+		kind: "local",
+		workspaceFactory: async () => fakeWorkspace,
+		toolExtensions: { work: WorkTools, review: ReviewTools },
+		briefRunnerFactory: createLocalBriefRunner,
+		env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? "/tmp" }),
+	});
+	assert.equal(localAdapter.canRunCoding(), true);
+	const session = await localAdapter.openAttemptSession(
+		{} as Parameters<typeof localAdapter.openAttemptSession>[0],
+	);
+	assert.equal(session?.workspace, fakeWorkspace);
+	await localAdapter.cleanupAttempt(session, silentLogger());
+	assert.equal(cleaned, 1);
+	await localAdapter.abortAttempt({
+		config: {} as AppConfig,
+		input: {
+			installationId: 1,
+			repo: "acme/app",
+			request: workRequest(),
+			idempotencyKey: "k",
+			maxAttempts: 1,
+			previousTaskId: null,
+			createdAt: 0,
+		},
+		taskId: 7 as TaskId,
+		jobId: "7",
+		attempt: 2,
+		signal: new AbortController().signal,
+		getGitToken: async () => "tok",
+		logger: silentLogger(),
+	});
+	assert.equal(cleaned, 2);
 });
 
 function createMultiPrOctokit(comments: Array<{ issueNumber: number; body: string }>): Octokit {

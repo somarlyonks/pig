@@ -6,7 +6,6 @@ import {
 	type Harness,
 	type ModelRef,
 	type TaskId,
-	type Tx,
 } from "@earendil-works/pi-durable";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { Logger } from "../logger.ts";
@@ -53,7 +52,6 @@ export interface DurableAgentConfig {
 	maxTurns: number;
 	instructions: string;
 	toolExtensions: { work: Extension; review: Extension };
-	initConversation?: (tx: Tx, conversationId: ConversationId) => Promise<void>;
 	logger: Logger;
 }
 
@@ -82,7 +80,6 @@ async function conversationFor(
 				maxTurns: config.maxTurns,
 			},
 			init: async (tx, conversationId) => {
-				await config.initConversation?.(tx, conversationId);
 				const doc = await tx.doc(JobDoc, config.jobId, null);
 				doc.conversationId = conversationId;
 				doc.conversationAttempt = config.attempt;
@@ -140,18 +137,6 @@ export async function runDurableAgent(
 	}
 
 	options.onLog?.("Pi run finished");
-	if (turn.cacheMetrics.requests > 0) {
-		await config.harness
-			.commit(async (tx) => {
-				const doc = await tx.doc(JobDoc, config.jobId, null);
-				doc.cacheMetrics = turn.cacheMetrics;
-				doc.updatedAt = Date.now();
-				return undefined;
-			}, context)
-			.catch((error) => {
-				config.logger.debug("Could not persist prompt cache metrics", { error });
-			});
-	}
 	return {
 		status: "done",
 		finalText: turn.finalText,
