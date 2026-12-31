@@ -3,6 +3,8 @@
  * directions. Works with WebCrypto, so the same code runs in Node and Workers.
  */
 
+import { hmacSha256Hex, tokenEquals } from "../webcrypto-auth.ts";
+
 export const ILINK_SIGNATURE_HEADER = "x-pig-ilink-signature";
 export const ILINK_TIMESTAMP_HEADER = "x-pig-ilink-timestamp";
 export const ILINK_MAX_SKEW_MS = 5 * 60_000;
@@ -28,31 +30,8 @@ function canonicalBytes(parts: SignedRequestParts): Uint8Array<ArrayBuffer> {
 	return combined;
 }
 
-async function hmacHex(secret: string, message: Uint8Array<ArrayBuffer>): Promise<string> {
-	const key = await crypto.subtle.importKey(
-		"raw",
-		encoder.encode(secret),
-		{ name: "HMAC", hash: "SHA-256" },
-		false,
-		["sign"],
-	);
-	const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, message));
-	let hex = "";
-	for (const byte of digest) hex += byte.toString(16).padStart(2, "0");
-	return hex;
-}
-
-function constantTimeEquals(left: string, right: string): boolean {
-	if (left.length !== right.length) return false;
-	let difference = 0;
-	for (let index = 0; index < left.length; index += 1) {
-		difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
-	}
-	return difference === 0;
-}
-
 export async function signIlinkRequest(secret: string, parts: SignedRequestParts): Promise<string> {
-	return `sha256=${await hmacHex(secret, canonicalBytes(parts))}`;
+	return `sha256=${await hmacSha256Hex(secret, canonicalBytes(parts))}`;
 }
 
 export async function signedIlinkHeaders(
@@ -110,7 +89,7 @@ export async function verifyIlinkRequest(
 	if (!secret) return false;
 	const headers = validateIlinkRequestHeaders(input);
 	if (!headers) return false;
-	const expected = await hmacHex(
+	const expected = await hmacSha256Hex(
 		secret,
 		canonicalBytes({
 			method: input.method,
@@ -119,5 +98,5 @@ export async function verifyIlinkRequest(
 			timestamp: headers.timestamp,
 		}),
 	);
-	return constantTimeEquals(expected, headers.signatureHex);
+	return tokenEquals(expected, headers.signatureHex);
 }

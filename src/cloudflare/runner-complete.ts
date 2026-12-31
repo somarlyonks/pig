@@ -1,6 +1,6 @@
 import { asRecord } from "../json.ts";
 import { isRepositoryName, repoKey } from "../repositories.ts";
-import { bearerEquals } from "./tokens.ts";
+import { bearerEquals } from "../webcrypto-auth.ts";
 
 export interface RunnerForwardEnv<Id = unknown> {
 	PIG_RUNNER_TOKEN?: string | undefined;

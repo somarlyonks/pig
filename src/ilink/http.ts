@@ -1,4 +1,5 @@
 import { readBoundedRequestBody } from "../bounded-body.ts";
+import { bearerEquals } from "../webcrypto-auth.ts";
 import { isInboundMessage, type IlinkInboundMessage } from "./messages.ts";
 import type { IlinkAccountStatus } from "./docs.ts";
 import type { IlinkCredentialsInput, IlinkRuntime, IlinkUpdateBatch } from "./runtime.ts";
@@ -61,17 +62,36 @@ function json(body: unknown, status = 200): Response {
 	return Response.json(body, { status });
 }
 
-function bearerMatches(request: Request, token: string | undefined): boolean {
-	if (!token) return false;
-	const header = request.headers.get("authorization");
-	if (!header?.startsWith("Bearer ")) return false;
-	const provided = header.slice("Bearer ".length).trim();
-	if (provided.length !== token.length) return false;
-	let difference = 0;
-	for (let index = 0; index < provided.length; index += 1) {
-		difference |= provided.charCodeAt(index) ^ token.charCodeAt(index);
+async function readVerifiedIlinkBody(
+	request: Request,
+	url: URL,
+	secret: string,
+	now: number,
+	options: { readBody: boolean; maxBytes: number; tooLargeError: string },
+): Promise<{ ok: true; buffer: ArrayBuffer } | { ok: false; response: Response }> {
+	const timestamp = request.headers.get(ILINK_TIMESTAMP_HEADER);
+	const signature = request.headers.get(ILINK_SIGNATURE_HEADER);
+	if (!hasValidIlinkRequestHeaders({ timestamp, signature, now })) {
+		return { ok: false, response: json({ error: "invalid signature" }, 401) };
 	}
-	return difference === 0;
+	let buffer: ArrayBuffer;
+	if (options.readBody) {
+		const bodyResult = await readBoundedRequestBody(request, options.maxBytes);
+		if (!bodyResult.ok) return { ok: false, response: json({ error: options.tooLargeError }, 413) };
+		buffer = bodyResult.buffer;
+	} else {
+		buffer = new ArrayBuffer(0);
+	}
+	const verified = await verifyIlinkRequest(secret, {
+		method: request.method,
+		path: `${url.pathname}${url.search}`,
+		body: new Uint8Array(buffer),
+		timestamp,
+		signature,
+		now,
+	});
+	if (!verified) return { ok: false, response: json({ error: "invalid signature" }, 401) };
+	return { ok: true, buffer };
 }
 
 async function handleMediaRoute(
@@ -88,28 +108,13 @@ async function handleMediaRoute(
 	if (request.method !== "PUT" && request.method !== "GET") {
 		return json({ error: "method not allowed" }, 405);
 	}
-	const timestamp = request.headers.get(ILINK_TIMESTAMP_HEADER);
-	const signature = request.headers.get(ILINK_SIGNATURE_HEADER);
-	if (!hasValidIlinkRequestHeaders({ timestamp, signature, now })) {
-		return json({ error: "invalid signature" }, 401);
-	}
-	let buffer: ArrayBuffer;
-	if (request.method === "PUT") {
-		const bodyResult = await readBoundedRequestBody(request, MAX_MEDIA_BYTES);
-		if (!bodyResult.ok) return json({ error: "media too large" }, 413);
-		buffer = bodyResult.buffer;
-	} else {
-		buffer = new ArrayBuffer(0);
-	}
-	const verified = await verifyIlinkRequest(secret, {
-		method: request.method,
-		path: `${url.pathname}${url.search}`,
-		body: new Uint8Array(buffer),
-		timestamp,
-		signature,
-		now,
+	const verified = await readVerifiedIlinkBody(request, url, secret, now, {
+		readBody: request.method === "PUT",
+		maxBytes: MAX_MEDIA_BYTES,
+		tooLargeError: "media too large",
 	});
-	if (!verified) return json({ error: "invalid signature" }, 401);
+	if (!verified.ok) return verified.response;
+	const { buffer } = verified;
 
 	const scopedKey = `${account}/${mediaKey}`;
 	if (request.method === "PUT") {
@@ -158,7 +163,7 @@ export async function routeIlinkRequest(
 	const opPath = rest.join("/");
 	if (opPath === "turns") {
 		if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
-		if (!bearerMatches(request, options.adminToken)) {
+		if (!options.adminToken || !bearerEquals(request.headers.get("authorization"), options.adminToken)) {
 			return json({ error: "not found" }, options.adminToken ? 401 : 404);
 		}
 		return options.forward(account, "turns", {
@@ -170,24 +175,13 @@ export async function routeIlinkRequest(
 	const route = RELAY_OPERATIONS[opPath];
 	if (!route) return json({ error: "not found" }, 404);
 	if (request.method !== route.method) return json({ error: "method not allowed" }, 405);
-	const now = options.now();
-	const timestamp = request.headers.get(ILINK_TIMESTAMP_HEADER);
-	const signature = request.headers.get(ILINK_SIGNATURE_HEADER);
-	if (!hasValidIlinkRequestHeaders({ timestamp, signature, now })) {
-		return json({ error: "invalid signature" }, 401);
-	}
-	const bodyResult = await readBoundedRequestBody(request, MAX_BODY_BYTES);
-	if (!bodyResult.ok) return json({ error: "body too large" }, 413);
-	const body = new TextDecoder().decode(bodyResult.buffer);
-	const verified = await verifyIlinkRequest(options.secret, {
-		method: request.method,
-		path: `${url.pathname}${url.search}`,
-		body,
-		timestamp,
-		signature,
-		now,
+	const verified = await readVerifiedIlinkBody(request, url, options.secret, options.now(), {
+		readBody: true,
+		maxBytes: MAX_BODY_BYTES,
+		tooLargeError: "body too large",
 	});
-	if (!verified) return json({ error: "invalid signature" }, 401);
+	if (!verified.ok) return verified.response;
+	const body = new TextDecoder().decode(verified.buffer);
 	return options.forward(account, route.operation, {
 		method: request.method,
 		...(body === "" ? {} : { body }),

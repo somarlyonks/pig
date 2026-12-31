@@ -71,80 +71,82 @@ function extractRunnerToken(request: Request): string | null {
 	return null;
 }
 
+interface StaticProviderTarget {
+	envKey:
+		| "OPENAI_API_KEY"
+		| "ANTHROPIC_API_KEY"
+		| "DEEPSEEK_API_KEY"
+		| "GEMINI_API_KEY"
+		| "OPENROUTER_API_KEY";
+	baseUrl: string;
+	authHeaderName: string;
+	bearer?: boolean;
+}
+
+const PROVIDER_TARGETS: Record<string, StaticProviderTarget> = {
+	openai: {
+		envKey: "OPENAI_API_KEY",
+		baseUrl: "https://api.openai.com/v1",
+		authHeaderName: "authorization",
+		bearer: true,
+	},
+	anthropic: {
+		envKey: "ANTHROPIC_API_KEY",
+		baseUrl: "https://api.anthropic.com",
+		authHeaderName: "x-api-key",
+	},
+	deepseek: {
+		envKey: "DEEPSEEK_API_KEY",
+		baseUrl: "https://api.deepseek.com",
+		authHeaderName: "authorization",
+		bearer: true,
+	},
+	google: {
+		envKey: "GEMINI_API_KEY",
+		baseUrl: "https://generativelanguage.googleapis.com",
+		authHeaderName: "x-goog-api-key",
+	},
+	openrouter: {
+		envKey: "OPENROUTER_API_KEY",
+		baseUrl: "https://openrouter.ai/api/v1",
+		authHeaderName: "authorization",
+		bearer: true,
+	},
+};
+
 function resolveUpstreamTarget(provider: string, env: ModelProxyEnv): UpstreamTarget | null {
-	switch (provider) {
-		case "gateway": {
-			try {
-				const gateway = parseModelGateway(env.PIG_MODEL_GATEWAY);
-				if (!gateway) return null;
-				return {
-					baseUrl: gateway.baseUrl.replace(/\/+$/, ""),
-					authHeaderName: "authorization",
-					authHeaderValue: `Bearer ${gateway.apiKey}`,
-				};
-			} catch {
-				return null;
-			}
-		}
-		case "openai": {
-			const apiKey = env.OPENAI_API_KEY?.trim();
-			if (!apiKey) return null;
+	if (provider === "gateway") {
+		try {
+			const gateway = parseModelGateway(env.PIG_MODEL_GATEWAY);
+			if (!gateway) return null;
 			return {
-				baseUrl: "https://api.openai.com/v1",
+				baseUrl: gateway.baseUrl.replace(/\/+$/, ""),
 				authHeaderName: "authorization",
-				authHeaderValue: `Bearer ${apiKey}`,
+				authHeaderValue: `Bearer ${gateway.apiKey}`,
 			};
-		}
-		case "anthropic": {
-			const apiKey = env.ANTHROPIC_API_KEY?.trim();
-			if (!apiKey) return null;
-			return {
-				baseUrl: "https://api.anthropic.com",
-				authHeaderName: "x-api-key",
-				authHeaderValue: apiKey,
-			};
-		}
-		case "deepseek": {
-			const apiKey = env.DEEPSEEK_API_KEY?.trim();
-			if (!apiKey) return null;
-			return {
-				baseUrl: "https://api.deepseek.com",
-				authHeaderName: "authorization",
-				authHeaderValue: `Bearer ${apiKey}`,
-			};
-		}
-		case "google": {
-			const apiKey = env.GEMINI_API_KEY?.trim();
-			if (!apiKey) return null;
-			return {
-				baseUrl: "https://generativelanguage.googleapis.com",
-				authHeaderName: "x-goog-api-key",
-				authHeaderValue: apiKey,
-			};
-		}
-		case "openrouter": {
-			const apiKey = env.OPENROUTER_API_KEY?.trim();
-			if (!apiKey) return null;
-			return {
-				baseUrl: "https://openrouter.ai/api/v1",
-				authHeaderName: "authorization",
-				authHeaderValue: `Bearer ${apiKey}`,
-			};
-		}
-		default:
+		} catch {
 			return null;
+		}
 	}
+	if (!Object.hasOwn(PROVIDER_TARGETS, provider)) return null;
+	const target = PROVIDER_TARGETS[provider]!;
+	const apiKey = env[target.envKey]?.trim();
+	if (!apiKey) return null;
+	return {
+		baseUrl: target.baseUrl,
+		authHeaderName: target.authHeaderName,
+		authHeaderValue: target.bearer ? `Bearer ${apiKey}` : apiKey,
+	};
 }
 
 function isSafeSubpath(subpath: string): boolean {
 	if (!subpath || subpath.includes("\\") || subpath.includes("\0")) return false;
-	const decoded = (() => {
-		try {
-			return decodeURIComponent(subpath);
-		} catch {
-			return null;
-		}
-	})();
+	let decoded: string;
+	try {
+		decoded = decodeURIComponent(subpath);
+	} catch {
+		return false;
+	}
 	if (!decoded || decoded.includes("\\") || decoded.includes("\0")) return false;
 	const normalized = decoded.endsWith("/") && decoded.length > 1 ? decoded.slice(0, -1) : decoded;
 	const segments = normalized.split("/");
