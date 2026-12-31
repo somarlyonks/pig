@@ -1,6 +1,11 @@
-export type JobKind = "review" | "work" | "control" | "intent";
+export const JOB_KINDS = ["review", "work", "control", "intent"] as const;
+export type JobKind = (typeof JOB_KINDS)[number];
 /** Where a command came from. Only the reply channel and audit trail differ. */
-export type JobOrigin = "github" | "console";
+export const JOB_ORIGINS = ["github", "console"] as const;
+export type JobOrigin = (typeof JOB_ORIGINS)[number];
+
+export const SOURCE_TYPES = ["issue", "pull_request", "generated", "repository"] as const;
+export type SourceType = (typeof SOURCE_TYPES)[number];
 
 export interface ReviewCommentContext {
 	id: number;
@@ -53,9 +58,11 @@ export type ReviewSource = PullRequestAnchor;
  * - `head`: the anchor pull request's own head branch.
  * - `patch`: a PiG-owned branch above the anchor pull request's head commit.
  */
-export type WorkTarget = "new" | "head" | "patch";
+export const WORK_TARGETS = ["new", "head", "patch"] as const;
+export type WorkTarget = (typeof WORK_TARGETS)[number];
 
-export type ControlAction = "help" | "cancel" | "notice";
+export const CONTROL_ACTIONS = ["help", "cancel", "notice"] as const;
+export type ControlAction = (typeof CONTROL_ACTIONS)[number];
 
 interface JobRequestBase {
 	origin: JobOrigin;
