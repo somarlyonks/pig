@@ -80,7 +80,7 @@ export async function requireAdminBearer(
 	return denied ? json(denied.body, denied.status) : null;
 }
 
-export function checkRunnerToken(
+function checkRunnerToken(
 	provided: string | null | undefined,
 	token: string | undefined,
 ): Promise<HttpErrorPayload | null> {
