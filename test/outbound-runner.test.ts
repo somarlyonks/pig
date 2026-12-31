@@ -1,12 +1,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
 	RunnerBridge,
+	RunnerCallQueueDoc,
 	OutboundRunnerClient,
+	takeNextCallForDispatch,
 	type RunnerCall,
 	type RunnerCallRecord,
 } from "../src/durable/outbound-runner.ts";
 import type { ReviewBriefRequest, WorkBriefRequest } from "../src/durable/runner-brief.ts";
+import { createNoModels as noModels } from "./support/no-models.ts";
 
 /** A stand-in for the Durable Object's storage slot. */
 function slot() {
@@ -273,4 +283,81 @@ test("notifies onCallPersisted immediately after persisting a call", async () =>
 	const result = await bridge.call("run-brief", { briefId: "b" });
 	assert.deepEqual(result, { ok: true });
 	assert.equal(persistedNotifications, 1);
+});
+
+test("takeNextCallForDispatch detaches nested args from settled chord overlays without leaking secrets into SQLite", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pig-outbound-detach-"));
+	const dbPath = join(dir, "runner-calls.sqlite");
+	const prefix = "pig_";
+	const harness = await Harness.open(
+		await openNodeSqliteStorage(dbPath, { prefix }),
+		{ models: noModels(), registry: createRegistry() },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		await harness.commit(async (tx) => {
+			const doc = await tx.doc(RunnerCallQueueDoc);
+			doc.calls["call-1"] = {
+				callId: "call-1",
+				operation: "run-brief",
+				args: {
+					briefId: "brief-1",
+					gitToken: "",
+					token: "",
+					model: {
+						provider: "faux",
+						input: ["text", "image"],
+						cost: { input: 1, output: 2 },
+					},
+					changedFiles: [{ filename: "a.ts", additions: 3 }],
+				},
+				createdAt: 1_000,
+				deliveredAt: null,
+			};
+			return undefined;
+		}, BACKGROUND_CONTEXT);
+
+		const claimed = await harness.commit(async (tx) => {
+			const doc = await tx.doc(RunnerCallQueueDoc);
+			const call = takeNextCallForDispatch(doc);
+			if (call && doc.calls[call.id]) {
+				doc.calls[call.id]!.deliveredAt = 2_000;
+			}
+			return call;
+		}, BACKGROUND_CONTEXT);
+
+		assert.ok(claimed);
+		assert.equal(claimed.id, "call-1");
+
+		// Mutate top-level secret and nested containers after harness.commit has settled.
+		claimed.args.gitToken = "ghs_ephemeral_secret";
+		const changedFiles = claimed.args.changedFiles as Array<{ filename: string }>;
+		changedFiles[0]!.filename = "b.ts";
+
+		const serialized = JSON.stringify(claimed);
+		assert.equal(serialized.includes("ghs_ephemeral_secret"), true);
+		assert.equal(serialized.includes('"filename":"b.ts"'), true);
+
+		// Neither the live snapshot nor SQLite storage may contain the injected secret or mutation.
+		const snapshot = await harness.snapshot(RunnerCallQueueDoc, BACKGROUND_CONTEXT);
+		assert.ok(snapshot);
+		assert.equal(snapshot.calls["call-1"]?.deliveredAt, 2_000);
+		assert.equal(JSON.stringify(snapshot).includes("ghs_ephemeral_secret"), false);
+		assert.equal(JSON.stringify(snapshot).includes('"filename":"a.ts"'), true);
+
+		const db = new DatabaseSync(dbPath, { readOnly: true });
+		try {
+			const rows = db
+				.prepare(`SELECT content FROM ${prefix}document_revisions`)
+				.all() as Array<{ content: string }>;
+			for (const row of rows) {
+				assert.equal(row.content.includes("ghs_ephemeral_secret"), false);
+			}
+		} finally {
+			db.close();
+		}
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

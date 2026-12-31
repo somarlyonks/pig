@@ -6,7 +6,6 @@ import {
 	takeNextCallForDispatch,
 	type RunnerCall,
 	type RunnerCallQueueDocValue,
-	type RunnerCallRecord,
 } from "../durable/outbound-runner.ts";
 
 export interface DurableRunnerBridgeOptions {
@@ -30,28 +29,16 @@ export function createDurableRunnerBridge(options: DurableRunnerBridgeOptions): 
 	const now = options.now ?? (() => Date.now());
 	const ephemeralSecrets = new Map<string, EphemeralCallSecrets>();
 
-	const commitQueue = <T>(
-		mutate: (
-			calls: Record<string, RunnerCallRecord>,
-			doc: RunnerCallQueueDocValue,
-		) => {
-			nextCalls?: Record<string, RunnerCallRecord>;
-			result: T;
-		},
-	): Promise<T> =>
+	const commitQueue = <T>(mutate: (doc: RunnerCallQueueDocValue) => T): Promise<T> =>
 		options.getHarness().commit(async (tx) => {
 			const doc = await tx.doc(RunnerCallQueueDoc);
-			const { nextCalls, result } = mutate(doc.calls, doc);
-			if (nextCalls !== undefined) {
-				doc.calls = nextCalls;
-			}
-			return result;
+			return mutate(doc);
 		}, BACKGROUND_CONTEXT);
 
 	return new RunnerBridge({
 		now,
 		persist: async (call: RunnerCall) => {
-			const persistedArgs = JSON.parse(JSON.stringify(call.args ?? {})) as Record<string, unknown>;
+			const persistedArgs: Record<string, unknown> = { ...(call.args ?? {}) };
 			const secrets: EphemeralCallSecrets = {};
 			if (typeof persistedArgs.gitToken === "string" && persistedArgs.gitToken) {
 				secrets.gitToken = persistedArgs.gitToken;
@@ -61,48 +48,46 @@ export function createDurableRunnerBridge(options: DurableRunnerBridgeOptions): 
 				secrets.token = persistedArgs.token;
 				persistedArgs.token = "";
 			}
-			if (secrets.gitToken !== undefined || secrets.token !== undefined) {
+			const hasSecrets = secrets.gitToken !== undefined || secrets.token !== undefined;
+			if (hasSecrets) {
 				ephemeralSecrets.set(call.id, secrets);
 			}
-			await commitQueue((calls) => ({
-				nextCalls: {
-					...calls,
-					[call.id]: {
+			try {
+				await commitQueue((doc) => {
+					if (!doc.calls) {
+						doc.calls = {};
+					}
+					doc.calls[call.id] = {
 						callId: call.id,
 						operation: call.operation,
 						args: persistedArgs as never,
 						createdAt: now(),
 						deliveredAt: null,
-					},
-				},
-				result: undefined,
-			}));
+					};
+					return undefined;
+				});
+			} catch (error) {
+				if (hasSecrets) ephemeralSecrets.delete(call.id);
+				throw error;
+			}
 		},
 		clear: async (callId: string) => {
 			ephemeralSecrets.delete(callId);
-			await commitQueue((calls) => {
-				if (!(callId in calls)) return { result: undefined };
-				const nextCalls = { ...calls };
-				delete nextCalls[callId];
-				return { nextCalls, result: undefined };
+			await commitQueue((doc) => {
+				if (doc.calls && callId in doc.calls) {
+					delete doc.calls[callId];
+				}
+				return undefined;
 			});
 		},
 		claim: async (): Promise<RunnerCall | null> => {
-			const claimed = await commitQueue<RunnerCall | null>((calls, doc) => {
+			const claimed = await commitQueue<RunnerCall | null>((doc) => {
 				const call = takeNextCallForDispatch(doc);
-				if (!call) return { result: null };
-				const existing = calls[call.id];
-				if (!existing) return { result: null };
-				return {
-					nextCalls: {
-						...calls,
-						[call.id]: {
-							...existing,
-							deliveredAt: now(),
-						},
-					},
-					result: call,
-				};
+				if (!call) return null;
+				const existing = doc.calls?.[call.id];
+				if (!existing) return null;
+				existing.deliveredAt = now();
+				return call;
 			});
 			if (!claimed) return null;
 			const secrets = ephemeralSecrets.get(claimed.id);
