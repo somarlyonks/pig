@@ -54,36 +54,62 @@ export class IlinkWorkerClient {
 		this.now = options.now ?? (() => Date.now());
 	}
 
-	private async call<T>(
+	private async request<T>(
+		method: string,
+		operationPath: string,
+		options: {
+			body?: string | Uint8Array;
+			contentType?: string;
+			signal?: AbortSignal;
+			errorLabel: string;
+		},
+	): Promise<T> {
+		const url = new URL(`api/ilink/${encodeURIComponent(this.account)}/${operationPath}`, this.base);
+		const signBody = options.body ?? "";
+		const signature = await signedIlinkHeaders(
+			this.secret,
+			{ method, path: `${url.pathname}${url.search}`, body: signBody },
+			this.now(),
+		);
+		const hasBody = options.body !== undefined && options.body !== "";
+		const fetchBody =
+			options.body instanceof Uint8Array
+				? Uint8Array.from(options.body)
+				: hasBody
+					? options.body
+					: undefined;
+		const response = await this.fetchImpl(url, {
+			method,
+			headers: {
+				...(hasBody && options.contentType ? { "content-type": options.contentType } : {}),
+				...signature,
+			},
+			...(fetchBody !== undefined ? { body: fetchBody } : {}),
+			...(options.signal ? { signal: options.signal } : {}),
+		});
+		const text = await response.text();
+		if (!response.ok) {
+			throw new WorkerClientError(
+				`durable host ${options.errorLabel} returned ${response.status}: ${text.slice(0, 300)}`,
+				response.status,
+			);
+		}
+		return JSON.parse(text) as T;
+	}
+
+	private call<T>(
 		method: string,
 		operation: string,
 		payload?: unknown,
 		signal?: AbortSignal,
 	): Promise<T> {
-		const url = new URL(`api/ilink/${encodeURIComponent(this.account)}/${operation}`, this.base);
-		const body = payload === undefined ? "" : JSON.stringify(payload);
-		const signature = await signedIlinkHeaders(
-			this.secret,
-			{ method, path: `${url.pathname}${url.search}`, body },
-			this.now(),
-		);
-		const response = await this.fetchImpl(url, {
-			method,
-			headers: {
-				...(body === "" ? {} : { "content-type": "application/json" }),
-				...signature,
-			},
-			...(body === "" ? {} : { body }),
+		return this.request<T>(method, operation, {
+			...(payload !== undefined
+				? { body: JSON.stringify(payload), contentType: "application/json" }
+				: {}),
 			...(signal ? { signal } : {}),
+			errorLabel: operation,
 		});
-		const text = await response.text();
-		if (!response.ok) {
-			throw new WorkerClientError(
-				`durable host ${operation} returned ${response.status}: ${text.slice(0, 300)}`,
-				response.status,
-			);
-		}
-		return JSON.parse(text) as T;
 	}
 
 	state(): Promise<IlinkRelayState> {
@@ -110,33 +136,15 @@ export class IlinkWorkerClient {
 		return this.call<IlinkOutboxAckResult>("POST", "outbox/ack", { id, error, retryable });
 	}
 
-	async putMedia(
+	putMedia(
 		key: string,
 		bytes: Uint8Array,
 		contentType: string,
 	): Promise<{ ok: true; key: string; size: number }> {
-		const url = new URL(
-			`api/ilink/${encodeURIComponent(this.account)}/media/${encodeURIComponent(key)}`,
-			this.base,
-		);
-		const signature = await signedIlinkHeaders(
-			this.secret,
-			{ method: "PUT", path: `${url.pathname}${url.search}`, body: bytes },
-			this.now(),
-		);
-		const payload = Uint8Array.from(bytes);
-		const response = await this.fetchImpl(url, {
-			method: "PUT",
-			headers: { "content-type": contentType, ...signature },
-			body: payload,
+		return this.request("PUT", `media/${encodeURIComponent(key)}`, {
+			body: bytes,
+			contentType,
+			errorLabel: "media upload",
 		});
-		const text = await response.text();
-		if (!response.ok) {
-			throw new WorkerClientError(
-				`durable host media upload returned ${response.status}: ${text.slice(0, 300)}`,
-				response.status,
-			);
-		}
-		return JSON.parse(text) as { ok: true; key: string; size: number };
 	}
 }

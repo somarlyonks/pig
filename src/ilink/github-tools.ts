@@ -63,6 +63,22 @@ export function createIlinkGitHubTools(bridge: IlinkGitHubBridge): Extension {
 		},
 	});
 
+	const dispatch = async (
+		capability: "pig.work" | "pig.review" | "pig.cancel",
+		dispatchParams: Record<string, unknown>,
+		api: { taskId: unknown; callId: string; now: () => number },
+	) => {
+		const result = await bridge.dispatch({
+			capability,
+			dispatchKey: dispatchKeyFor(Number(api.taskId), api.callId),
+			actor: bridge.actor,
+			params: dispatchParams,
+			notAfter: null,
+			receivedAt: api.now(),
+		});
+		return textResult(JSON.stringify(result), result.status >= 400);
+	};
+
 	const dispatchWorkTool = defineTool({
 		name: "github_dispatch_work",
 		description:
@@ -103,15 +119,7 @@ export function createIlinkGitHubTools(bridge: IlinkGitHubBridge): Extension {
 			if (typeof input.title === "string" && input.title.trim() !== "") {
 				dispatchParams.title = input.title.trim();
 			}
-			const result = await bridge.dispatch({
-				capability: "pig.work",
-				dispatchKey: dispatchKeyFor(Number(api.taskId), api.callId),
-				actor: bridge.actor,
-				params: dispatchParams,
-				notAfter: null,
-				receivedAt: api.now(),
-			});
-			return textResult(JSON.stringify(result), result.status >= 400);
+			return dispatch("pig.work", dispatchParams, api);
 		},
 	});
 
@@ -144,15 +152,7 @@ export function createIlinkGitHubTools(bridge: IlinkGitHubBridge): Extension {
 			if (typeof input.focus === "string" && input.focus.trim() !== "") {
 				dispatchParams.focus = input.focus.trim();
 			}
-			const result = await bridge.dispatch({
-				capability: "pig.review",
-				dispatchKey: dispatchKeyFor(Number(api.taskId), api.callId),
-				actor: bridge.actor,
-				params: dispatchParams,
-				notAfter: null,
-				receivedAt: api.now(),
-			});
-			return textResult(JSON.stringify(result), result.status >= 400);
+			return dispatch("pig.review", dispatchParams, api);
 		},
 	});
 
@@ -172,15 +172,7 @@ export function createIlinkGitHubTools(bridge: IlinkGitHubBridge): Extension {
 			const input = params as { repo?: unknown };
 			const repo = validRepo(input.repo);
 			if (!repo) return textResult("repo must be in owner/name form.", true);
-			const result = await bridge.dispatch({
-				capability: "pig.cancel",
-				dispatchKey: dispatchKeyFor(Number(api.taskId), api.callId),
-				actor: bridge.actor,
-				params: { repo },
-				notAfter: null,
-				receivedAt: api.now(),
-			});
-			return textResult(JSON.stringify(result), result.status >= 400);
+			return dispatch("pig.cancel", { repo }, api);
 		},
 	});
 

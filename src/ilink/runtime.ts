@@ -50,6 +50,7 @@ import type { IlinkSender, OutboxBridge } from "./sender.ts";
 import {
 	ILINK_TURN_TASK_NAME,
 	backoffForTurn,
+	buildIlinkTurnIndexEntry,
 	chatCommand,
 	combineBatchMessages,
 	createIlinkTurnTask,
@@ -238,21 +239,8 @@ function turnStatusFromRecord(record: TaskRecord<unknown, unknown, unknown>): Il
 }
 
 function toIlinkTurnSummary(entry: IlinkTurnIndexEntry): IlinkTurnSummary {
-	return {
-		id: entry.id,
-		peerId: entry.peerId,
-		messageId: entry.messageId,
-		messageCount: entry.messageCount,
-		text: entry.text,
-		status: entry.status,
-		attempt: entry.attempt,
-		chunks: entry.chunks,
-		delivered: entry.delivered,
-		error: entry.error,
-		...(entry.cacheMetrics ? { cacheMetrics: entry.cacheMetrics } : {}),
-		receivedAt: entry.receivedAt,
-		updatedAt: entry.updatedAt,
-	};
+	const { cacheMetrics, ...rest } = entry;
+	return cacheMetrics ? { ...rest, cacheMetrics } : rest;
 }
 
 function mediaUrl(baseUrl: string | null | undefined, key: string): string | null {
@@ -436,10 +424,21 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 
 			interface PlannedTurn {
 				peerId: string;
-				isCommand: boolean;
 				messages: IlinkTurnMessage[];
 				coalesceUntil: number | null;
 			}
+			const computeCoalesceUntil = (
+				messages: readonly IlinkTurnMessage[],
+				firstAt: number,
+				nowMs: number,
+			): number | null => {
+				const allMediaOnly = messages.every((item) => item.mediaOnly === true);
+				const startedMediaOnly = messages[0]?.mediaOnly === true;
+				const windowMs = allMediaOnly ? mediaCoalesceMs : coalesceMs;
+				if (windowMs <= 0) return null;
+				const capMs = allMediaOnly || startedMediaOnly ? maxMediaCoalesceMs : maxCoalesceMs;
+				return Math.min(firstAt + capMs, nowMs + windowMs);
+			};
 			const plannedTurns: PlannedTurn[] = [];
 			const openPlannedByPeer = new Map<string, PlannedTurn>();
 			const signalsToSend = new Map<number, number>();
@@ -506,13 +505,7 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 						canAppendToBatch(openPlanned.messages, entry, maxBatchMessages, maxBatchTextChars)
 					) {
 						openPlanned.messages.push(entry);
-						const allMediaOnly = openPlanned.messages.every((item) => item.mediaOnly === true);
-						const startedMediaOnly = openPlanned.messages[0]?.mediaOnly === true;
-						const windowMs = allMediaOnly ? mediaCoalesceMs : coalesceMs;
-						const capMs =
-							allMediaOnly || startedMediaOnly ? maxMediaCoalesceMs : maxCoalesceMs;
-						openPlanned.coalesceUntil =
-							windowMs > 0 ? Math.min(at + capMs, at + windowMs) : null;
+						openPlanned.coalesceUntil = computeCoalesceUntil(openPlanned.messages, at, at);
 						admitted += 1;
 						continue;
 					}
@@ -537,15 +530,10 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 							const nextMessages = [...existingMessages, entry];
 							const prevUntil = pendingTurn.coalesceUntil ?? null;
 							pendingTurn.messages = nextMessages;
-							const allMediaOnly = nextMessages.every((item) => item.mediaOnly === true);
-							const startedMediaOnly = existingMessages[0]?.mediaOnly === true;
-							const windowMs = allMediaOnly ? mediaCoalesceMs : coalesceMs;
-							const capMs =
-								allMediaOnly || startedMediaOnly ? maxMediaCoalesceMs : maxCoalesceMs;
-							if (windowMs > 0) {
-								const firstAt = pendingTurn.firstAdmittedAt ?? at;
+							const firstAt = pendingTurn.firstAdmittedAt ?? at;
+							const nextUntil = computeCoalesceUntil(nextMessages, firstAt, at);
+							if (nextUntil !== null) {
 								pendingTurn.firstAdmittedAt = firstAt;
-								const nextUntil = Math.min(firstAt + capMs, at + windowMs);
 								pendingTurn.coalesceUntil = nextUntil;
 								if (prevUntil !== null && nextUntil < prevUntil) {
 									queueSignal(pendingId, existingTask, pendingTurn.coalesceSeq);
@@ -564,21 +552,7 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 									text: combinedBatch.text.slice(0, 200),
 									updatedAt: at,
 								},
-								() => ({
-									id: turnDocKey(pendingId),
-									peerId: pendingInput.peerId,
-									messageId: pendingInput.messageId,
-									messageCount: nextMessages.length,
-									text: combinedBatch.text.slice(0, 200),
-									status: pendingTurn.status,
-									attempt: pendingTurn.attempt,
-									chunks: pendingTurn.chunks,
-									delivered: pendingTurn.delivered,
-									error: pendingTurn.error,
-									cacheMetrics: pendingTurn.cacheMetrics,
-									receivedAt: pendingInput.receivedAt,
-									updatedAt: at,
-								}),
+								() => buildIlinkTurnIndexEntry(pendingId, pendingInput, pendingTurn),
 							);
 							record.taskId = pendingId;
 							admitted += 1;
@@ -597,12 +571,10 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 					peer.pendingTaskId = null;
 				}
 
-				const initialWindowMs = mediaOnly ? mediaCoalesceMs : coalesceMs;
 				const planned: PlannedTurn = {
 					peerId: message.fromUserId,
-					isCommand,
 					messages: [entry],
-					coalesceUntil: !isCommand && initialWindowMs > 0 ? at + initialWindowMs : null,
+					coalesceUntil: isCommand ? null : computeCoalesceUntil([entry], at, at),
 				};
 				plannedTurns.push(planned);
 				if (!isCommand) {
@@ -658,24 +630,9 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 				turn.firstAdmittedAt = at;
 				turn.coalesceUntil = planned.coalesceUntil;
 				turn.updatedAt = at;
-				const combined = combineBatchMessages(planned.messages);
 				await upsertIlinkTurnIndex(
 					tx,
-					{
-						id: turnDocKey(taskId),
-						peerId: planned.peerId,
-						messageId: first.messageId,
-						messageCount: planned.messages.length,
-						text: combined.text.slice(0, 200),
-						status: "queued",
-						attempt: 1,
-						chunks: 0,
-						delivered: 0,
-						error: null,
-						cacheMetrics: null,
-						receivedAt: first.receivedAt,
-						updatedAt: at,
-					},
+					buildIlinkTurnIndexEntry(taskId, input, turn),
 					{ markInitialized: markTurnIndexInitialized },
 				);
 				markTurnIndexInitialized = false;
@@ -712,25 +669,14 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		const allowedUsers: IlinkAllowedUsers = Array.isArray(config.allowedUsers)
 			? [...config.allowedUsers]
 			: config.allowedUsers;
-		if (!account) {
-			return {
-				status: "unconfigured",
-				cursor: "",
-				transport,
-				mediaEnabled,
-				allowedUsers,
-				credentials: null,
-				...activity,
-			};
-		}
 		return {
-			status: account.status,
-			cursor: account.cursor,
+			status: account?.status ?? "unconfigured",
+			cursor: account?.cursor ?? "",
 			transport,
 			mediaEnabled,
 			allowedUsers,
 			credentials:
-				account.botToken && account.baseUrl
+				account?.botToken && account.baseUrl
 					? {
 							botToken: account.botToken,
 							baseUrl: account.baseUrl,
@@ -805,23 +751,14 @@ export async function createIlinkRuntime(options: IlinkRuntimeOptions): Promise<
 		for (const record of page.items) {
 			const input = record.input as IlinkTurnInput;
 			const doc = await opened.snapshot(IlinkTurnDoc, turnDocKey(record.id), BACKGROUND_CONTEXT);
-			const messages = resolveBatchMessages(input, doc);
-			const combined = combineBatchMessages(messages);
-			backfilled.push({
-				id: String(record.id),
-				peerId: input.peerId,
-				messageId: input.messageId,
-				messageCount: messages.length,
-				text: combined.text.slice(0, 200),
-				status: turnStatusFromRecord(record) ?? doc?.status ?? "queued",
-				attempt: doc?.attempt ?? 1,
-				chunks: doc?.chunks ?? 0,
-				delivered: doc?.delivered ?? 0,
-				error: doc?.error ?? null,
-				cacheMetrics: doc?.cacheMetrics ?? null,
-				receivedAt: input.receivedAt,
-				updatedAt: doc?.updatedAt ?? 0,
-			});
+			backfilled.push(
+				buildIlinkTurnIndexEntry(
+					record.id,
+					input,
+					doc,
+					turnStatusFromRecord(record) ?? undefined,
+				),
+			);
 		}
 		return opened.commit((tx) => backfillIlinkTurnIndex(tx, backfilled), BACKGROUND_CONTEXT);
 	}
