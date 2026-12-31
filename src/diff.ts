@@ -146,6 +146,7 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 		const lineLen = lineEnd - pos;
 		const firstChar = lineLen > 0 ? diff.charCodeAt(pos) : -1;
 
+		let handled = false;
 		if (inHunk && current) {
 			if (lineLen === 0 || firstChar === CHAR_SPACE) {
 				if (leftLine > 0) current.leftLines.add(leftLine);
@@ -154,16 +155,8 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 				rightLine += 1;
 				leftRemaining -= 1;
 				rightRemaining -= 1;
-				if (leftRemaining <= 0 && rightRemaining <= 0) {
-					inHunk = false;
-					leftRemaining = 0;
-					rightRemaining = 0;
-				}
-				if (newlineIndex === -1) break;
-				pos = newlineIndex + 1;
-				continue;
-			}
-			if (
+				handled = true;
+			} else if (
 				firstChar === CHAR_PLUS &&
 				!(
 					lineLen >= 4 &&
@@ -177,16 +170,8 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 				rightRemaining -= 1;
 				additions += 1;
 				current.additions = (current.additions ?? 0) + 1;
-				if (leftRemaining <= 0 && rightRemaining <= 0) {
-					inHunk = false;
-					leftRemaining = 0;
-					rightRemaining = 0;
-				}
-				if (newlineIndex === -1) break;
-				pos = newlineIndex + 1;
-				continue;
-			}
-			if (
+				handled = true;
+			} else if (
 				firstChar === CHAR_MINUS &&
 				!(
 					lineLen >= 4 &&
@@ -200,90 +185,87 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 				leftRemaining -= 1;
 				deletions += 1;
 				current.deletions = (current.deletions ?? 0) + 1;
-				if (leftRemaining <= 0 && rightRemaining <= 0) {
-					inHunk = false;
-					leftRemaining = 0;
-					rightRemaining = 0;
-				}
-				if (newlineIndex === -1) break;
-				pos = newlineIndex + 1;
-				continue;
+				handled = true;
+			} else if (
+				firstChar === CHAR_BACKSLASH &&
+				lineLen >= 12 &&
+				diff.startsWith("\\ No newline", pos)
+			) {
+				handled = true;
 			}
-			if (firstChar === CHAR_BACKSLASH && lineLen >= 12 && diff.startsWith("\\ No newline", pos)) {
-				if (leftRemaining <= 0 && rightRemaining <= 0) {
-					inHunk = false;
-					leftRemaining = 0;
-					rightRemaining = 0;
-				}
-				if (newlineIndex === -1) break;
-				pos = newlineIndex + 1;
-				continue;
+
+			if (handled && leftRemaining <= 0 && rightRemaining <= 0) {
+				inHunk = false;
+				leftRemaining = 0;
+				rightRemaining = 0;
 			}
 		}
 
-		if (firstChar === CHAR_LOWER_D && lineLen >= 11 && diff.startsWith("diff --git ", pos)) {
-			finishCurrent();
-			fallbackPath = pathFromDiffGitHeader(diff.slice(pos, lineEnd));
-		} else if (!inHunk && lineLen >= 14 && diff.startsWith("new file mode ", pos)) {
-			pendingStatus = "added";
-		} else if (!inHunk && lineLen >= 18 && diff.startsWith("deleted file mode ", pos)) {
-			pendingStatus = "removed";
-		} else if (!inHunk && lineLen >= 12 && diff.startsWith("rename from ", pos)) {
-			pendingStatus = "renamed";
-		} else if (!inHunk && lineLen >= 10 && diff.startsWith("rename to ", pos)) {
-			pendingStatus = "renamed";
-			fallbackPath = unquoteGitPath(diff.slice(pos + "rename to ".length, lineEnd));
-		} else if (!inHunk && lineLen >= 10 && diff.startsWith("copy from ", pos)) {
-			pendingStatus = "copied";
-		} else if (!inHunk && lineLen >= 8 && diff.startsWith("copy to ", pos)) {
-			pendingStatus = "copied";
-			fallbackPath = unquoteGitPath(diff.slice(pos + "copy to ".length, lineEnd));
-		} else if (firstChar === CHAR_MINUS && lineLen >= 4 && diff.startsWith("--- ", pos)) {
-			const line = diff.slice(pos, lineEnd);
-			const path = pathFromHeader(line, "--- ");
-			pendingOldPath = path;
-			if (path === null && pendingStatus === null) {
+		if (!handled) {
+			if (firstChar === CHAR_LOWER_D && lineLen >= 11 && diff.startsWith("diff --git ", pos)) {
+				finishCurrent();
+				fallbackPath = pathFromDiffGitHeader(diff.slice(pos, lineEnd));
+			} else if (!inHunk && lineLen >= 14 && diff.startsWith("new file mode ", pos)) {
 				pendingStatus = "added";
-			}
-			if (!line.includes("/dev/null")) {
-				inHunk = false;
-			}
-		} else if (firstChar === CHAR_PLUS && lineLen >= 4 && diff.startsWith("+++ ", pos)) {
-			const line = diff.slice(pos, lineEnd);
-			const newPath = pathFromHeader(line, "+++ ");
-			if (newPath === null && pendingStatus === null) {
+			} else if (!inHunk && lineLen >= 18 && diff.startsWith("deleted file mode ", pos)) {
 				pendingStatus = "removed";
-			}
-			const resolved = newPath ?? pendingOldPath ?? fallbackPath;
-			if (resolved) {
-				current = ensureFile(resolved, pendingStatus);
-				if (fallbackPath && fallbackPath !== resolved) {
-					files.delete(fallbackPath);
-					current.path = resolved;
+			} else if (!inHunk && lineLen >= 12 && diff.startsWith("rename from ", pos)) {
+				pendingStatus = "renamed";
+			} else if (!inHunk && lineLen >= 10 && diff.startsWith("rename to ", pos)) {
+				pendingStatus = "renamed";
+				fallbackPath = unquoteGitPath(diff.slice(pos + "rename to ".length, lineEnd));
+			} else if (!inHunk && lineLen >= 10 && diff.startsWith("copy from ", pos)) {
+				pendingStatus = "copied";
+			} else if (!inHunk && lineLen >= 8 && diff.startsWith("copy to ", pos)) {
+				pendingStatus = "copied";
+				fallbackPath = unquoteGitPath(diff.slice(pos + "copy to ".length, lineEnd));
+			} else if (firstChar === CHAR_MINUS && lineLen >= 4 && diff.startsWith("--- ", pos)) {
+				const line = diff.slice(pos, lineEnd);
+				const path = pathFromHeader(line, "--- ");
+				pendingOldPath = path;
+				if (path === null && pendingStatus === null) {
+					pendingStatus = "added";
 				}
-			}
-			pendingOldPath = null;
-			inHunk = false;
-		} else if (firstChar === CHAR_AT) {
-			const hunk = HUNK_HEADER.exec(diff.slice(pos, lineEnd));
-			if (hunk) {
-				const oldStart = Number(hunk[1] ?? 0);
-				const oldCount = hunk[2] === undefined ? 1 : Number(hunk[2]);
-				const newStart = Number(hunk[3] ?? 0);
-				const newCount = hunk[4] === undefined ? 1 : Number(hunk[4]);
-				leftLine = oldStart;
-				rightLine = newStart;
-				leftRemaining = oldCount;
-				rightRemaining = newCount;
-				inHunk = leftRemaining > 0 || rightRemaining > 0;
-				if (!current && fallbackPath) {
-					current = ensureFile(fallbackPath, pendingStatus);
+				if (!line.includes("/dev/null")) {
+					inHunk = false;
+				}
+			} else if (firstChar === CHAR_PLUS && lineLen >= 4 && diff.startsWith("+++ ", pos)) {
+				const line = diff.slice(pos, lineEnd);
+				const newPath = pathFromHeader(line, "+++ ");
+				if (newPath === null && pendingStatus === null) {
+					pendingStatus = "removed";
+				}
+				const resolved = newPath ?? pendingOldPath ?? fallbackPath;
+				if (resolved) {
+					current = ensureFile(resolved, pendingStatus);
+					if (fallbackPath && fallbackPath !== resolved) {
+						files.delete(fallbackPath);
+						current.path = resolved;
+					}
+				}
+				pendingOldPath = null;
+				inHunk = false;
+			} else if (firstChar === CHAR_AT) {
+				const hunk = HUNK_HEADER.exec(diff.slice(pos, lineEnd));
+				if (hunk) {
+					const oldStart = Number(hunk[1] ?? 0);
+					const oldCount = hunk[2] === undefined ? 1 : Number(hunk[2]);
+					const newStart = Number(hunk[3] ?? 0);
+					const newCount = hunk[4] === undefined ? 1 : Number(hunk[4]);
+					leftLine = oldStart;
+					rightLine = newStart;
+					leftRemaining = oldCount;
+					rightRemaining = newCount;
+					inHunk = leftRemaining > 0 || rightRemaining > 0;
+					if (!current && fallbackPath) {
+						current = ensureFile(fallbackPath, pendingStatus);
+					}
+				} else if (inHunk && current) {
+					inHunk = false;
 				}
 			} else if (inHunk && current) {
 				inHunk = false;
 			}
-		} else if (inHunk && current) {
-			inHunk = false;
 		}
 
 		if (newlineIndex === -1) break;
@@ -337,7 +319,7 @@ export function truncateDiff(
 	diff: string,
 	maxBytes: number,
 ): { text: string; truncated: boolean } {
-	if (maxBytes <= 0) {
+	if (!(maxBytes > 0)) {
 		return { text: "", truncated: maxBytes < 0 || diff.length > 0 };
 	}
 	if (diff.length * 3 <= maxBytes) {

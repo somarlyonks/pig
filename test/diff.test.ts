@@ -249,11 +249,14 @@ test("handles \\ No newline markers, empty context lines, and early hunk exit", 
 	assert.equal(isValidReviewLocation(index, "early.txt", 2, "RIGHT"), false);
 });
 
-test("truncates multi-byte UTF-8 safely without splitting characters and handles maxBytes <= 0", () => {
+test("truncates multi-byte UTF-8 safely without splitting characters and handles non-positive or NaN maxBytes", () => {
 	assert.deepEqual(truncateDiff("", 0), { text: "", truncated: false });
 	assert.deepEqual(truncateDiff("abc", 0), { text: "", truncated: true });
 	assert.deepEqual(truncateDiff("abc", -10), { text: "", truncated: true });
 	assert.deepEqual(truncateDiff("", -1), { text: "", truncated: true });
+	assert.deepEqual(truncateDiff("abc", Number.NaN), { text: "", truncated: true });
+	assert.deepEqual(truncateDiff("", Number.NaN), { text: "", truncated: false });
+	assert.deepEqual(truncateDiff("abc", Number.POSITIVE_INFINITY), { text: "abc", truncated: false });
 
 	// 4-byte emoji (😀) and 3-byte CJK (漢) without newlines
 	const emojiDiff = "abc😀def";
