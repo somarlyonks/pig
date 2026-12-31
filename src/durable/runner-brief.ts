@@ -3,6 +3,7 @@ import type { ReviewResult, WorkResult } from "../agent/contract.ts";
 import type { DiffFile, DiffIndex } from "../diff.ts";
 import type { PromptCacheMetrics } from "./prompt-cache.ts";
 import type { WorkTarget } from "../jobs/types.ts";
+import { errorMessage } from "../error-text.ts";
 
 /**
  * Serializable model metadata passed inside a runner brief so the runner can
@@ -311,4 +312,78 @@ export function cancelledBriefResult(brief: RunnerBriefRequest): RunnerBriefResu
 		status: "aborted",
 		error: "The work brief was cancelled.",
 	};
+}
+
+export function incompleteBriefResult<T extends ReviewBriefResult | WorkBriefResult>(
+	base: T,
+	run: {
+		status: "done" | "failed" | "timeout" | "aborted";
+		reason?: string | undefined;
+		error: string | null;
+		retryable: boolean;
+		finalText: string;
+		cacheMetrics?: PromptCacheMetrics | undefined;
+	},
+): T {
+	return {
+		...base,
+		status: run.status,
+		...(run.reason ? { reason: run.reason } : {}),
+		error: run.error,
+		retryable: run.retryable,
+		finalText: run.finalText,
+		...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
+	};
+}
+
+export function caughtBriefResult<T extends ReviewBriefResult | WorkBriefResult>(
+	base: T,
+	params: {
+		aborted: boolean;
+		abortedMessage: string;
+		error: unknown;
+		retryable: boolean;
+	},
+): T {
+	if (params.aborted) {
+		return {
+			...base,
+			status: "aborted",
+			error: params.abortedMessage,
+		};
+	}
+	return {
+		...base,
+		status: "failed",
+		error: errorMessage(params.error),
+		retryable: params.retryable,
+	};
+}
+
+export function formatReviewContextJson(pr: {
+	prNumber: number;
+	title: string;
+	body: string;
+	author: string;
+	baseRef: string;
+	baseSha: string;
+	headRef: string;
+	headSha: string;
+	changedFiles: ReviewBriefChangedFile[];
+}): string {
+	return JSON.stringify(
+		{
+			number: pr.prNumber,
+			title: pr.title,
+			body: pr.body.slice(0, 20_000),
+			author: pr.author,
+			base: pr.baseRef,
+			baseSha: pr.baseSha,
+			head: pr.headRef,
+			headSha: pr.headSha,
+			changedFiles: pr.changedFiles,
+		},
+		null,
+		2,
+	);
 }

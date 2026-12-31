@@ -20,6 +20,9 @@ import { isCheckoutPathError } from "./repo-workspace.ts";
 import type { JobWorkspace } from "./workspace.ts";
 import { runDurableAgent } from "./agent.ts";
 import {
+	caughtBriefResult,
+	formatReviewContextJson,
+	incompleteBriefResult,
 	reviewBriefResult,
 	serializeBriefModel,
 	type ReviewBriefRequest,
@@ -122,21 +125,7 @@ export class LocalBriefRunner implements BriefRunner {
 			await this.workspace.writeFile(".pig/context/pr.diff", diffForPrompt.text + diffNote);
 			await this.workspace.writeFile(
 				".pig/context/pr.json",
-				JSON.stringify(
-					{
-						number: input.prNumber,
-						title: input.title,
-						body: input.body.slice(0, 20_000),
-						author: input.author,
-						base: input.baseRef,
-						baseSha: input.baseSha,
-						head: input.headRef,
-						headSha: input.headSha,
-						changedFiles,
-					},
-					null,
-					2,
-				),
+				formatReviewContextJson({ ...input, changedFiles }),
 			);
 		} catch (error) {
 			if (isCheckoutPathError(error)) {
@@ -159,15 +148,7 @@ export class LocalBriefRunner implements BriefRunner {
 		try {
 			const run = await this.#run(brief, "review", prepared.repoDir, signal);
 			if (run.status !== "done") {
-				return {
-					...reviewBriefResult(brief.briefId),
-					status: run.status,
-					...(run.reason ? { reason: run.reason } : {}),
-					error: run.error,
-					retryable: run.retryable,
-					finalText: run.finalText,
-					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
-				};
+				return incompleteBriefResult(reviewBriefResult(brief.briefId), run);
 			}
 			const review: ReviewResult | null =
 				parseReviewContent(await this.workspace.readTextFile(".pig/review.json")) ??
@@ -179,19 +160,12 @@ export class LocalBriefRunner implements BriefRunner {
 				...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 			};
 		} catch (error) {
-			if (signal.aborted) {
-				return {
-					...reviewBriefResult(brief.briefId),
-					status: "aborted",
-					error: "The review brief was cancelled.",
-				};
-			}
-			return {
-				...reviewBriefResult(brief.briefId),
-				status: "failed",
-				error: errorMessage(error),
+			return caughtBriefResult(reviewBriefResult(brief.briefId), {
+				aborted: signal.aborted,
+				abortedMessage: "The review brief was cancelled.",
+				error,
 				retryable: !isCheckoutPathError(error),
-			};
+			});
 		}
 	}
 
@@ -215,15 +189,7 @@ export class LocalBriefRunner implements BriefRunner {
 			baseSha = checkout.baseSha;
 			const run = await this.#run(brief, "work", checkout.repoDir, signal);
 			if (run.status !== "done") {
-				return {
-					...workBriefResult(brief.briefId, baseSha),
-					status: run.status,
-					...(run.reason ? { reason: run.reason } : {}),
-					error: run.error,
-					retryable: run.retryable,
-					finalText: run.finalText,
-					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
-				};
+				return incompleteBriefResult(workBriefResult(brief.briefId, baseSha), run);
 			}
 
 			// Awaited so a rejection reaches the catch below instead of escaping it.
@@ -235,19 +201,12 @@ export class LocalBriefRunner implements BriefRunner {
 				...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 			});
 		} catch (error) {
-			if (signal.aborted) {
-				return {
-					...workBriefResult(brief.briefId, baseSha),
-					status: "aborted",
-					error: "The work brief was cancelled.",
-				};
-			}
-			return {
-				...workBriefResult(brief.briefId, baseSha),
-				status: "failed",
-				error: errorMessage(error),
+			return caughtBriefResult(workBriefResult(brief.briefId, baseSha), {
+				aborted: signal.aborted,
+				abortedMessage: "The work brief was cancelled.",
+				error,
 				retryable: true,
-			};
+			});
 		}
 	}
 

@@ -54,7 +54,7 @@ const findSchema = {
 	additionalProperties: false,
 } as const;
 
-function textResult(text: string, isError = false) {
+export function textResult(text: string, isError = false) {
 	return {
 		output: [{ type: "text" as const, text }],
 		...(isError ? { isError: true } : {}),
@@ -99,6 +99,11 @@ const SINGLE_PATH_ENV_METHODS = new Set<PropertyKey>([
 const RESOLVING_PATH_ENV_METHODS = new Set<PropertyKey>(["absolutePath", "canonicalPath"]);
 
 function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv {
+	const denyIfOutside = async (candidate: unknown, fallback?: unknown) =>
+		typeof candidate === "string" && (await isPathInsideCheckout(cwd, candidate))
+			? null
+			: err(checkoutDeniedError(String(candidate ?? fallback ?? "")));
+
 	return new Proxy(env, {
 		get(target, property) {
 			const value: unknown = Reflect.get(target, property, target);
@@ -108,46 +113,31 @@ function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv 
 			const bound = value.bind(target) as (...args: unknown[]) => Promise<unknown>;
 
 			if (SINGLE_PATH_ENV_METHODS.has(property)) {
-				return async (targetPath: unknown, ...rest: unknown[]) => {
-					if (typeof targetPath !== "string" || !(await isPathInsideCheckout(cwd, targetPath))) {
-						return err(checkoutDeniedError(String(targetPath ?? "")));
-					}
-					return bound(targetPath, ...rest);
-				};
+				return async (targetPath: unknown, ...rest: unknown[]) =>
+					(await denyIfOutside(targetPath)) ?? bound(targetPath, ...rest);
 			}
 
 			if (RESOLVING_PATH_ENV_METHODS.has(property)) {
 				return async (targetPath: unknown, ...rest: unknown[]) => {
-					if (typeof targetPath !== "string" || !(await isPathInsideCheckout(cwd, targetPath))) {
-						return err(checkoutDeniedError(String(targetPath ?? "")));
-					}
+					const denied = await denyIfOutside(targetPath);
+					if (denied) return denied;
 					const result = (await bound(targetPath, ...rest)) as {
 						ok: boolean;
 						value?: unknown;
 					};
-					if (
-						result.ok &&
-						(typeof result.value !== "string" || !(await isPathInsideCheckout(cwd, result.value)))
-					) {
-						return err(checkoutDeniedError(String(result.value ?? targetPath)));
+					if (result.ok) {
+						const resolvedDenied = await denyIfOutside(result.value, targetPath);
+						if (resolvedDenied) return resolvedDenied;
 					}
 					return result;
 				};
 			}
 
 			if (property === "renameFile") {
-				return async (sourcePath: unknown, destinationPath: unknown, ...rest: unknown[]) => {
-					if (typeof sourcePath !== "string" || !(await isPathInsideCheckout(cwd, sourcePath))) {
-						return err(checkoutDeniedError(String(sourcePath ?? "")));
-					}
-					if (
-						typeof destinationPath !== "string" ||
-						!(await isPathInsideCheckout(cwd, destinationPath))
-					) {
-						return err(checkoutDeniedError(String(destinationPath ?? "")));
-					}
-					return bound(sourcePath, destinationPath, ...rest);
-				};
+				return async (sourcePath: unknown, destinationPath: unknown, ...rest: unknown[]) =>
+					(await denyIfOutside(sourcePath)) ??
+					(await denyIfOutside(destinationPath)) ??
+					bound(sourcePath, destinationPath, ...rest);
 			}
 
 			if (property === "watch") {
@@ -156,10 +146,8 @@ function createCheckoutBoundedEnv(env: ExecutionEnv, cwd: string): ExecutionEnv 
 						return err(checkoutDeniedError(""));
 					}
 					for (const item of targets as readonly WatchTarget[]) {
-						const targetPath = item?.path;
-						if (typeof targetPath !== "string" || !(await isPathInsideCheckout(cwd, targetPath))) {
-							return err(checkoutDeniedError(String(targetPath ?? "")));
-						}
+						const denied = await denyIfOutside(item?.path);
+						if (denied) return denied;
 					}
 					return bound(targets, ...rest);
 				};
@@ -369,18 +357,7 @@ export function normalizeToolPath(path: string): string {
 }
 
 export function isAllowedReviewWritePath(path: string): boolean {
-	if (path.includes("\\") || path.includes("\0")) {
-		return false;
-	}
-	const normalized = normalizeToolPath(path);
-	if (normalized === "" || normalized.startsWith("/")) {
-		return false;
-	}
-	const segments = normalized.split("/");
-	if (segments.some((segment) => segment === ".." || segment === "" || segment === ".")) {
-		return false;
-	}
-	return normalized === ".pig/review.json";
+	return path === ".pig/review.json" || path === "./.pig/review.json";
 }
 
 export const reviewWriteGuard = hook(ToolTask, {

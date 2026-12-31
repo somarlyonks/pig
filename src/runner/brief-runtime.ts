@@ -51,6 +51,9 @@ import { wrapModelsWithCacheRetention } from "../durable/prompt-cache.ts";
 import {
 	RUNNER_MODEL_PROXY_PREFIX,
 	cancelledBriefResult,
+	caughtBriefResult,
+	formatReviewContextJson,
+	incompleteBriefResult,
 	reviewBriefResult,
 	serializeDiffIndex,
 	workBriefResult,
@@ -67,9 +70,11 @@ import {
 	createGrepTool,
 	createWorkTools,
 	reviewWriteGuard,
+	textResult,
 	wrapCheckoutBoundedTool,
 } from "../durable/tools.ts";
 export { isPathInsideCheckout } from "../checkout-path.ts";
+export { readCheckoutTextFile as readOptionalText } from "../durable/repo-workspace.ts";
 import {
 	checkoutFromMirror,
 	DiffTooLargeError,
@@ -202,25 +207,15 @@ function createSubmitReviewTool(
 		execute: async (args, api) => {
 			const parsed = parseReviewRecord(asRecord(args));
 			if (!parsed) {
-				return {
-					output: [
-						{
-							type: "text" as const,
-							text: "Invalid review payload: provide summary (string), verdict (approve|comment|request_changes), and findings array with path, line (>0), side (LEFT|RIGHT), severity (blocker|issue|nit), and body.",
-						},
-					],
-					isError: true,
-				};
+				return textResult(
+					"Invalid review payload: provide summary (string), verdict (approve|comment|request_changes), and findings array with path, line (>0), side (LEFT|RIGHT), severity (blocker|issue|nit), and body.",
+					true,
+				);
 			}
 			await recordSubmission(api.conversationId, parsed);
-			return {
-				output: [
-					{
-						type: "text" as const,
-						text: `Review submitted (${parsed.verdict}, ${parsed.findings.length} finding${parsed.findings.length === 1 ? "" : "s"}). You may now finish with a brief confirmation.`,
-					},
-				],
-			};
+			return textResult(
+				`Review submitted (${parsed.verdict}, ${parsed.findings.length} finding${parsed.findings.length === 1 ? "" : "s"}). You may now finish with a brief confirmation.`,
+			);
 		},
 	});
 }
@@ -239,10 +234,7 @@ function createSandboxBashTool(
 		execute: async (args, api) => {
 			const entry = lookupSandbox(api.conversationId);
 			if (!entry) {
-				return {
-					output: [{ type: "text" as const, text: "No active sandbox is attached to this brief." }],
-					isError: true,
-				};
+				return textResult("No active sandbox is attached to this brief.", true);
 			}
 			const { command, timeout } = args as { command: string; timeout?: number };
 			const timeoutMs =
@@ -261,20 +253,11 @@ function createSandboxBashTool(
 						? `${result.output || "(no output)"}${suffix}`
 						: `${result.output}${suffix}\n[exit code ${result.exitCode}]`;
 				return {
-					output: [{ type: "text" as const, text: body }],
-					...(result.exitCode === 0 ? {} : { isError: true }),
+					...textResult(body, result.exitCode !== 0),
 					details: { exitCode: result.exitCode, truncated: result.truncated },
 				};
 			} catch (error) {
-				return {
-					output: [
-						{
-							type: "text" as const,
-							text: errorMessage(error),
-						},
-					],
-					isError: true,
-				};
+				return textResult(errorMessage(error), true);
 			}
 		},
 	});
@@ -329,10 +312,7 @@ function createGitDiffTool(): ReturnType<typeof defineTool> {
 			};
 			const gitDoc = await api.snapshot(RunnerReviewGitDoc, api.conversationId, context);
 			if (!gitDoc?.mirrorDir || !gitDoc.baseSha || !gitDoc.headSha) {
-				return {
-					output: [{ type: "text" as const, text: "No review git context is available." }],
-					isError: true,
-				};
+				return textResult("No review git context is available.", true);
 			}
 			try {
 				const result = await diffScoped({
@@ -347,24 +327,16 @@ function createGitDiffTool(): ReturnType<typeof defineTool> {
 					...(input.limit !== undefined ? { limit: input.limit } : {}),
 				});
 				if (!result.output) {
-					return { output: [{ type: "text" as const, text: "(no diff)" }] };
+					return textResult("(no diff)");
 				}
 				const footer = result.truncated
 					? result.totalLines !== undefined
 						? `\n…(truncated; showing ${result.returnedLines} of ${result.totalLines} lines. Pass offset/limit or a narrower path.)`
 						: `\n…(truncated; showing ${result.returnedLines} lines. Pass offset/limit or a narrower path.)`
 					: "";
-				return { output: [{ type: "text" as const, text: `${result.output}${footer}` }] };
+				return textResult(`${result.output}${footer}`);
 			} catch (error) {
-				return {
-					output: [
-						{
-							type: "text" as const,
-							text: errorMessage(error),
-						},
-					],
-					isError: true,
-				};
+				return textResult(errorMessage(error), true);
 			}
 		},
 	});
@@ -520,43 +492,35 @@ function ensureProxiedProvider(
 	const baseUrl = `${pigUrl.replace(/\/+$/, "")}${RUNNER_MODEL_PROXY_PREFIX}${encodeURIComponent(spec.provider)}`;
 	const existing = models.getProvider(spec.provider);
 	const proxiedModel = modelFromSpec(spec, baseUrl);
-
-	if (existing && spec.provider !== "gateway") {
-		const existingModels = existing.getModels().filter((item) => item.id !== spec.id);
-		const remappedExisting = existingModels.map((item) => ({ ...item, baseUrl }));
-		const wrapped: Provider<Api> = {
-			...existing,
-			baseUrl,
-			auth: { apiKey: literalProxyAuth(runnerToken) },
-			getModels: () => [proxiedModel, ...remappedExisting],
-		};
-		models.setProvider(wrapped);
-		return;
-	}
-
-	const currentModels = existing
+	const remappedExisting = existing
 		? existing
 				.getModels()
 				.filter((item) => item.id !== spec.id)
 				.map((item) => ({ ...item, baseUrl }))
 		: [];
+	const allModels = [proxiedModel, ...remappedExisting];
+
+	if (existing && spec.provider !== "gateway") {
+		const wrapped: Provider<Api> = {
+			...existing,
+			baseUrl,
+			auth: { apiKey: literalProxyAuth(runnerToken) },
+			getModels: () => allModels,
+		};
+		models.setProvider(wrapped);
+		return;
+	}
+
 	models.setProvider(
 		createProvider({
 			id: spec.provider,
 			name: `Worker proxy (${spec.provider})`,
 			baseUrl,
 			auth: { apiKey: literalProxyAuth(runnerToken) },
-			models: [proxiedModel, ...currentModels],
+			models: allModels,
 			api: openAICompletionsApi(),
 		}),
 	);
-}
-
-export async function readOptionalText(
-	repoDir: string,
-	relativePath: string,
-): Promise<string | null> {
-	return readCheckoutTextFile(repoDir, relativePath);
 }
 
 export type ReviewSetupResult =
@@ -635,8 +599,11 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 		},
 	);
 
-	const diffOutcome = await settledDiff;
-	if (diffOutcome.status === "diff_too_large") {
+	const abortCheckoutAndReturn = async (
+		status: "empty_diff" | "diff_too_large",
+	): Promise<ReviewSetupResult> => {
+		internalAbort = true;
+		setupController.abort();
 		await settledCheckout;
 		if (signal.aborted) {
 			return { status: "aborted" };
@@ -644,7 +611,12 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 		if (hasFirstError) {
 			throw firstError;
 		}
-		return { status: "diff_too_large" };
+		return { status };
+	};
+
+	const diffOutcome = await settledDiff;
+	if (diffOutcome.status === "diff_too_large") {
+		return abortCheckoutAndReturn("diff_too_large");
 	}
 	if (diffOutcome.status === "rejected") {
 		await settledCheckout;
@@ -653,29 +625,11 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 
 	const diffText = diffOutcome.value;
 	if (!diffText.trim()) {
-		internalAbort = true;
-		setupController.abort();
-		await settledCheckout;
-		if (signal.aborted) {
-			return { status: "aborted" };
-		}
-		if (hasFirstError) {
-			throw firstError;
-		}
-		return { status: "empty_diff" };
+		return abortCheckoutAndReturn("empty_diff");
 	}
 
 	if (Buffer.byteLength(diffText, "utf8") > maxDiffBytes) {
-		internalAbort = true;
-		setupController.abort();
-		await settledCheckout;
-		if (signal.aborted) {
-			return { status: "aborted" };
-		}
-		if (hasFirstError) {
-			throw firstError;
-		}
-		return { status: "diff_too_large" };
+		return abortCheckoutAndReturn("diff_too_large");
 	}
 
 	const checkoutOutcome = await settledCheckout;
@@ -711,18 +665,28 @@ export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<R
 	return { status: "ready", diffIndex, sandbox };
 }
 
-async function writeRepoContextFile(
-	repoDir: string,
-	relativePath: string,
-	content: string,
-): Promise<void> {
-	await writeCheckoutFile(repoDir, relativePath, content);
-}
-
 interface ActiveBriefControl {
 	controller: AbortController;
 	conversation: Conversation | null;
 	sandbox: BriefSandbox | null;
+}
+
+async function closeControlSandbox(control: ActiveBriefControl): Promise<void> {
+	if (!control.sandbox) return;
+	await control.sandbox.close().catch(() => undefined);
+	control.sandbox = null;
+}
+
+async function teardownControlHandles(
+	conversation: Conversation | null,
+	sandbox: BriefSandbox | null,
+): Promise<void> {
+	if (conversation) {
+		await conversation.abort(BACKGROUND_CONTEXT).catch(() => undefined);
+	}
+	if (sandbox) {
+		await sandbox.close().catch(() => undefined);
+	}
 }
 
 function resolveMaxConcurrentBriefs(explicit: number | undefined): number {
@@ -960,12 +924,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		const control = this.controls.get(briefId);
 		if (!control) return { cancelled: false };
 		control.controller.abort(new Error("Brief cancelled by PiG."));
-		if (control.conversation) {
-			await control.conversation.abort(BACKGROUND_CONTEXT).catch(() => undefined);
-		}
-		if (control.sandbox) {
-			await control.sandbox.close().catch(() => undefined);
-		}
+		await teardownControlHandles(control.conversation, control.sandbox);
 		return { cancelled: true };
 	}
 
@@ -979,14 +938,9 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			controller.abort(new Error("Runner shutting down."));
 		}
 		await Promise.allSettled(
-			activeControls.map(async ({ conversation, sandbox }) => {
-				if (conversation) {
-					await conversation.abort(BACKGROUND_CONTEXT).catch(() => undefined);
-				}
-				if (sandbox) {
-					await sandbox.close().catch(() => undefined);
-				}
-			}),
+			activeControls.map(({ conversation, sandbox }) =>
+				teardownControlHandles(conversation, sandbox),
+			),
 		);
 		if (this.inFlight.size > 0) {
 			const pending = Promise.allSettled([...this.inFlight.values()]);
@@ -1185,7 +1139,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					(await this.readSubmittedReview(conversation.id)) ??
 					(params.sandbox
 						? null
-						: parseReviewContent(await readOptionalText(params.cwd, ".pig/review.json")));
+						: parseReviewContent(await readCheckoutTextFile(params.cwd, ".pig/review.json")));
 				if (existingReview) {
 					const page = await readConversationText(conversation, BACKGROUND_CONTEXT);
 					return {
@@ -1363,24 +1317,10 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					if (setupSignal.aborted) {
 						return;
 					}
-					await writeRepoContextFile(
+					await writeCheckoutFile(
 						repoDir,
 						".pig/context/pr.json",
-						JSON.stringify(
-							{
-								number: brief.prNumber,
-								title: brief.title,
-								body: brief.body.slice(0, 20_000),
-								author: brief.author,
-								base: brief.baseRef,
-								baseSha: brief.baseSha,
-								head: brief.headRef,
-								headSha: brief.headSha,
-								changedFiles: brief.changedFiles,
-							},
-							null,
-							2,
-						),
+						formatReviewContextJson(brief),
 					);
 				},
 				startSandbox: sandboxProvider
@@ -1457,22 +1397,14 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 			});
 
 			if (run.status !== "done") {
-				return {
-					...reviewBriefResult(brief.briefId),
-					status: run.status,
-					...(run.reason ? { reason: run.reason } : {}),
-					error: run.error,
-					retryable: run.retryable,
-					finalText: run.finalText,
-					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
-				};
+				return incompleteBriefResult(reviewBriefResult(brief.briefId), run);
 			}
 
 			const review =
 				run.submittedReview ??
 				(sandbox
 					? null
-					: parseReviewContent(await readOptionalText(repoDir, ".pig/review.json"))) ??
+					: parseReviewContent(await readCheckoutTextFile(repoDir, ".pig/review.json"))) ??
 				parseReviewRecord(extractJsonObject(run.finalText));
 
 			const diffIndexFormat = brief.diffIndexFormat === "ranges" ? "ranges" : "flat";
@@ -1484,24 +1416,14 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 			};
 		} catch (error) {
-			if (control.controller.signal.aborted) {
-				return {
-					...reviewBriefResult(brief.briefId),
-					status: "aborted",
-					error: "The review brief was cancelled.",
-				};
-			}
-			return {
-				...reviewBriefResult(brief.briefId),
-				status: "failed",
-				error: errorMessage(error),
+			return caughtBriefResult(reviewBriefResult(brief.briefId), {
+				aborted: control.controller.signal.aborted,
+				abortedMessage: "The review brief was cancelled.",
+				error,
 				retryable: !isCheckoutPathError(error),
-			};
+			});
 		} finally {
-			if (control.sandbox) {
-				await control.sandbox.close().catch(() => undefined);
-				control.sandbox = null;
-			}
+			await closeControlSandbox(control);
 			try {
 				await rm(briefDir, { recursive: true, force: true });
 			} catch {
@@ -1579,21 +1501,10 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				sandbox,
 			});
 
-			if (control.sandbox) {
-				await control.sandbox.close().catch(() => undefined);
-				control.sandbox = null;
-			}
+			await closeControlSandbox(control);
 
 			if (run.status !== "done") {
-				return {
-					...workBriefResult(brief.briefId, baseSha),
-					status: run.status,
-					...(run.reason ? { reason: run.reason } : {}),
-					error: run.error,
-					retryable: run.retryable,
-					finalText: run.finalText,
-					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
-				};
+				return incompleteBriefResult(workBriefResult(brief.briefId, baseSha), run);
 			}
 
 			// Awaited: the finally block below deletes this brief's checkout.
@@ -1611,24 +1522,14 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 				...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 			});
 		} catch (error) {
-			if (control.controller.signal.aborted) {
-				return {
-					...workBriefResult(brief.briefId, baseSha),
-					status: "aborted",
-					error: "The work brief was cancelled.",
-				};
-			}
-			return {
-				...workBriefResult(brief.briefId, baseSha),
-				status: "failed",
-				error: errorMessage(error),
+			return caughtBriefResult(workBriefResult(brief.briefId, baseSha), {
+				aborted: control.controller.signal.aborted,
+				abortedMessage: "The work brief was cancelled.",
+				error,
 				retryable: true,
-			};
+			});
 		} finally {
-			if (control.sandbox) {
-				await control.sandbox.close().catch(() => undefined);
-				control.sandbox = null;
-			}
+			await closeControlSandbox(control);
 			try {
 				await rm(briefDir, { recursive: true, force: true });
 			} catch {
