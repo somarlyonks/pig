@@ -26,7 +26,7 @@ export type BoundedBodyResult =
 
 const CONTENT_LENGTH_PATTERN = /^\d+$/;
 
-function parseContentLength(header: string | null): number | null {
+export function parseContentLength(header: string | null): number | null {
 	if (!header) return null;
 	const trimmed = header.trim();
 	if (!CONTENT_LENGTH_PATTERN.test(trimmed)) return null;

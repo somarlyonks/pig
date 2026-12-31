@@ -1,4 +1,4 @@
-import { readBoundedRequestBody } from "../bounded-body.ts";
+import { parseContentLength, readBoundedRequestBody } from "../bounded-body.ts";
 import { parseModelGateway } from "../durable/model-gateway.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
 import { requireRunnerBearer } from "../http-api.ts";
@@ -8,6 +8,59 @@ import {
 } from "./providers.ts";
 
 const MAX_MODEL_PROXY_BODY_BYTES = 20 * 1024 * 1024;
+
+type FixedLengthStreamConstructor = new (
+	expectedLength: number,
+) => TransformStream<Uint8Array, Uint8Array>;
+
+function getFixedLengthStreamConstructor(): FixedLengthStreamConstructor | undefined {
+	const candidate = (globalThis as { FixedLengthStream?: unknown }).FixedLengthStream;
+	return typeof candidate === "function"
+		? (candidate as FixedLengthStreamConstructor)
+		: undefined;
+}
+
+/**
+ * Enforces an exact byte count on a streaming request body. Uses Cloudflare's
+ * native `FixedLengthStream` when available so Workers emit `Content-Length`
+ * without chunked transfer encoding; falls back to a Web `TransformStream` on
+ * Node.js runtimes.
+ */
+function createExactLengthStream(
+	source: ReadableStream<Uint8Array>,
+	expectedLength: number,
+): ReadableStream<Uint8Array> {
+	const FixedLengthStreamCtor = getFixedLengthStreamConstructor();
+	if (FixedLengthStreamCtor) {
+		return source.pipeThrough(new FixedLengthStreamCtor(expectedLength));
+	}
+	let transferred = 0;
+	const limiter = new TransformStream<Uint8Array, Uint8Array>({
+		transform(chunk, controller) {
+			if (chunk.byteLength === 0) return;
+			transferred += chunk.byteLength;
+			if (transferred > expectedLength) {
+				controller.error(
+					new TypeError(
+						`Request body exceeded declared Content-Length (${expectedLength} bytes)`,
+					),
+				);
+				return;
+			}
+			controller.enqueue(chunk);
+		},
+		flush(controller) {
+			if (transferred !== expectedLength) {
+				controller.error(
+					new TypeError(
+						`Request body truncated before declared Content-Length (${transferred} of ${expectedLength} bytes)`,
+					),
+				);
+			}
+		},
+	});
+	return source.pipeThrough(limiter);
+}
 
 export interface ModelProxyEnv extends Partial<Record<CloudflareProviderEnvKey, string | undefined>> {
 	PIG_RUNNER_TOKEN?: string | undefined;
@@ -148,20 +201,41 @@ export async function handleRunnerModelProxy(
 			: subpath;
 	const upstreamUrl = `${target.baseUrl}/${normalizedSubpath}${url.search}`;
 	const headers = buildForwardHeaders(request, target);
-	const hasBody = request.method !== "GET" && request.method !== "HEAD" && request.body !== null;
-	let bodyBuffer: ArrayBuffer | undefined;
-	if (hasBody) {
-		const bodyResult = await readBoundedRequestBody(request, MAX_MODEL_PROXY_BODY_BYTES);
-		if (!bodyResult.ok) {
-			return Response.json({ error: "payload too large" }, { status: 413 });
-		}
-		bodyBuffer = bodyResult.buffer;
-		headers.set("content-length", String(bodyBuffer.byteLength));
+	const declaredLength = parseContentLength(request.headers.get("content-length"));
+	if (declaredLength !== null && declaredLength > MAX_MODEL_PROXY_BODY_BYTES) {
+		await request.body?.cancel().catch(() => {});
+		return Response.json({ error: "payload too large" }, { status: 413 });
 	}
-	const init: RequestInit = {
+
+	const canHaveBody = request.method !== "GET" && request.method !== "HEAD";
+	let body: RequestInit["body"] | undefined;
+	let isStreamingBody = false;
+
+	if (canHaveBody && request.body !== null) {
+		if (declaredLength === 0) {
+			await request.body.cancel().catch(() => {});
+			headers.set("content-length", "0");
+		} else if (declaredLength !== null) {
+			headers.set("content-length", String(declaredLength));
+			body = createExactLengthStream(request.body, declaredLength);
+			isStreamingBody = true;
+		} else {
+			const bodyResult = await readBoundedRequestBody(request, MAX_MODEL_PROXY_BODY_BYTES);
+			if (!bodyResult.ok) {
+				return Response.json({ error: "payload too large" }, { status: 413 });
+			}
+			body = bodyResult.buffer;
+			headers.set("content-length", String(bodyResult.buffer.byteLength));
+		}
+	} else if (canHaveBody && declaredLength === 0) {
+		headers.set("content-length", "0");
+	}
+
+	const init: RequestInit & { duplex?: "half" } = {
 		method: request.method,
 		headers,
-		...(bodyBuffer !== undefined ? { body: bodyBuffer } : {}),
+		...(body !== undefined ? { body } : {}),
+		...(isStreamingBody ? { duplex: "half" } : {}),
 	};
 
 	const upstream = await fetchImpl(upstreamUrl, init);
