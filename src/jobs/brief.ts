@@ -101,17 +101,6 @@ export function briefIdFor(repo: string, jobId: string, attempt: number): string
 	return `${repoDigest(repo)}-${jobId}:a${attempt}`;
 }
 
-export interface BriefRequestBase {
-	briefId: string;
-	jobId: string;
-	repo: string;
-	attempt: number;
-	remoteUrl: string;
-	gitToken: string;
-	timeoutMs: number;
-	model: BriefModelSpec;
-}
-
 /**
  * Populates the eight base fields shared by work and review briefs.
  *
@@ -122,7 +111,7 @@ export interface BriefRequestBase {
 export function buildBriefBase(
 	context: Pick<CodingJobContext, "job" | "repoInfo" | "settings" | "brief">,
 	gitToken: string,
-): BriefRequestBase {
+) {
 	return {
 		briefId: briefIdFor(context.job.repo, context.job.id, context.job.attempts),
 		jobId: context.job.id,
@@ -133,6 +122,26 @@ export function buildBriefBase(
 		timeoutMs: context.settings.timeoutMs,
 		model: context.brief.model,
 	};
+}
+
+export async function fetchPullRequestDiff(
+	octokit: GitHubClient,
+	repo: { owner: string; name: string },
+	pullNumber: number,
+	options?: { onEmpty?: (message: string) => Error },
+): Promise<string> {
+	const response = await octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
+		owner: repo.owner,
+		repo: repo.name,
+		pull_number: pullNumber,
+		headers: { accept: "application/vnd.github.diff" },
+	});
+	const diff = typeof response.data === "string" ? response.data : "";
+	if (!diff) {
+		const message = "GitHub returned an empty diff for this pull request.";
+		throw options?.onEmpty ? options.onEmpty(message) : new Error(message);
+	}
+	return diff;
 }
 
 /** Everything a host needs to build a `BriefRunner` for one job attempt. */

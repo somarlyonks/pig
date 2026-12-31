@@ -6,15 +6,15 @@ import {
 	type ReviewResult,
 } from "../agent/contract.ts";
 import { extractChangedFiles, parseDiff, truncateDiff } from "../diff.ts";
-import type {
-	BriefRunner,
-	BriefRunnerOptions,
-	ReviewPreparation,
-	ReviewPreparationInput,
+import {
+	fetchPullRequestDiff,
+	type BriefRunner,
+	type BriefRunnerOptions,
+	type ReviewPreparation,
+	type ReviewPreparationInput,
 } from "../jobs/brief.ts";
 import type { AgentRunResult } from "../jobs/context.ts";
 import { PermanentJobError } from "../jobs/errors.ts";
-import { fetchPullRequestDiff, settleCall, unwrapSettled } from "../jobs/plumbing.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
 import { isCheckoutPathError } from "./repo-workspace.ts";
 import type { JobWorkspace } from "./workspace.ts";
@@ -74,22 +74,25 @@ export class LocalBriefRunner implements BriefRunner {
 
 	async prepareReview(input: ReviewPreparationInput): Promise<ReviewPreparation> {
 		const { options } = this;
-		const diffPromise = settleCall(() =>
+		const [diffResult, checkoutResult] = await Promise.allSettled([
 			fetchPullRequestDiff(options.octokit, options.repoInfo, input.prNumber),
-		);
-		const checkoutPromise = settleCall(() =>
 			this.workspace.prepareCheckout({
 				ref: `pull/${input.prNumber}/head`,
 				detached: true,
 				depth: 10,
 			}),
-		);
-		await Promise.all([diffPromise, checkoutPromise]);
-		const diffText = await unwrapSettled(diffPromise);
+		]);
+		if (diffResult.status === "rejected") {
+			throw diffResult.reason;
+		}
+		const diffText = diffResult.value;
 		if (Buffer.byteLength(diffText, "utf8") > MAX_DIFF_PARSE_BYTES) {
 			return { status: "diff_too_large" };
 		}
-		const { repoDir } = await unwrapSettled(checkoutPromise);
+		if (checkoutResult.status === "rejected") {
+			throw checkoutResult.reason;
+		}
+		const { repoDir } = checkoutResult.value;
 		const diffIndex = parseDiff(diffText);
 		const changedFiles = input.changedFiles ?? extractChangedFiles(diffIndex, input.maxFiles);
 		const diffForPrompt = truncateDiff(diffText, MAX_DIFF_PROMPT_BYTES);

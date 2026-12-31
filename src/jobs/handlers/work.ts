@@ -3,9 +3,8 @@ import { assertBriefCompleted, buildBriefBase } from "../brief.ts";
 import { branchSlug } from "../../git-text.ts";
 import type { CodingJobContext, JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
-import { assertPullRequestOpen, settleCall, unwrapSettled } from "../plumbing.ts";
 import type { WorkJobRequest, WorkTarget } from "../types.ts";
-import { asRecord, readEnum, readNumber, readString, readStringArray } from "../../json.ts";
+import { asRecord } from "../../json.ts";
 import { errorMessage } from "../../error-text.ts";
 
 interface WorkCheckpoint {
@@ -101,48 +100,37 @@ function anchorMarker(jobId: string): string {
 
 function anchorNumberFrom(value: unknown): number | null {
 	const record = asRecord(value);
-	return record ? (readNumber(record, "anchorNumber") ?? null) : null;
+	return typeof record?.anchorNumber === "number" ? record.anchorNumber : null;
 }
-
-const WORK_CHECKPOINT_STATUSES = ["no_changes", "pushed"] as const;
-const WORK_TARGETS = ["new", "head", "patch"] as const;
-const WORK_CHECKPOINT_STRING_FIELDS = [
-	"baseRef",
-	"baseSha",
-	"prBase",
-	"commitSha",
-	"title",
-	"body",
-	"summary",
-	"prUrl",
-] as const;
-const WORK_CHECKPOINT_NUMBER_FIELDS = ["anchorNumber", "prNumber"] as const;
 
 function checkpointFrom(value: unknown): WorkCheckpoint | null {
 	const record = asRecord(value);
-	if (!record) return null;
-	const status = readEnum(record, "status", WORK_CHECKPOINT_STATUSES);
-	const branch = readString(record, "branch");
-	if (!status || branch === undefined) return null;
-
-	const checkpoint: WorkCheckpoint = {
-		status,
-		target: readEnum(record, "target", WORK_TARGETS) ?? "new",
-		branch,
+	if (!record || (record.status !== "no_changes" && record.status !== "pushed")) {
+		return null;
+	}
+	if (typeof record.branch !== "string") return null;
+	const target =
+		record.target === "new" || record.target === "head" || record.target === "patch"
+			? record.target
+			: "new";
+	return {
+		status: record.status,
+		target,
+		branch: record.branch,
+		...(typeof record.anchorNumber === "number" ? { anchorNumber: record.anchorNumber } : {}),
+		...(typeof record.baseRef === "string" ? { baseRef: record.baseRef } : {}),
+		...(typeof record.baseSha === "string" ? { baseSha: record.baseSha } : {}),
+		...(typeof record.prBase === "string" ? { prBase: record.prBase } : {}),
+		...(typeof record.commitSha === "string" ? { commitSha: record.commitSha } : {}),
+		...(typeof record.title === "string" ? { title: record.title } : {}),
+		...(typeof record.body === "string" ? { body: record.body } : {}),
+		...(typeof record.summary === "string" ? { summary: record.summary } : {}),
+		...(Array.isArray(record.revertedWorkflows)
+			? { revertedWorkflows: record.revertedWorkflows.filter((item) => typeof item === "string") }
+			: {}),
+		...(typeof record.prNumber === "number" ? { prNumber: record.prNumber } : {}),
+		...(typeof record.prUrl === "string" ? { prUrl: record.prUrl } : {}),
 	};
-	for (const key of WORK_CHECKPOINT_STRING_FIELDS) {
-		const field = readString(record, key);
-		if (field !== undefined) checkpoint[key] = field;
-	}
-	for (const key of WORK_CHECKPOINT_NUMBER_FIELDS) {
-		const field = readNumber(record, key);
-		if (field !== undefined) checkpoint[key] = field;
-	}
-	const revertedWorkflows = readStringArray(record, "revertedWorkflows");
-	if (revertedWorkflows !== undefined) {
-		checkpoint.revertedWorkflows = revertedWorkflows;
-	}
-	return checkpoint;
 }
 
 function truncateText(text: string | null | undefined, limit: number): string {
@@ -263,30 +251,35 @@ async function fetchIssueContext(
 	number: number,
 ): Promise<WorkSourceContext> {
 	const { owner, name: repo, defaultBranch } = context.repoInfo;
-	const issuePromise = settleCall(() =>
-		context.octokit.issues.get({
-			owner,
-			repo,
-			issue_number: number,
-		}),
-	);
-	const commentsPromise = settleCall(() =>
-		context.octokit.issues.listComments({
-			owner,
-			repo,
-			issue_number: number,
-			per_page: 50,
-		}),
-	);
-	await Promise.all([issuePromise, commentsPromise]);
-	const { data: issue } = await unwrapSettled(issuePromise);
+	const [issueResult, commentsResult] = await Promise.allSettled([
+		(async () =>
+			context.octokit.issues.get({
+				owner,
+				repo,
+				issue_number: number,
+			}))(),
+		(async () =>
+			context.octokit.issues.listComments({
+				owner,
+				repo,
+				issue_number: number,
+				per_page: 50,
+			}))(),
+	]);
+	if (issueResult.status === "rejected") {
+		throw issueResult.reason;
+	}
+	const issue = issueResult.value.data;
 	if (issue.pull_request) {
 		throw new PermanentJobError("This comment is on a pull request, not an issue.");
 	}
 	if (issue.state !== "open") {
 		throw new PermanentJobError("This issue is closed.");
 	}
-	const { data: comments } = await unwrapSettled(commentsPromise);
+	if (commentsResult.status === "rejected") {
+		throw commentsResult.reason;
+	}
+	const comments = commentsResult.value.data;
 	const conversation = formatConversation(context, comments, 10);
 
 	return {
@@ -314,7 +307,9 @@ async function fetchPullRequestContext(
 		repo,
 		pull_number: number,
 	});
-	assertPullRequestOpen(pullRequest);
+	if (pullRequest.state !== "open" || pullRequest.merged) {
+		throw new PermanentJobError("This pull request is closed or merged.");
+	}
 	const sameRepository =
 		pullRequest.head.repo?.full_name.toLowerCase() === context.repoInfo.fullName.toLowerCase();
 	if (!sameRepository && !options.allowFork) {
@@ -618,11 +613,10 @@ async function finalizePushedWork(
 	};
 }
 
-async function resumeWorkCheckpoint(
-	context: CodingJobContext,
-	request: WorkJobRequest,
-): Promise<JobOutcome | null> {
+export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome> {
+	const request = context.request as WorkJobRequest;
 	const checkpoint = checkpointFrom(context.checkpoint);
+
 	if (checkpoint?.status === "no_changes") {
 		return noChangesOutcome(
 			request,
@@ -634,49 +628,35 @@ async function resumeWorkCheckpoint(
 	if (checkpoint?.status === "pushed") {
 		return finalizePushedWork(context, checkpoint);
 	}
-	return null;
-}
 
-async function loadWorkInputs(
-	context: CodingJobContext,
-	request: WorkJobRequest,
-): Promise<{
-	anchor: ResolvedAnchor;
-	source: WorkSourceContext;
-	commitAuthor: CommitAuthorIdentity;
-	gitToken: string;
-}> {
-	const contextPromise = settleCall(async () => {
-		const anchor = await resolveAnchor(context, request);
-		const source =
-			anchor.type === "pull_request"
-				? await fetchPullRequestContext(context, anchor.number, {
-						allowFork: request.target === "patch",
-					})
-				: await fetchIssueContext(context, anchor.number);
-		return { anchor, source };
-	});
-	const authorPromise = settleCall(() => resolveBotCommitAuthor(context));
-	const tokenPromise = settleCall(() =>
-		context.brief.getGitToken ? context.brief.getGitToken() : Promise.resolve(""),
-	);
-	await Promise.all([contextPromise, authorPromise, tokenPromise]);
-	const { anchor, source } = await unwrapSettled(contextPromise);
-	const commitAuthor = await unwrapSettled(authorPromise);
-	const gitToken = await unwrapSettled(tokenPromise);
-	return { anchor, source, commitAuthor, gitToken };
-}
-
-function buildWorkBrief(options: {
-	context: CodingJobContext;
-	request: WorkJobRequest;
-	anchor: ResolvedAnchor;
-	source: WorkSourceContext;
-	target: WorkTarget;
-	commitAuthor: CommitAuthorIdentity;
-	gitToken: string;
-}): { branch: string; workBrief: WorkBriefRequest } {
-	const { context, request, anchor, source, target, commitAuthor, gitToken } = options;
+	const target = request.target;
+	const brief = context.brief;
+	const [contextResult, authorResult, tokenResult] = await Promise.allSettled([
+		(async () => {
+			const anchor = await resolveAnchor(context, request);
+			const source =
+				anchor.type === "pull_request"
+					? await fetchPullRequestContext(context, anchor.number, {
+							allowFork: target === "patch",
+						})
+					: await fetchIssueContext(context, anchor.number);
+			return { anchor, source };
+		})(),
+		resolveBotCommitAuthor(context),
+		(async () => (brief.getGitToken ? await brief.getGitToken() : ""))(),
+	]);
+	if (contextResult.status === "rejected") {
+		throw contextResult.reason;
+	}
+	if (authorResult.status === "rejected") {
+		throw authorResult.reason;
+	}
+	if (tokenResult.status === "rejected") {
+		throw tokenResult.reason;
+	}
+	const { anchor, source } = contextResult.value;
+	const commitAuthor = authorResult.value;
+	const gitToken = tokenResult.value;
 	const branch = workBranch(context, anchor.number, source, target);
 	source.branch = branch;
 
@@ -688,6 +668,7 @@ function buildWorkBrief(options: {
 				: source.headRef;
 
 	const prompt = buildWorkPrompt({ context, request, source, target });
+
 	const workBrief: WorkBriefRequest = {
 		kind: "work",
 		...buildBriefBase(context, gitToken),
@@ -700,18 +681,18 @@ function buildWorkBrief(options: {
 		fallbackCommitTitle: source.title,
 		fallbackPrTitle: source.title,
 		maxTurns: 120,
-		instructions: context.brief.workInstructions,
+		instructions: brief.workInstructions,
 		prompt,
 	};
-	return { branch, workBrief };
-}
 
-async function verifyWorkPullRequestHead(
-	context: CodingJobContext,
-	target: WorkTarget,
-	anchor: ResolvedAnchor,
-	briefResult: WorkBriefResult,
-): Promise<void> {
+	await context.addEvent("info", "Starting Pi work");
+	// Cancellation is the transport's job: `runWorkBrief` cancels the brief when
+	// this signal aborts, and `abortPhase` covers a restarted Durable Object.
+	const briefResult: WorkBriefResult = await brief.runWorkBrief(workBrief, context.signal);
+	assertBriefCompleted(briefResult, "Pi could not finish this work request.");
+
+	const result = briefResult.workResult;
+
 	// The pre-brief head check is omitted in favor of parallel setup + the non-force
 	// push guard; this post-brief check catches PRs that closed, merged, or moved
 	// before finalizing.
@@ -725,21 +706,11 @@ async function verifyWorkPullRequestHead(
 			briefResult.baseSha,
 		);
 	}
-}
 
-async function persistWorkOutcome(
-	context: CodingJobContext,
-	request: WorkJobRequest,
-	options: {
-		target: WorkTarget;
-		anchor: ResolvedAnchor;
-		source: WorkSourceContext;
-		branch: string;
-		briefResult: WorkBriefResult;
-	},
-): Promise<JobOutcome> {
-	const { target, anchor, source, branch, briefResult } = options;
-	const result = briefResult.workResult;
+	const title =
+		truncateText(result?.title ?? source.title, 200).replace(/\s+/g, " ").trim() ||
+		`PiG changes for #${anchor.number}`;
+	const body = (result?.body ?? briefResult.finalText).trim().slice(0, 40_000);
 	const summary = truncateText(result?.summary ?? briefResult.finalText, 2000);
 	const baseCheckpoint = {
 		target,
@@ -765,10 +736,6 @@ async function persistWorkOutcome(
 		branch,
 		commitSha: briefResult.commitSha,
 	});
-	const title =
-		truncateText(result?.title ?? source.title, 200).replace(/\s+/g, " ").trim() ||
-		`PiG changes for #${anchor.number}`;
-	const body = (result?.body ?? briefResult.finalText).trim().slice(0, 40_000);
 	const pushed: WorkCheckpoint = {
 		status: "pushed",
 		...baseCheckpoint,
@@ -779,33 +746,6 @@ async function persistWorkOutcome(
 	};
 	await context.setCheckpoint(pushed);
 	return finalizePushedWork(context, pushed);
-}
-
-export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome> {
-	const request = context.request as WorkJobRequest;
-	const resumed = await resumeWorkCheckpoint(context, request);
-	if (resumed) return resumed;
-
-	const target = request.target;
-	const { anchor, source, commitAuthor, gitToken } = await loadWorkInputs(context, request);
-	const { branch, workBrief } = buildWorkBrief({
-		context,
-		request,
-		anchor,
-		source,
-		target,
-		commitAuthor,
-		gitToken,
-	});
-
-	await context.addEvent("info", "Starting Pi work");
-	// Cancellation is the transport's job: `runWorkBrief` cancels the brief when
-	// this signal aborts, and `abortPhase` covers a restarted Durable Object.
-	const briefResult: WorkBriefResult = await context.brief.runWorkBrief(workBrief, context.signal);
-	assertBriefCompleted(briefResult, "Pi could not finish this work request.");
-
-	await verifyWorkPullRequestHead(context, target, anchor, briefResult);
-	return persistWorkOutcome(context, request, { target, anchor, source, branch, briefResult });
 }
 
 /**
@@ -824,7 +764,9 @@ async function assertPullRequestStillAtHead(
 		repo: context.repoInfo.name,
 		pull_number: pullNumber,
 	});
-	assertPullRequestOpen(data, "This pull request was closed or merged while PiG was working.");
+	if (data.state !== "open" || data.merged) {
+		throw new PermanentJobError("This pull request was closed or merged while PiG was working.");
+	}
 	const allowed = new Set([acceptedHead, ...(originalHead ? [originalHead] : [])]);
 	if (!allowed.has(data.head.sha)) {
 		throw new TransientJobError(
