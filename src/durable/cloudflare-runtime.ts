@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Wake } from "@earendil-works/pi-durable";
-import type { RunnerBriefTransport } from "../jobs/brief.ts";
+import type { RunnerBriefTransport } from "./outbound-runner.ts";
 import { nextAlarmForTasks } from "./alarm.ts";
 import { createPigRuntime, type PigRuntimeOptions } from "./runtime.ts";
 import type { PigApp } from "./runtime-types.ts";

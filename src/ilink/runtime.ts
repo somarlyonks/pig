@@ -15,7 +15,6 @@ import {
 	boundedStreamTimeoutMs,
 	harnessSettings,
 } from "../durable/harness-policy.ts";
-import type { IlinkCrashHooks } from "../durable/crash-hooks.ts";
 import { wrapModelsWithCacheRetention } from "../durable/prompt-cache.ts";
 import type { Logger } from "../logger.ts";
 import { admitIlinkUpdates, type IlinkAdmissionDeps } from "./admission.ts";
@@ -47,10 +46,11 @@ import type { IlinkSender, OutboxBridge } from "./sender.ts";
 import {
 	backoffForTurn,
 	createIlinkTurnTask,
+	type IlinkCrashHooks,
 	type IlinkTurnTask,
 } from "./turn-task.ts";
 
-export { isAllowedPeer, type IlinkAccountSummary, type IlinkTurnSummary };
+export { isAllowedPeer, type IlinkAccountSummary, type IlinkCrashHooks, type IlinkTurnSummary };
 
 export const DEFAULT_ILINK_INSTRUCTIONS = `You are PiG, a personal assistant replying in a WeChat (微信) private chat.
 

@@ -1,4 +1,9 @@
-import type { ModelRef } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Extension, Harness, ModelRef, TaskId } from "@earendil-works/pi-durable";
+import type { GitHubClient } from "../github/app.ts";
+import type { RepositoryInfo } from "../github/repo.ts";
+import type { Logger } from "../logger.ts";
 import {
 	extractJsonObject,
 	parseReviewContent,
@@ -9,16 +14,18 @@ import { extractChangedFiles, parseDiff, truncateDiff } from "../diff.ts";
 import {
 	fetchPullRequestDiff,
 	type BriefRunner,
-	type BriefRunnerOptions,
 	type ReviewPreparation,
 	type ReviewPreparationInput,
 } from "../jobs/brief.ts";
-import type { AgentRunResult } from "../jobs/context.ts";
 import { PermanentJobError } from "../jobs/errors.ts";
 import { collectWorkResult } from "../jobs/work-artifact.ts";
 import { isCheckoutPathError } from "../checkout-path.ts";
 import type { JobWorkspace } from "./workspace.ts";
-import { runDurableAgent } from "./agent.ts";
+import {
+	runDurableAgent,
+	type AgentRunOptions,
+	type AgentRunResult,
+} from "./agent.ts";
 import {
 	MAX_DIFF_PARSE_BYTES,
 	caughtBriefResult,
@@ -37,7 +44,34 @@ import { errorMessage } from "../error-text.ts";
 
 const MAX_DIFF_PROMPT_BYTES = 512 * 1024;
 
-function modelRef(options: BriefRunnerOptions): ModelRef {
+/** Everything an in-process Node host needs to build a `LocalBriefRunner` for one job attempt. */
+export interface LocalBriefRunnerOptions {
+	logger: Logger;
+	harness: Harness;
+	octokit: GitHubClient;
+	repoInfo: RepositoryInfo;
+	jobId: string;
+	taskId: TaskId;
+	attempt: number;
+	model: Model<Api>;
+	thinking: ModelThinkingLevel | null;
+	/** Per-kind agent instructions, so every host shares one definition. */
+	instructions: { work: string; review: string };
+	toolExtensions: { work: Extension; review: Extension };
+	workspace: JobWorkspace;
+	context: Context;
+	remoteUrl: string;
+	addEvent(level: string, message: string): Promise<void>;
+	/**
+	 * The agent loop to run for a brief. Defaults to one durable conversation in
+	 * this process; tests and embedders can substitute it.
+	 */
+	runAgent?(options: AgentRunOptions): Promise<AgentRunResult>;
+}
+
+export type LocalBriefRunnerFactory = (options: LocalBriefRunnerOptions) => BriefRunner;
+
+function modelRef(options: LocalBriefRunnerOptions): ModelRef {
 	return { provider: options.model.provider, modelId: options.model.id };
 }
 
@@ -52,17 +86,12 @@ export class LocalBriefRunner implements BriefRunner {
 	readonly reviewInstructions: string;
 	readonly workInstructions: string;
 	readonly reviewDiff = "checkout-file" as const;
-	private readonly options: BriefRunnerOptions;
+	private readonly options: LocalBriefRunnerOptions;
 	private readonly workspace: JobWorkspace;
-	private readonly toolExtensions: NonNullable<BriefRunnerOptions["toolExtensions"]>;
+	private readonly toolExtensions: LocalBriefRunnerOptions["toolExtensions"];
 	private prepared: { repoDir: string } | null = null;
 
-	constructor(options: BriefRunnerOptions) {
-		if (!options.workspace || !options.toolExtensions) {
-			throw new Error(
-				"The in-process brief runner needs the job workspace and its tool extensions.",
-			);
-		}
+	constructor(options: LocalBriefRunnerOptions) {
 		this.options = options;
 		this.workspace = options.workspace;
 		this.toolExtensions = options.toolExtensions;
@@ -221,6 +250,6 @@ export class LocalBriefRunner implements BriefRunner {
 	}
 }
 
-export function createLocalBriefRunner(options: BriefRunnerOptions): BriefRunner {
+export function createLocalBriefRunner(options: LocalBriefRunnerOptions): BriefRunner {
 	return new LocalBriefRunner(options);
 }

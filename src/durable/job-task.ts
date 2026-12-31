@@ -23,11 +23,12 @@ import type { JobRequest } from "../jobs/types.ts";
 import type {
 	AgentSettings,
 	CodingJobContext,
+	JobCrashHooks,
 	JobInfo,
 	JobOutcome,
 	OrchestrationContext,
 } from "../jobs/context.ts";
-import { briefIdFor } from "../jobs/brief.ts";
+import { briefIdFor, type BriefRunner } from "../jobs/brief.ts";
 import {
 	PermanentJobError,
 	toJobError,
@@ -51,7 +52,6 @@ import {
 import type { JobWorkspace } from "./workspace.ts";
 import { jobTaskNameFor, type CodingHost } from "./coding-host.ts";
 import { createRemoteBriefRunner } from "./remote-brief.ts";
-import type { JobCrashHooks } from "./crash-hooks.ts";
 import {
 	ackText,
 	backoffForAttempt,
@@ -430,37 +430,51 @@ function buildCodingContext(
 	if (!model || coding.kind === "none") {
 		throw new PermanentJobError("No model is configured for this repository.");
 	}
-	const factory = coding.kind === "remote" ? createRemoteBriefRunner : coding.briefRunnerFactory;
-	const hasWebTools = Boolean(deps.config.deepseekApiKey || deps.config.exaApiKey);
-	const localWebTools = hasWebTools && coding.kind !== "remote";
-	const brief = factory({
-		logger: deps.logger,
-		harness: deps.harness,
-		octokit: prepared.octokit,
-		repoInfo: prepared.repoInfo,
-		jobId: jobKey(task.id),
-		taskId: task.id,
-		attempt: task.state.checkpoint.attempt,
-		model,
-		thinking: prepared.settings.thinking,
-		instructions: {
-			work: jobInstructions("work", localWebTools),
-			review: jobInstructions("review", localWebTools),
-		},
-		...(coding.kind === "local" ? { toolExtensions: coding.toolExtensions } : {}),
-		workspace,
-		context,
-		remoteUrl:
-			(coding.kind === "remote" ? coding.remoteUrlForRepo?.(task.input.repo) : undefined) ??
-			`https://github.com/${task.input.repo}.git`,
-		getGitToken: () => getGitToken(task.input.installationId),
-		addEvent: base.addEvent,
-		recordCacheMetrics: (metrics) =>
-			mutateJobDoc(task.id, runtime, context, (doc) => {
-				doc.cacheMetrics = metrics;
-			}),
-		...(coding.kind === "remote" ? { transport: coding.transport } : {}),
-	});
+	let brief: BriefRunner;
+	if (coding.kind === "remote") {
+		brief = createRemoteBriefRunner({
+			transport: coding.transport,
+			model,
+			thinking: prepared.settings.thinking,
+			instructions: {
+				work: jobInstructions("work", false),
+				review: jobInstructions("review", false),
+			},
+			remoteUrl:
+				coding.remoteUrlForRepo?.(task.input.repo) ??
+				`https://github.com/${task.input.repo}.git`,
+			getGitToken: () => getGitToken(task.input.installationId),
+			recordCacheMetrics: (metrics) =>
+				mutateJobDoc(task.id, runtime, context, (doc) => {
+					doc.cacheMetrics = metrics;
+				}),
+		});
+	} else {
+		if (!workspace) {
+			throw new PermanentJobError("No workspace is available for this local coding job.");
+		}
+		const hasWebTools = Boolean(deps.config.deepseekApiKey || deps.config.exaApiKey);
+		brief = coding.briefRunnerFactory({
+			logger: deps.logger,
+			harness: deps.harness,
+			octokit: prepared.octokit,
+			repoInfo: prepared.repoInfo,
+			jobId: jobKey(task.id),
+			taskId: task.id,
+			attempt: task.state.checkpoint.attempt,
+			model,
+			thinking: prepared.settings.thinking,
+			instructions: {
+				work: jobInstructions("work", hasWebTools),
+				review: jobInstructions("review", hasWebTools),
+			},
+			toolExtensions: coding.toolExtensions,
+			workspace,
+			context,
+			remoteUrl: `https://github.com/${task.input.repo}.git`,
+			addEvent: base.addEvent,
+		});
+	}
 	return {
 		...base,
 		settings: prepared.settings,

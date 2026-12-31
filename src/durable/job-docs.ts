@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { Harness, TaskId, Tx } from "@earendil-works/pi-durable";
-import type { JobSummary, JobSummaryStatus } from "../jobs/context.ts";
+import type { JobSummary, JobSummaryStatus } from "../jobs/read-model.ts";
 import type { JobKind, JobOrigin } from "../jobs/types.ts";
 import { repoKey } from "../repositories.ts";
 import {
