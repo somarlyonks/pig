@@ -1570,6 +1570,9 @@ function createMultiPrOctokit(comments: Array<{ issueNumber: number; body: strin
 	let nextCommentId = 1000;
 	let nextReactionId = 5000;
 	const request = async (route: string, params: Record<string, unknown> = {}) => {
+		if (route === "GET /repos/{owner}/{repo}/installation") {
+			return { data: { id: 42 } };
+		}
 		if (route === "POST /app/installations/{installation_id}/access_tokens") {
 			return { data: { token: "ghs_test_token", expires_at: new Date(Date.now() + 3600_000).toISOString() } };
 		}
@@ -2081,6 +2084,182 @@ test("SubQ review intent attaches to per-PR review lane, waits for review slot, 
 			`unexpected outcome: ${JSON.stringify(settled.state.outcome)}`,
 		);
 		assert.equal(systemOneCalls, 1, "waking from review slot wait must reuse cached intent");
+	} finally {
+		await app.shutdown();
+		rmSync(workspaceRoot, { recursive: true, force: true });
+	}
+});
+
+test("same-PR work and review serialize while anchored console cancel stays off GitHub", async () => {
+	const workspaceRoot = mkdtempSync(join(tmpdir(), "pig-same-pr-and-console-cancel-"));
+	const comments: Array<{ issueNumber: number; body: string }> = [];
+	const octokit = createMultiPrOctokit(comments) as Octokit & {
+		setHeadSha(prNumber: number, sha: string): void;
+	};
+	const clients: GitHubClients = {
+		app: octokit,
+		installation: () => octokit,
+		installationToken: async () => "ghs_test_token",
+	};
+
+	const started: string[] = [];
+	const active = new Map<string, (result: RunnerBriefResult) => void>();
+	const transport: RunnerBriefTransport = {
+		runBrief: (brief, signal) =>
+			new Promise<RunnerBriefResult>((resolve) => {
+				const key =
+					brief.kind === "review" ? `review:${brief.prNumber}` : `work:${brief.checkoutRef}`;
+				started.push(key);
+				active.set(key, resolve);
+				signal?.addEventListener(
+					"abort",
+					() => {
+						if (!active.has(key)) return;
+						active.delete(key);
+						resolve(
+							brief.kind === "review"
+								? {
+										kind: "review",
+										briefId: brief.briefId,
+										status: "aborted",
+										finalText: "",
+										review: null,
+										error: "Cancelled",
+										retryable: false,
+									}
+								: {
+										...workBriefResult(brief.briefId),
+										status: "aborted",
+										error: "Cancelled",
+									},
+						);
+					},
+					{ once: true },
+				);
+			}),
+		cancelBrief: async () => ({ cancelled: true }),
+	};
+
+	const config = baseConfig(workspaceRoot);
+	const models = createModels();
+	models.setProvider(fauxProvider({ models: [{ id: "faux-1" }] }).provider);
+	const app = await createPigRuntime({
+		config,
+		logger: silentLogger(),
+		clients,
+		storage: new MemoryStorage(),
+		codingHost: { kind: "remote", transport },
+		models,
+	});
+	try {
+		// 1. Start work on PR #8, then admit a review on PR #8 AND a review on PR #9.
+		const workPr8 = await app.admit({
+			event: "issue_comment",
+			deliveryId: "same-pr-work-8",
+			payload: {
+				action: "created",
+				repository: { full_name: REPO.full_name },
+				installation: { id: 42 },
+				issue: {
+					number: 8,
+					title: "PR #8",
+					body: "",
+					user: { login: "alice" },
+					pull_request: { url: "https://api.github.com/repos/acme/app/pulls/8" },
+				},
+				comment: { id: 8001, body: "@pig fix lint", user: { login: "alice", type: "User" } },
+			},
+		});
+		const revPr8 = await app.admit({
+			event: "issue_comment",
+			deliveryId: "same-pr-rev-8",
+			payload: {
+				action: "created",
+				repository: { full_name: REPO.full_name },
+				installation: { id: 42 },
+				issue: {
+					number: 8,
+					title: "PR #8",
+					body: "",
+					user: { login: "alice" },
+					pull_request: { url: "https://api.github.com/repos/acme/app/pulls/8" },
+				},
+				comment: { id: 8002, body: "@pig review", user: { login: "alice", type: "User" } },
+			},
+		});
+		const revPr9 = await app.admit({
+			event: "pull_request",
+			deliveryId: "other-pr-rev-9",
+			payload: {
+				action: "opened",
+				repository: { full_name: REPO.full_name },
+				installation: { id: 42 },
+				pull_request: {
+					number: 9,
+					title: "PR #9",
+					user: { login: "alice", type: "User" },
+					head: { sha: "sha-pr-9" },
+				},
+			},
+		});
+
+		const deadline1 = Date.now() + 5_000;
+		while (!(active.has("work:branch-8") && active.has("review:9")) && Date.now() < deadline1) {
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		assert.equal(active.has("work:branch-8"), true, "PR #8 work should be active");
+		assert.equal(active.has("review:9"), true, "PR #9 review must run concurrently with PR #8 work");
+		assert.equal(active.has("review:8"), false, "PR #8 review must wait behind PR #8 work");
+
+		// 2. Dispatch an anchored console cancel for PR #9 -> cancels ONLY PR #9,
+		// records reply on JobDoc, and posts ZERO GitHub comments on PR #9.
+		const commentsBefore = comments.length;
+		const cancelPr9 = await app.dispatch({
+			capability: "pig.cancel",
+			params: { repo: REPO.full_name, anchor: 9, anchorType: "pull_request" },
+			dispatchKey: "console-cancel-pr-9",
+			actor: "alice",
+			notAfter: null,
+			receivedAt: Date.now(),
+		});
+		assert.equal(cancelPr9.status, 202);
+		const cancelId = Number(cancelPr9.body.jobId) as TaskId;
+		await app.harness.waitForTask(cancelId, BACKGROUND_CONTEXT);
+		const pr9Settled = await app.harness.waitForTask(Number(revPr9.body.jobId) as TaskId, BACKGROUND_CONTEXT);
+		assert.equal(pr9Settled.state.outcome?.status, "aborted");
+		assert.equal(active.has("work:branch-8"), true, "PR #8 work must survive PR #9 console cancel");
+
+		const cancelDetail = await app.getJob(String(cancelId), REPO.full_name);
+		assert.match(cancelDetail?.reply ?? "", /Cancelled 1 job for #9\./);
+		assert.equal(
+			comments.slice(commentsBefore).some((c) => c.issueNumber === 9),
+			false,
+			"anchored console cancel must never post a public GitHub comment",
+		);
+
+		// 3. Finish PR #8 work -> PR #8 review starts strictly after work completes.
+		active.get("work:branch-8")!({
+			...workBriefResult("w8", "sha-pr-8"),
+			status: "done",
+			finalText: "No changes.",
+		});
+		const deadline2 = Date.now() + 5_000;
+		while (!active.has("review:8") && Date.now() < deadline2) {
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		assert.equal(active.has("review:8"), true);
+		assert.ok(started.indexOf("work:branch-8") < started.indexOf("review:8"));
+		active.get("review:8")!({
+			kind: "review",
+			briefId: "r8",
+			status: "done",
+			finalText: "LGTM",
+			review: { summary: "ok", verdict: "comment", findings: [] },
+			error: null,
+			retryable: false,
+		});
+		await app.harness.waitForTask(Number(workPr8.body.jobId) as TaskId, BACKGROUND_CONTEXT);
+		await app.harness.waitForTask(Number(revPr8.body.jobId) as TaskId, BACKGROUND_CONTEXT);
 	} finally {
 		await app.shutdown();
 		rmSync(workspaceRoot, { recursive: true, force: true });

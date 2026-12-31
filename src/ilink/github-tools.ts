@@ -183,8 +183,27 @@ export function createIlinkGitHubTools(bridge: IlinkGitHubBridge): Extension {
 			const repo = validRepo(input.repo);
 			if (!repo) return textResult("repo must be in owner/name form.", true);
 			const dispatchParams: Record<string, unknown> = { repo };
-			if (typeof input.anchor === "number") dispatchParams.anchor = input.anchor;
-			if (typeof input.anchorType === "string") dispatchParams.anchorType = input.anchorType;
+			if (input.anchor !== undefined && input.anchor !== null) {
+				if (
+					typeof input.anchor !== "number" ||
+					!Number.isInteger(input.anchor) ||
+					input.anchor <= 0
+				) {
+					return textResult("anchor must be a positive integer.", true);
+				}
+				dispatchParams.anchor = input.anchor;
+			}
+			if (input.anchorType !== undefined && input.anchorType !== null) {
+				if (input.anchorType !== "issue" && input.anchorType !== "pull_request") {
+					return textResult("anchorType must be issue or pull_request.", true);
+				}
+				if (dispatchParams.anchor === undefined) {
+					return textResult("anchor is required when anchorType is provided.", true);
+				}
+				dispatchParams.anchorType = input.anchorType;
+			} else if (dispatchParams.anchor !== undefined) {
+				return textResult("anchorType is required when anchor is provided.", true);
+			}
 			return dispatch("pig.cancel", dispatchParams, api);
 		},
 	});

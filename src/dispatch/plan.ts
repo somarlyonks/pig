@@ -122,11 +122,15 @@ function workSource(
 }
 
 function cancelSource(params: Record<string, unknown>): { source: JobSource } | { error: string } {
-	const anchor = readNumber(params, "anchor");
-	if (anchor === null) {
+	const rawAnchor = params.anchor;
+	const rawAnchorType = params.anchorType;
+	if (rawAnchor === undefined || rawAnchor === null) {
+		if (rawAnchorType !== undefined && rawAnchorType !== null) {
+			return { error: "params.anchor is required when params.anchorType is set" };
+		}
 		return { source: { type: "repository", number: null, title: null } };
 	}
-	if (anchor <= 0) {
+	if (typeof rawAnchor !== "number" || !Number.isInteger(rawAnchor) || rawAnchor <= 0) {
 		return { error: "params.anchor must be a positive number" };
 	}
 	const anchorType = readChoice(params, "anchorType", ["issue", "pull_request"] as const);
@@ -136,7 +140,7 @@ function cancelSource(params: Record<string, unknown>): { source: JobSource } | 
 	if (anchorType === "invalid") {
 		return { error: "params.anchorType must be issue or pull_request" };
 	}
-	return { source: { type: anchorType, number: anchor, title: null } };
+	return { source: { type: anchorType, number: rawAnchor, title: null } };
 }
 
 export function planDispatch(

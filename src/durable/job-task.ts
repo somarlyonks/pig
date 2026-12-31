@@ -69,12 +69,12 @@ import {
 import { repoKey } from "../repositories.ts";
 import { ProgressComment } from "./progress.ts";
 import {
-	getLaneTail,
+	getLanePredecessors,
 	getPoolSlots,
 	jobScheduleForRequest,
 	poolLimitFor,
 	releaseTaskScheduling,
-	setLaneTail,
+	setLaneTails,
 	setPoolSlots,
 	type ConcurrencyPool,
 } from "./schedule.ts";
@@ -224,6 +224,9 @@ interface PreparedJob {
 }
 
 function progressIssueNumber(request: JobRequest, checkpoint: JsonValue | null): number | null {
+	if (request.origin === "console" && request.kind === "control" && request.action === "cancel") {
+		return null;
+	}
 	const source = request.source;
 	if (source.type === "issue" || source.type === "pull_request") return source.number;
 	if (source.type === "generated") {
@@ -681,6 +684,22 @@ async function collectLivePoolHolders(
 	return liveHolders;
 }
 
+function clearPredecessors(checkpoint: JobTaskCheckpoint): JobTaskCheckpoint {
+	return {
+		phase: checkpoint.phase,
+		previousTaskId: null,
+		attempt: checkpoint.attempt,
+		...(checkpoint.chained ? { chained: true } : {}),
+	};
+}
+
+function pendingPredecessors(checkpoint: JobTaskCheckpoint): number[] {
+	if (checkpoint.previousTaskIds && checkpoint.previousTaskIds.length > 0) {
+		return checkpoint.previousTaskIds;
+	}
+	return checkpoint.previousTaskId !== null ? [checkpoint.previousTaskId] : [];
+}
+
 async function acquireConcurrencySlot(
 	deps: JobTaskDeps,
 	task: JobTask,
@@ -704,10 +723,7 @@ async function acquireConcurrencySlot(
 			doc.resolvedIntent = options.resolvedIntent;
 		}
 		const alreadyHeld = liveHolders.includes(selfId);
-		const nextCheckpoint: JobTaskCheckpoint = {
-			...current.state.checkpoint,
-			previousTaskId: null,
-		};
+		const nextCheckpoint = clearPredecessors(current.state.checkpoint);
 
 		if (alreadyHeld || liveHolders.length < limit) {
 			acquired = true;
@@ -766,16 +782,23 @@ async function runPhase(
 	context: Context,
 ): Promise<void> {
 	const state = task.state.checkpoint;
-	if (state.previousTaskId !== null) {
-		const previous = await runtime.getTask(state.previousTaskId as TaskId, context);
-		if (previous && previous.state.status !== "terminal") {
+	const predecessors = pendingPredecessors(state);
+	if (predecessors.length > 0) {
+		const livePredecessors: TaskId[] = [];
+		for (const predId of predecessors) {
+			const previous = await runtime.getTask(predId as TaskId, context);
+			if (previous && previous.state.status !== "terminal") {
+				livePredecessors.push(predId as TaskId);
+			}
+		}
+		if (livePredecessors.length > 0) {
 			await commitJobUpdate(task, runtime, context, {
 				index: { status: "waiting" },
 				transition: () => ({
 					status: "waiting",
-					on: [state.previousTaskId as TaskId],
+					on: livePredecessors,
 					policy: "allSettled",
-					checkpoint: { ...state, previousTaskId: null },
+					checkpoint: clearPredecessors(state),
 				}),
 			});
 			return;
@@ -855,27 +878,29 @@ async function runPhase(
 						// as jobs admitted after the key became canonical.
 						const repoDoc = await tx.doc(RepoDoc, repoKey(task.input.repo), null);
 						const selfId = Number(task.id);
-						const predecessor = getLaneTail(repoDoc, schedule.lane);
-						const previous =
-							predecessor !== null && predecessor !== selfId
-								? await tx.task(predecessor as TaskId)
-								: undefined;
-						const mustWaitLane = Boolean(previous && previous.state.status !== "terminal");
+						const lanePredecessors = getLanePredecessors(repoDoc, schedule.lanes, selfId);
+						const livePredecessors: TaskId[] = [];
+						for (const predId of lanePredecessors) {
+							const previous = await tx.task(predId as TaskId);
+							if (previous && previous.state.status !== "terminal") {
+								livePredecessors.push(predId as TaskId);
+							}
+						}
+						const mustWaitLane = livePredecessors.length > 0;
 
 						const liveHolders =
 							!mustWaitLane && schedule.pool
 								? await collectLivePoolHolders(tx, repoDoc, schedule.pool, selfId)
 								: [];
 
-						setLaneTail(repoDoc, schedule.lane, selfId);
+						setLaneTails(repoDoc, schedule.lanes, selfId);
 						const doc = await tx.doc(JobDoc, jobKey(task.id), null);
 						if (resolvedNow !== null) {
 							doc.resolvedIntent = resolvedNow;
 						}
 						doc.updatedAt = runtime.now();
 						const nextCheckpoint: JobTaskCheckpoint = {
-							...current.state.checkpoint,
-							previousTaskId: null,
+							...clearPredecessors(current.state.checkpoint),
 							chained: true,
 						};
 
@@ -894,7 +919,7 @@ async function runPhase(
 							);
 							return {
 								status: "waiting",
-								on: [predecessor as TaskId],
+								on: livePredecessors,
 								policy: "allSettled",
 								checkpoint: nextCheckpoint,
 							};
@@ -1096,6 +1121,7 @@ export function createJobTask(deps: JobTaskDeps): JobTaskDefinition {
 		initial: (input) => ({
 			phase: "run",
 			previousTaskId: input.previousTaskId,
+			...(input.previousTaskIds ? { previousTaskIds: input.previousTaskIds } : {}),
 			attempt: 1,
 		}),
 		phases: {

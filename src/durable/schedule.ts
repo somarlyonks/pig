@@ -8,8 +8,8 @@ export const WORK_SERIAL_LANE = "work";
 export type ConcurrencyPool = "review" | "work";
 
 export interface JobSchedule {
-	/** Serial lane key: jobs sharing a lane execute strictly in admission order. */
-	lane: string;
+	/** Serial lane keys this job attaches to; jobs sharing any lane execute strictly in admission order. */
+	lanes: string[];
 	/** Bounded concurrency pool, or null when a single serial lane already caps concurrency to 1. */
 	pool: ConcurrencyPool | null;
 }
@@ -49,14 +49,19 @@ export function jobScheduleForRequest(
 ): JobSchedule | null {
 	if (request.kind === "review") {
 		return {
-			lane: `review:pr:${request.source.number}`,
+			lanes: [`review:pr:${request.source.number}`],
 			pool: "review",
 		};
 	}
 	if (request.kind === "work") {
 		const maxWork = resolveMaxConcurrentWork(options?.policy?.maxConcurrentWork);
+		const workLane = workLaneForRequest(request, options?.idempotencyKey, maxWork);
+		const lanes =
+			request.source.type === "pull_request"
+				? [workLane, `review:pr:${request.source.number}`]
+				: [workLane];
 		return {
-			lane: workLaneForRequest(request, options?.idempotencyKey, maxWork),
+			lanes,
 			pool: maxWork > 1 ? "work" : null,
 		};
 	}
@@ -99,6 +104,31 @@ export function setLaneTail(doc: RepoDocValue, lane: string, taskId: number): vo
 	}
 	const lanes = ensureLanes(doc);
 	lanes[lane] = taskId;
+}
+
+export function getLanePredecessors(
+	doc: RepoDocValue,
+	lanes: readonly string[],
+	excludeTaskId?: number,
+): number[] {
+	const predecessors: number[] = [];
+	for (const lane of lanes) {
+		const tail = getLaneTail(doc, lane);
+		if (tail !== null && tail !== excludeTaskId && !predecessors.includes(tail)) {
+			predecessors.push(tail);
+		}
+	}
+	return predecessors;
+}
+
+export function setLaneTails(
+	doc: RepoDocValue,
+	lanes: readonly string[],
+	taskId: number,
+): void {
+	for (const lane of lanes) {
+		setLaneTail(doc, lane, taskId);
+	}
 }
 
 export function getPoolSlots(doc: RepoDocValue, pool: ConcurrencyPool): number[] {

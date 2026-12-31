@@ -12,9 +12,9 @@ import { planWebhook, type AdmissionPlan } from "../webhooks/plan.ts";
 import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc, RepoJobIndexDoc } from "./docs.ts";
 import { upsertRepoJobIndex } from "./job-docs.ts";
 import {
-	getLaneTail,
+	getLanePredecessors,
 	jobScheduleForRequest,
-	setLaneTail,
+	setLaneTails,
 	type JobSchedulePolicy,
 } from "./schedule.ts";
 import type { JobTaskInput } from "./task-types.ts";
@@ -141,7 +141,8 @@ async function commitAdmission<S extends { phase: string }, R>(
 						...(deps.schedulePolicy ? { policy: deps.schedulePolicy } : {}),
 					})
 				: null;
-			const previousTaskId = schedule ? getLaneTail(repoDoc, schedule.lane) : null;
+			const predecessors = schedule ? getLanePredecessors(repoDoc, schedule.lanes) : [];
+			const previousTaskId = predecessors[0] ?? null;
 			const taskInput: JobTaskInput = {
 				installationId: admission.installationId,
 				repo,
@@ -149,6 +150,7 @@ async function commitAdmission<S extends { phase: string }, R>(
 				idempotencyKey: admission.idempotencyKey,
 				maxAttempts: admission.maxAttempts,
 				previousTaskId,
+				...(predecessors.length > 1 ? { previousTaskIds: predecessors } : {}),
 				createdAt: admission.request.receivedAt,
 			};
 			taskId = await tx.createTask(deps.task, taskInput, {
@@ -158,7 +160,7 @@ async function commitAdmission<S extends { phase: string }, R>(
 			command.taskId = taskId;
 			command.at = options.now;
 			if (schedule) {
-				setLaneTail(repoDoc, schedule.lane, taskId);
+				setLaneTails(repoDoc, schedule.lanes, taskId);
 			}
 			const jobDoc = await tx.doc(JobDoc, String(taskId), null);
 			jobDoc.status = "queued";

@@ -902,6 +902,52 @@ test("admits reviews on independent per-PR lanes while keeping same-PR reviews a
 		assert.equal(repoDoc?.tailTaskId, Number(work2.body.jobId));
 		assert.equal(repoDoc?.lanes?.["review:pr:10"], Number(rev10b.body.jobId));
 		assert.equal(repoDoc?.lanes?.["review:pr:11"], Number(rev11.body.jobId));
+
+		// A work job anchored to PR #10 attaches to BOTH the serial work lane and review:pr:10,
+		// so it waits for both work2 and rev10b, and a subsequent review on PR #10 waits for it
+		// without affecting PR #11.
+		const pr10Work = await app.admit({
+			event: "issue_comment",
+			deliveryId: "work-pr-10",
+			payload: {
+				action: "created",
+				...REPOSITORY,
+				issue: {
+					number: 10,
+					title: "PR 10",
+					body: "",
+					user: { login: "alice" },
+					pull_request: { url: "https://api.github.com/repos/acme/app/pulls/10" },
+				},
+				comment: { id: 9010, body: "@pig fix tests on PR 10", user: { login: "alice", type: "User" } },
+			},
+		});
+		const pr10WorkInput = await read(pr10Work.body.jobId);
+		assert.deepEqual(pr10WorkInput.previousTaskIds, [
+			Number(work2.body.jobId),
+			Number(rev10b.body.jobId),
+		]);
+
+		const rev10AfterWork = await app.admit({
+			event: "pull_request",
+			deliveryId: "rev-10-after-work",
+			payload: prReview(10, "sha-10-c"),
+		});
+		assert.equal(
+			(await read(rev10AfterWork.body.jobId)).previousTaskId,
+			Number(pr10Work.body.jobId),
+			"same-PR review admitted after PR work must wait behind that work job",
+		);
+		const rev11AfterWork = await app.admit({
+			event: "pull_request",
+			deliveryId: "rev-11-after-work",
+			payload: prReview(11, "sha-11-b"),
+		});
+		assert.equal(
+			(await read(rev11AfterWork.body.jobId)).previousTaskId,
+			Number(rev11.body.jobId),
+			"other PR reviews must stay independent of PR #10 work",
+		);
 	} finally {
 		await app.harness.close(BACKGROUND_CONTEXT);
 	}

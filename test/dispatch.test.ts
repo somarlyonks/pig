@@ -206,23 +206,21 @@ test("plans reviews, releases, and control commands", () => {
 		title: null,
 	});
 
-	assert.equal(
-		planDispatch(
-			input({ capability: "pig.cancel", params: { repo: "acme/app", anchor: 12 } }),
-			42,
-		).kind,
-		"reject",
-	);
-	assert.equal(
-		planDispatch(
-			input({
-				capability: "pig.cancel",
-				params: { repo: "acme/app", anchor: 0, anchorType: "issue" },
-			}),
-			42,
-		).kind,
-		"reject",
-	);
+	for (const badParams of [
+		{ repo: "acme/app", anchor: 12 },
+		{ repo: "acme/app", anchor: 0, anchorType: "issue" },
+		{ repo: "acme/app", anchor: "42", anchorType: "issue" },
+		{ repo: "acme/app", anchor: 42.5, anchorType: "pull_request" },
+		{ repo: "acme/app", anchor: Number.NaN, anchorType: "pull_request" },
+		{ repo: "acme/app", anchorType: "pull_request" },
+		{ repo: "acme/app", anchor: 12, anchorType: "commit" },
+	]) {
+		assert.equal(
+			planDispatch(input({ capability: "pig.cancel", params: badParams }), 42).kind,
+			"reject",
+			`expected malformed cancel params to be rejected: ${JSON.stringify(badParams)}`,
+		);
+	}
 });
 
 test("parses a dispatch envelope", () => {
