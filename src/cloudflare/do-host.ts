@@ -47,6 +47,7 @@ export interface DoRuntimeHostOptions<TRuntime extends AlarmedRuntime> {
 	label: string;
 	recoveryMs?: number;
 	initialize: (alarms: AlarmScheduler) => Promise<TRuntime>;
+	afterInitialize?: (runtime: TRuntime) => Promise<void>;
 }
 
 export function openDoStorage(
@@ -117,22 +118,25 @@ export class DoRuntimeHost<TRuntime extends AlarmedRuntime> {
 	readonly #ctx: DoHostContext;
 	readonly #label: string;
 	readonly #initialize: (alarms: AlarmScheduler) => Promise<TRuntime>;
+	readonly #afterInitialize: ((runtime: TRuntime) => Promise<void>) | undefined;
 
 	constructor(options: DoRuntimeHostOptions<TRuntime>) {
 		this.#ctx = options.ctx;
 		this.#label = options.label;
 		this.#initialize = options.initialize;
+		this.#afterInitialize = options.afterInitialize;
 		this.alarms = new AlarmScheduler(
 			options.ctx.storage,
 			options.label,
 			options.recoveryMs ?? RECOVERY_ALARM_MS,
 		);
-		void this.#ctx.blockConcurrencyWhile(() => this.#start());
+		void this.#ctx.blockConcurrencyWhile(() => Promise.resolve().then(() => this.#start()));
 	}
 
 	async #start(): Promise<void> {
 		const runtime = await this.#initialize(this.alarms);
 		this.#runtime = runtime;
+		await this.#afterInitialize?.(runtime);
 		void runtime.closed.then((end) => {
 			if (end.kind === "failed") {
 				this.#ctx.abort(`${this.#label} harness failed`);

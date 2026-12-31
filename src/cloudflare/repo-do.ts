@@ -64,6 +64,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 			label: "PiG",
 			recoveryMs: RECOVERY_ALARM_MS,
 			initialize: (alarms) => this.#initialize(alarms),
+			afterInitialize: (runtime) => this.#dropInheritedRunnerCall(runtime),
 		});
 	}
 
@@ -86,7 +87,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		const runner = bridge ? new OutboundRunnerClient(bridge) : null;
 		this.#runnerBridge = bridge;
 		const storage = await openDoStorage(this.ctx, config.tablePrefix);
-		const runtime = await createCloudflareRuntime({
+		return createCloudflareRuntime({
 			storage,
 			config,
 			clients,
@@ -96,8 +97,6 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 			recoveryMs: RECOVERY_ALARM_MS,
 			onWake: alarms.onWake,
 		});
-		await this.#dropInheritedRunnerCall(runtime);
-		return runtime;
 	}
 
 	/**

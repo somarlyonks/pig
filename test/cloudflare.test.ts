@@ -886,6 +886,99 @@ test("DoRuntimeHost manages startup, failure aborts, requireRuntime(), and alarm
 	assert.doesNotMatch(repoDoSource, /#dispatchSocketCursor/);
 });
 
+test("DoRuntimeHost defers startup past constructor assignment and runs afterInitialize with requireRuntime() before alarm arming and resume()", async () => {
+	const events: string[] = [];
+	const alarms: Array<number | Date | "deleted"> = [];
+	let blockPromise: Promise<unknown> | null = null;
+	let releaseAfterInit!: () => void;
+	const afterInitGate = new Promise<void>((resolve) => {
+		releaseAfterInit = resolve;
+	});
+	let markAfterInitStarted!: () => void;
+	const afterInitStarted = new Promise<void>((resolve) => {
+		markAfterInitStarted = resolve;
+	});
+	const fakeRuntime: AlarmedRuntime & { id: string } = {
+		id: "rt-after-init",
+		nextAlarm: async () => undefined,
+		wake: (): Wake => {
+			events.push("wake");
+			return { active: false, at: 1_650_000_000_000 };
+		},
+		resume: () => {
+			events.push("resume");
+		},
+		closed: new Promise<SessionEnd>(() => {}),
+	};
+
+	let hostRef: DoRuntimeHost<typeof fakeRuntime> | undefined;
+	let sawAssignedHostInInitialize = false;
+	let runtimeSeenInAfterInitialize: typeof fakeRuntime | null = null;
+
+	hostRef = new DoRuntimeHost({
+		ctx: {
+			storage: {
+				setAlarm: async (scheduledTime) => {
+					events.push("setAlarm");
+					alarms.push(scheduledTime);
+				},
+				deleteAlarm: async () => {
+					events.push("deleteAlarm");
+					alarms.push("deleted");
+				},
+			},
+			blockConcurrencyWhile: <T>(callback: () => Promise<T>): Promise<T> => {
+				events.push("blockConcurrencyWhile");
+				const promise = callback();
+				blockPromise = promise;
+				return promise;
+			},
+			abort: () => {},
+		},
+		label: "PiG",
+		initialize: async () => {
+			events.push("initialize");
+			sawAssignedHostInInitialize = hostRef !== undefined;
+			return fakeRuntime;
+		},
+		afterInitialize: async (runtime) => {
+			events.push("afterInitialize:start");
+			assert.equal(runtime, fakeRuntime);
+			runtimeSeenInAfterInitialize = hostRef!.requireRuntime();
+			markAfterInitStarted();
+			await afterInitGate;
+			events.push("afterInitialize:done");
+		},
+	});
+
+	// initialize() must not run synchronously during new DoRuntimeHost().
+	assert.deepEqual(events, ["blockConcurrencyWhile"]);
+
+	// Wait until afterInitialize is actively awaiting its gate.
+	await afterInitStarted;
+	assert.equal(sawAssignedHostInInitialize, true);
+	assert.equal(runtimeSeenInAfterInitialize, fakeRuntime);
+	assert.equal(hostRef.requireRuntime(), fakeRuntime);
+	// Alarm arming and resume() must not happen until afterInitialize resolves.
+	assert.deepEqual(events, ["blockConcurrencyWhile", "initialize", "afterInitialize:start"]);
+	assert.deepEqual(alarms, []);
+
+	releaseAfterInit();
+	assert.ok(blockPromise);
+	await blockPromise;
+
+	assert.deepEqual(events, [
+		"blockConcurrencyWhile",
+		"initialize",
+		"afterInitialize:start",
+		"afterInitialize:done",
+		"wake",
+		"setAlarm",
+		"resume",
+	]);
+	assert.deepEqual(alarms, [1_650_000_000_000]);
+});
+
 test("createDurableRunnerBridge strips secrets from storage, restores on claim, and mutates queue with shallow copies", async () => {
 	const harness = await Harness.open(
 		new MemoryStorage(),
