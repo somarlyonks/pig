@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { access, mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { abortError } from "../abort-error.ts";
 import { GitError, runGit, type GitAuth } from "./exec.ts";
@@ -95,6 +95,15 @@ function toMirrorRef(ref: string): string {
 	return safeLocal.startsWith("refs/") ? safeLocal : `refs/pig-mirror/${safeLocal}`;
 }
 
+async function pathExists(path: string): Promise<boolean> {
+	try {
+		await access(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export async function syncRepoMirror(options: {
 	mirrorDir: string;
 	remoteUrl: string;
@@ -109,8 +118,8 @@ export async function syncRepoMirror(options: {
 	await withMirrorLock(
 		options.mirrorDir,
 		async () => {
-			if (!existsSync(join(options.mirrorDir, "HEAD"))) {
-				mkdirSync(options.mirrorDir, { recursive: true });
+			if (!(await pathExists(join(options.mirrorDir, "HEAD")))) {
+				await mkdir(options.mirrorDir, { recursive: true });
 				await runGit(["init", "--bare", "-q"], { cwd: options.mirrorDir, signal: options.signal });
 			}
 			if (uniqueRefs.length === 0) return;
@@ -245,19 +254,19 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 	// Writable work checkouts (!options.detached) run in a read-write sandbox and must not share
 	// object inodes with the persistent host mirror. Pre-existing directories are also preserved
 	// via git init + fetch instead of attempting git clone into them.
-	if (!options.detached || existsSync(resolvedDir)) {
+	if (!options.detached || (await pathExists(resolvedDir))) {
 		await checkoutFromMirrorWithFetch(options, mirrorRef);
 		return;
 	}
 
-	mkdirSync(dirname(resolvedDir), { recursive: true });
+	await mkdir(dirname(resolvedDir), { recursive: true });
 	try {
 		await runGit(
 			["clone", "--local", "--no-checkout", "--no-tags", "-q", "--", resolvedMirrorDir, resolvedDir],
 			{ cwd: dirname(resolvedDir), signal: options.signal },
 		);
 	} catch (error) {
-		rmSync(resolvedDir, { recursive: true, force: true });
+		await rm(resolvedDir, { recursive: true, force: true });
 		if (isAbortError(error, options.signal)) {
 			throw options.signal?.aborted ? abortError(options.signal) : error;
 		}
@@ -315,5 +324,5 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 	}
 
 	await runInCheckout(["checkout", "-q", "--detach", checkoutTarget]);
-	addLocalExclude(resolvedDir);
+	await addLocalExclude(resolvedDir);
 }

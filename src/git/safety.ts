@@ -1,16 +1,5 @@
 import { randomUUID } from "node:crypto";
-import {
-	closeSync,
-	constants,
-	fstatSync,
-	ftruncateSync,
-	lstatSync,
-	mkdtempSync,
-	openSync,
-	realpathSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
+import { constants, lstat, mkdtemp, open, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assertSafeCheckoutParents, removeCheckoutPath } from "../checkout-path.ts";
@@ -19,22 +8,22 @@ import { runGit } from "./exec.ts";
 export async function withGitAskpass<T>(
 	operation: (askpassPath: string) => Promise<T>,
 ): Promise<T> {
-	const directory = mkdtempSync(join(tmpdir(), "pig-askpass-"));
+	const directory = await mkdtemp(join(tmpdir(), "pig-askpass-"));
 	const askpassPath = join(directory, `${randomUUID()}.sh`);
-	writeFileSync(
-		askpassPath,
-		`#!/bin/sh
+	try {
+		await writeFile(
+			askpassPath,
+			`#!/bin/sh
 case "$1" in
   Username*) printf '%s\\n' "x-access-token" ;;
   *) printf '%s\\n' "$PIG_GIT_TOKEN" ;;
 esac
 `,
-		{ mode: 0o700 },
-	);
-	try {
+			{ mode: 0o700 },
+		);
 		return await operation(askpassPath);
 	} finally {
-		rmSync(directory, { recursive: true, force: true });
+		await rm(directory, { recursive: true, force: true });
 	}
 }
 
@@ -52,14 +41,14 @@ export function assertSafeGitRef(ref: string): void {
 	}
 }
 
-export function resetLocalGitConfig(cwd: string, fullName: string): void {
-	const realRoot = realpathSync(cwd);
-	const rootStat = lstatSync(realRoot);
+export async function resetLocalGitConfig(cwd: string, fullName: string): Promise<void> {
+	const realRoot = await realpath(cwd);
+	const rootStat = await lstat(realRoot);
 	const gitDir = resolve(realRoot, ".git");
 
 	let gitDirStat;
 	try {
-		gitDirStat = lstatSync(gitDir);
+		gitDirStat = await lstat(gitDir);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
 			throw new Error(`Refusing to reset Git config: .git directory does not exist in ${cwd}`);
@@ -80,7 +69,7 @@ export function resetLocalGitConfig(cwd: string, fullName: string): void {
 
 	let configStat;
 	try {
-		configStat = lstatSync(configPath);
+		configStat = await lstat(configPath);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
 			throw error;
@@ -103,9 +92,9 @@ export function resetLocalGitConfig(cwd: string, fullName: string): void {
 		constants.O_CREAT |
 		(constants.O_NOFOLLOW ?? 0) |
 		(constants.O_NONBLOCK ?? 0);
-	const fd = openSync(configPath, flags, 0o666);
+	const handle = await open(configPath, flags, 0o666);
 	try {
-		const opened = fstatSync(fd);
+		const opened = await handle.stat();
 		if (!opened.isFile()) {
 			throw new Error("Refusing to reset Git config: .git/config is not a regular file");
 		}
@@ -115,9 +104,8 @@ export function resetLocalGitConfig(cwd: string, fullName: string): void {
 		if (opened.nlink !== 1) {
 			throw new Error("Refusing to reset Git config: .git/config was unlinked");
 		}
-		ftruncateSync(fd, 0);
-		writeFileSync(
-			fd,
+		await handle.truncate(0);
+		await handle.writeFile(
 			`[core]
 	repositoryformatversion = 0
 	filemode = true
@@ -128,7 +116,7 @@ export function resetLocalGitConfig(cwd: string, fullName: string): void {
 `,
 		);
 	} finally {
-		closeSync(fd);
+		await handle.close();
 	}
 }
 

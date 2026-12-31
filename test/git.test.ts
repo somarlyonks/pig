@@ -70,7 +70,7 @@ test("resets agent-controlled Git configuration", async () => {
 			join(directory, ".git", "config"),
 			'[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = https://evil.example/repo.git\n[credential]\n\thelper = "!steal"\n',
 		);
-		resetLocalGitConfig(directory, "acme/app");
+		await resetLocalGitConfig(directory, "acme/app");
 		const config = readFileSync(join(directory, ".git", "config"), "utf8");
 		assert.match(config, /url = https:\/\/github\.com\/acme\/app\.git/);
 		assert.doesNotMatch(config, /evil\.example/);
@@ -92,7 +92,7 @@ test("resetLocalGitConfig rejects symlinked .git/config targeting an existing ex
 		unlinkSync(join(repoDir, ".git", "config"));
 		symlinkSync(externalCanary, join(repoDir, ".git", "config"));
 
-		assert.throws(
+		await assert.rejects(
 			() => resetLocalGitConfig(repoDir, "acme/app"),
 			/symbolic link/,
 		);
@@ -113,7 +113,7 @@ test("resetLocalGitConfig rejects dangling symlinked .git/config without creatin
 		unlinkSync(join(repoDir, ".git", "config"));
 		symlinkSync(missingCanary, join(repoDir, ".git", "config"));
 
-		assert.throws(
+		await assert.rejects(
 			() => resetLocalGitConfig(repoDir, "acme/app"),
 			/symbolic link/,
 		);
@@ -123,7 +123,7 @@ test("resetLocalGitConfig rejects dangling symlinked .git/config without creatin
 	}
 });
 
-test("resetLocalGitConfig rejects symlinked .git directory", () => {
+test("resetLocalGitConfig rejects symlinked .git directory", async () => {
 	const root = temporaryDirectory();
 	try {
 		const repoDir = join(root, "repo");
@@ -134,7 +134,7 @@ test("resetLocalGitConfig rejects symlinked .git directory", () => {
 		writeFileSync(externalConfig, "[external]\n\tuntouched = true\n");
 		symlinkSync(externalDir, join(repoDir, ".git"));
 
-		assert.throws(
+		await assert.rejects(
 			() => resetLocalGitConfig(repoDir, "acme/app"),
 			/\.git is a symbolic link/,
 		);
@@ -157,7 +157,7 @@ test("resetLocalGitConfig rejects hard-linked .git/config without overwriting or
 		unlinkSync(join(repoDir, ".git", "config"));
 		linkSync(externalCanary, join(repoDir, ".git", "config"));
 
-		assert.throws(
+		await assert.rejects(
 			() => resetLocalGitConfig(repoDir, "acme/app"),
 			/hard-linked/,
 		);
@@ -176,7 +176,7 @@ test("resetLocalGitConfig recreates missing .git/config and rejects non-regular 
 
 		// Missing .git/config is recreated safely as a regular file.
 		unlinkSync(join(repoDir, ".git", "config"));
-		resetLocalGitConfig(repoDir, "acme/app");
+		await resetLocalGitConfig(repoDir, "acme/app");
 		const configPath = join(repoDir, ".git", "config");
 		assert.equal(lstatSync(configPath).isFile(), true);
 		assert.match(readFileSync(configPath, "utf8"), /url = https:\/\/github\.com\/acme\/app\.git/);
@@ -184,7 +184,7 @@ test("resetLocalGitConfig recreates missing .git/config and rejects non-regular 
 		// Directory at .git/config is rejected cleanly.
 		unlinkSync(configPath);
 		mkdirSync(configPath);
-		assert.throws(
+		await assert.rejects(
 			() => resetLocalGitConfig(repoDir, "acme/app"),
 			/not a regular file/,
 		);
