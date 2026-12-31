@@ -11,7 +11,7 @@ import {
 	RunnerCallQueueDoc,
 	type RunnerCallRecord,
 } from "../src/durable/outbound-runner.ts";
-import { RunnerBriefIndexDoc } from "../src/runner/brief-runtime.ts";
+import { RunnerBriefIndexDoc } from "../src/runner/docs.ts";
 import { createNoModels as noModels } from "./support/no-models.ts";
 
 function inspectDocumentRevisions(

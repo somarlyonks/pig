@@ -3,16 +3,10 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { Api, ApiKeyAuth, Model, Provider } from "@earendil-works/pi-ai";
-import { createProvider, type Models, type MutableModels } from "@earendil-works/pi-ai/models";
+import type { Models, MutableModels } from "@earendil-works/pi-ai/models";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
-import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import {
 	createRegistry,
-	defineDoc,
-	defineDocFamily,
-	defineExtension,
-	defineTool,
 	Harness,
 	type Conversation,
 	type ConversationId,
@@ -22,34 +16,27 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
-	createReadTool,
-	createWriteTool,
-} from "@earendil-works/pi-durable/tools";
-import {
 	extractJsonObject,
 	parseReviewContent,
 	parseReviewRecord,
 	type ReviewResult,
 } from "../agent/contract.ts";
-import { parseDiff, type DiffIndex } from "../diff.ts";
-import {
-	describeTurnFailure,
-	readConversationText,
-	runConversationTurn,
-} from "../durable/conversation-run.ts";
-import { harnessSettings } from "../durable/harness-policy.ts";
 import {
 	isCheckoutPathError,
 	readCheckoutTextFile,
 	removeCheckoutPath,
 	writeCheckoutFile,
 } from "../checkout-path.ts";
-import { RepoWorkspace } from "../durable/repo-workspace.ts";
-import { collectWorkResult } from "../jobs/work-artifact.ts";
+import {
+	describeTurnFailure,
+	readConversationText,
+	runConversationTurn,
+} from "../durable/conversation-run.ts";
+import { harnessSettings } from "../durable/harness-policy.ts";
 import { wrapModelsWithCacheRetention } from "../durable/prompt-cache.ts";
+import { RepoWorkspace } from "../durable/repo-workspace.ts";
 import {
 	MAX_DIFF_PARSE_BYTES,
-	RUNNER_MODEL_PROXY_PREFIX,
 	cancelledBriefResult,
 	caughtBriefResult,
 	defaultBranchRefusal,
@@ -66,328 +53,43 @@ import {
 	type WorkBriefRequest,
 	type WorkBriefResult,
 } from "../durable/runner-brief.ts";
-import {
-	createFindTool,
-	createGrepTool,
-	createWorkTools,
-	reviewWriteGuard,
-	textResult,
-	wrapCheckoutBoundedTool,
-} from "../durable/tools.ts";
+import { createWorkTools } from "../durable/tools.ts";
 import {
 	checkoutFromMirror,
-	DiffTooLargeError,
 	diffRange,
-	diffScoped,
 	headCommit,
 	repositoryUrl,
 	syncRepoMirror,
 	withGitAskpass,
 } from "../git.ts";
+import { collectWorkResult } from "../jobs/work-artifact.ts";
+import { asRecord } from "../json.ts";
 import type { Logger } from "../logger.ts";
 import { repoDigest } from "../repositories.ts";
-import { createSecretMaskingHook, SecretMasker, collectSecretsFromEnv } from "../secrets.ts";
+import { collectSecretsFromEnv, SecretMasker } from "../secrets.ts";
+import { BriefSlotSemaphore, resolveMaxConcurrentBriefs } from "./concurrency.ts";
+import {
+	RunnerBriefDoc,
+	RunnerBriefIndexDoc,
+	RunnerReviewGitDoc,
+	RunnerReviewSubmissionDoc,
+} from "./docs.ts";
+import { ensureProxiedProvider } from "./model-proxy.ts";
+import { prepareReviewSetup } from "./review-setup.ts";
 import {
 	resolveSandboxProviderFromEnv,
 	type BriefSandbox,
 	type BriefSandboxProvider,
 } from "./sandbox.ts";
-import { asRecord } from "../json.ts";
-import { errorMessage } from "../error-text.ts";
+import {
+	createRunnerReviewTools,
+	createSandboxBashTool,
+	createSubmitReviewTool,
+} from "./tools.ts";
 
 const REVIEW_WRAPUP_MAX_TURNS = 3;
 const REVIEW_WRAPUP_MIN_TIMEOUT_MS = 60_000;
 const BRIEF_RETENTION_MS = 24 * 60 * 60_000;
-
-export interface RunnerBriefIndexDocValue {
-	[key: string]: JsonValue;
-	entries: Record<string, number>;
-}
-
-export const RunnerBriefIndexDoc = defineDoc<RunnerBriefIndexDocValue>({
-	kind: "pig.runner-brief-index",
-	version: 1,
-	scope: "session",
-	initial: () => ({
-		entries: {},
-	}),
-	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 50,
-});
-
-interface RunnerReviewGitDocValue {
-	[key: string]: JsonValue;
-	mirrorDir: string;
-	baseSha: string;
-	headSha: string;
-}
-
-const RunnerReviewGitDoc = defineDoc<RunnerReviewGitDocValue>({
-	kind: "pig.runner-review-git",
-	version: 1,
-	scope: "conversation",
-	history: "latest",
-	fork: "current",
-	initial: () => ({
-		mirrorDir: "",
-		baseSha: "",
-		headSha: "",
-	}),
-	checkpointWhen: () => false,
-});
-
-interface RunnerReviewSubmissionDocValue {
-	[key: string]: JsonValue;
-	review: JsonValue | null;
-}
-
-const RunnerReviewSubmissionDoc = defineDoc<RunnerReviewSubmissionDocValue>({
-	kind: "pig.runner-review-submission",
-	version: 1,
-	scope: "conversation",
-	history: "latest",
-	fork: "current",
-	initial: () => ({
-		review: null,
-	}),
-	checkpointWhen: () => false,
-});
-
-const submitReviewSchema = {
-	type: "object",
-	properties: {
-		summary: { type: "string", description: "2-4 sentence review summary." },
-		verdict: {
-			type: "string",
-			enum: ["approve", "comment", "request_changes"],
-			description: "Final review verdict.",
-		},
-		findings: {
-			type: "array",
-			description: "Verified inline findings mapped to lines in the PR diff.",
-			items: {
-				type: "object",
-				properties: {
-					path: { type: "string" },
-					line: { type: "number" },
-					side: { type: "string", enum: ["LEFT", "RIGHT"] },
-					severity: { type: "string", enum: ["blocker", "issue", "nit"] },
-					body: { type: "string" },
-				},
-				required: ["path", "line", "side", "severity", "body"],
-				additionalProperties: false,
-			},
-		},
-	},
-	required: ["summary", "verdict", "findings"],
-	additionalProperties: false,
-} as const;
-
-const sandboxBashSchema = {
-	type: "object",
-	properties: {
-		command: { type: "string", description: "Shell command to execute inside the isolated microVM at /work." },
-		timeout: { type: "number", description: "Optional timeout in seconds (default 120, max 600)." },
-	},
-	required: ["command"],
-	additionalProperties: false,
-} as const;
-
-function createSubmitReviewTool(): ReturnType<typeof defineTool> {
-	return defineTool({
-		name: "submit_review",
-		description:
-			"Submit the final structured code review (summary, verdict, findings). Works even when the repository checkout is mounted read-only.",
-		parameters: submitReviewSchema,
-		replay: "safe",
-		execute: async (args, api, context) => {
-			const parsed = parseReviewRecord(asRecord(args));
-			if (!parsed) {
-				return textResult(
-					"Invalid review payload: provide summary (string), verdict (approve|comment|request_changes), and findings array with path, line (>0), side (LEFT|RIGHT), severity (blocker|issue|nit), and body.",
-					true,
-				);
-			}
-			await api.commit(async (tx) => {
-				const doc = await tx.doc(RunnerReviewSubmissionDoc, api.conversationId);
-				doc.review = JSON.parse(JSON.stringify(parsed)) as JsonValue;
-				return undefined;
-			}, context);
-			return textResult(
-				`Review submitted (${parsed.verdict}, ${parsed.findings.length} finding${parsed.findings.length === 1 ? "" : "s"}). You may now finish with a brief confirmation.`,
-			);
-		},
-	});
-}
-
-function createSandboxBashTool(
-	lookupSandbox: (
-		conversationId: ConversationId,
-	) => { sandbox: BriefSandbox; signal: AbortSignal } | undefined,
-): ReturnType<typeof defineTool> {
-	return defineTool({
-		name: "bash",
-		description:
-			"Run a shell command inside the isolated per-brief Linux microVM at /work (standard git, rg, jq, etc. are available). Combine related read-only checks into compound commands to finish faster.",
-		parameters: sandboxBashSchema,
-		replay: "unsafe",
-		execute: async (args, api) => {
-			const entry = lookupSandbox(api.conversationId);
-			if (!entry) {
-				return textResult("No active sandbox is attached to this brief.", true);
-			}
-			const { command, timeout } = args as { command: string; timeout?: number };
-			const timeoutMs =
-				typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
-					? Math.round(timeout * 1000)
-					: undefined;
-			try {
-				const result = await entry.sandbox.exec({
-					command,
-					...(timeoutMs !== undefined ? { timeoutMs } : {}),
-					signal: entry.signal,
-				});
-				const suffix = result.truncated ? "\n…(output truncated)" : "";
-				const body =
-					result.exitCode === 0
-						? `${result.output || "(no output)"}${suffix}`
-						: `${result.output}${suffix}\n[exit code ${result.exitCode}]`;
-				return {
-					...textResult(body, result.exitCode !== 0),
-					details: { exitCode: result.exitCode, truncated: result.truncated },
-				};
-			} catch (error) {
-				return textResult(errorMessage(error), true);
-			}
-		},
-	});
-}
-
-const gitDiffSchema = {
-	type: "object",
-	properties: {
-		path: {
-			type: "string",
-			description: "Optional file or directory path relative to the repository root.",
-		},
-		commit: {
-			type: "string",
-			description: "Optional commit SHA to inspect its patch instead of the full PR range.",
-		},
-		statOnly: {
-			type: "boolean",
-			description: "When true, return only the --stat summary instead of full patch hunks.",
-		},
-		contextLines: {
-			type: "number",
-			description: "Unified diff context lines around each hunk (0-20, default 3).",
-		},
-		offset: {
-			type: "number",
-			description: "1-based starting line offset in the diff output (default 1).",
-		},
-		limit: {
-			type: "number",
-			description: "Maximum number of lines to return (1-1000, default 500).",
-		},
-	},
-	additionalProperties: false,
-} as const;
-
-function createGitDiffTool(): ReturnType<typeof defineTool> {
-	return defineTool({
-		name: "git_diff",
-		description:
-			"Read-only, shell-free Git diff against the local repository mirror (base...head or a specific commit). Call in parallel for multiple file paths instead of paginating the entire PR diff.",
-		parameters: gitDiffSchema,
-		replay: "safe",
-		execute: async (args, api, context) => {
-			const input = args as {
-				path?: string;
-				commit?: string;
-				statOnly?: boolean;
-				contextLines?: number;
-				offset?: number;
-				limit?: number;
-			};
-			const gitDoc = await api.snapshot(RunnerReviewGitDoc, api.conversationId, context);
-			if (!gitDoc?.mirrorDir || !gitDoc.baseSha || !gitDoc.headSha) {
-				return textResult("No review git context is available.", true);
-			}
-			try {
-				const result = await diffScoped({
-					cwd: gitDoc.mirrorDir,
-					base: gitDoc.baseSha,
-					head: gitDoc.headSha,
-					...(input.path !== undefined ? { path: input.path } : {}),
-					...(input.commit !== undefined ? { commit: input.commit } : {}),
-					...(input.statOnly !== undefined ? { statOnly: input.statOnly } : {}),
-					...(input.contextLines !== undefined ? { contextLines: input.contextLines } : {}),
-					...(input.offset !== undefined ? { offset: input.offset } : {}),
-					...(input.limit !== undefined ? { limit: input.limit } : {}),
-				});
-				if (!result.output) {
-					return textResult("(no diff)");
-				}
-				const footer = result.truncated
-					? result.totalLines !== undefined
-						? `\n…(truncated; showing ${result.returnedLines} of ${result.totalLines} lines. Pass offset/limit or a narrower path.)`
-						: `\n…(truncated; showing ${result.returnedLines} lines. Pass offset/limit or a narrower path.)`
-					: "";
-				return textResult(`${result.output}${footer}`);
-			} catch (error) {
-				return textResult(errorMessage(error), true);
-			}
-		},
-	});
-}
-
-function createRunnerReviewTools(
-	secrets: SecretMasker,
-	submitReview: ReturnType<typeof defineTool>,
-	sandboxBash?: ReturnType<typeof defineTool>,
-): Extension {
-	return defineExtension({
-		name: sandboxBash ? "pig.runner-sandbox-review-tools" : "pig.runner-review-tools",
-		tools: [
-			wrapCheckoutBoundedTool(createReadTool()),
-			createGrepTool(),
-			createFindTool(),
-			createGitDiffTool(),
-			...(sandboxBash
-				? [sandboxBash, submitReview]
-				: [submitReview, wrapCheckoutBoundedTool(createWriteTool())]),
-		],
-		hooks: sandboxBash
-			? [createSecretMaskingHook(secrets)]
-			: [reviewWriteGuard, createSecretMaskingHook(secrets)],
-	});
-}
-
-interface RunnerBriefDocValue {
-	[key: string]: JsonValue;
-	briefId: string;
-	kind: string;
-	status: "pending" | "completed";
-	conversationId: number | null;
-	result: JsonValue | null;
-	updatedAt: number;
-}
-
-const RunnerBriefDoc = defineDocFamily<RunnerBriefDocValue, null>({
-	kind: "pig.runner-brief",
-	version: 1,
-	scope: "session",
-	family: true,
-	initial: () => ({
-		briefId: "",
-		kind: "",
-		status: "pending",
-		conversationId: null,
-		result: null,
-		updatedAt: 0,
-	}),
-	checkpointWhen: () => false,
-});
 
 export interface RunnerBriefRuntimeOptions {
 	workspaceRoot: string;
@@ -420,217 +122,6 @@ function safeBriefDirName(briefId: string): string {
 	return sanitized;
 }
 
-function literalProxyAuth(token: string): ApiKeyAuth {
-	return {
-		name: "Worker model proxy token",
-		resolve: async () => ({ auth: { apiKey: token }, source: "worker model proxy" }),
-	};
-}
-
-function modelFromSpec(spec: BriefModelSpec, baseUrl: string): Model<Api> {
-	return {
-		id: spec.id,
-		name: spec.name,
-		api: spec.api as Api,
-		provider: spec.provider,
-		baseUrl,
-		reasoning: spec.reasoning,
-		input: [...spec.input],
-		cost: { ...spec.cost },
-		contextWindow: spec.contextWindow,
-		maxTokens: spec.maxTokens,
-		...(spec.compat ? { compat: spec.compat as never } : {}),
-		...(spec.thinkingLevelMap ? { thinkingLevelMap: spec.thinkingLevelMap as never } : {}),
-	} as Model<Api>;
-}
-
-/**
- * Registers or updates a provider on the runner's local `MutableModels` so all
- * LLM requests flow through the Worker's authenticated `/api/runner/model-proxy`
- * route. The runner never holds upstream provider API keys.
- */
-function ensureProxiedProvider(
-	models: MutableModels,
-	spec: BriefModelSpec,
-	pigUrl: string,
-	runnerToken: string,
-): void {
-	const baseUrl = `${pigUrl.replace(/\/+$/, "")}${RUNNER_MODEL_PROXY_PREFIX}${encodeURIComponent(spec.provider)}`;
-	const existing = models.getProvider(spec.provider);
-	const proxiedModel = modelFromSpec(spec, baseUrl);
-	const remappedExisting = existing
-		? existing
-				.getModels()
-				.filter((item) => item.id !== spec.id)
-				.map((item) => ({ ...item, baseUrl }))
-		: [];
-	const allModels = [proxiedModel, ...remappedExisting];
-
-	if (existing && spec.provider !== "gateway") {
-		const wrapped: Provider<Api> = {
-			...existing,
-			baseUrl,
-			auth: { apiKey: literalProxyAuth(runnerToken) },
-			getModels: () => allModels,
-		};
-		models.setProvider(wrapped);
-		return;
-	}
-
-	models.setProvider(
-		createProvider({
-			id: spec.provider,
-			name: `Worker proxy (${spec.provider})`,
-			baseUrl,
-			auth: { apiKey: literalProxyAuth(runnerToken) },
-			models: allModels,
-			api: openAICompletionsApi(),
-		}),
-	);
-}
-
-export type ReviewSetupResult =
-	| { status: "empty_diff" }
-	| { status: "diff_too_large" }
-	| { status: "aborted" }
-	| { status: "ready"; diffIndex: DiffIndex; sandbox: BriefSandbox | null };
-
-export interface ReviewSetupOptions {
-	signal: AbortSignal;
-	runDiff: (signal: AbortSignal) => Promise<string>;
-	runCheckout: (signal: AbortSignal) => Promise<void>;
-	startSandbox?: ((signal: AbortSignal) => Promise<BriefSandbox>) | undefined;
-	onSandboxStarted?: ((sandbox: BriefSandbox) => void) | undefined;
-	parseDiffFn?: ((diffText: string) => DiffIndex) | undefined;
-	maxDiffBytes?: number | undefined;
-}
-
-function invokeAsync<T>(fn: () => Promise<T>): Promise<T> {
-	try {
-		return fn();
-	} catch (error) {
-		return Promise.reject(error);
-	}
-}
-
-export async function prepareReviewSetup(options: ReviewSetupOptions): Promise<ReviewSetupResult> {
-	const {
-		signal,
-		runDiff,
-		runCheckout,
-		startSandbox,
-		onSandboxStarted,
-		parseDiffFn = parseDiff,
-		maxDiffBytes = MAX_DIFF_PARSE_BYTES,
-	} = options;
-
-	if (signal.aborted) {
-		return { status: "aborted" };
-	}
-
-	const setupController = new AbortController();
-	const setupSignal = AbortSignal.any([signal, setupController.signal]);
-
-	let firstError: unknown;
-	let hasFirstError = false;
-	let internalAbort = false;
-	const recordFailure = (error: unknown): void => {
-		if (!hasFirstError) {
-			hasFirstError = true;
-			firstError = error;
-		}
-		setupController.abort(error);
-	};
-
-	const settledDiff = invokeAsync(() => runDiff(setupSignal)).then(
-		(value) => ({ status: "fulfilled" as const, value }),
-		(error: unknown) => {
-			if (error instanceof DiffTooLargeError) {
-				internalAbort = true;
-				setupController.abort();
-				return { status: "diff_too_large" as const };
-			}
-			recordFailure(error);
-			return { status: "rejected" as const, reason: error };
-		},
-	);
-
-	const settledCheckout = invokeAsync(() => runCheckout(setupSignal)).then(
-		() => ({ status: "fulfilled" as const }),
-		(error: unknown) => {
-			if (!internalAbort) {
-				recordFailure(error);
-			}
-			return { status: "rejected" as const, reason: error };
-		},
-	);
-
-	const abortCheckoutAndReturn = async (
-		status: "empty_diff" | "diff_too_large",
-	): Promise<ReviewSetupResult> => {
-		internalAbort = true;
-		setupController.abort();
-		await settledCheckout;
-		if (signal.aborted) {
-			return { status: "aborted" };
-		}
-		if (hasFirstError) {
-			throw firstError;
-		}
-		return { status };
-	};
-
-	const diffOutcome = await settledDiff;
-	if (diffOutcome.status === "diff_too_large") {
-		return abortCheckoutAndReturn("diff_too_large");
-	}
-	if (diffOutcome.status === "rejected") {
-		await settledCheckout;
-		throw hasFirstError ? firstError : diffOutcome.reason;
-	}
-
-	const diffText = diffOutcome.value;
-	if (!diffText.trim()) {
-		return abortCheckoutAndReturn("empty_diff");
-	}
-
-	if (Buffer.byteLength(diffText, "utf8") > maxDiffBytes) {
-		return abortCheckoutAndReturn("diff_too_large");
-	}
-
-	const checkoutOutcome = await settledCheckout;
-	if (checkoutOutcome.status === "rejected") {
-		throw checkoutOutcome.reason;
-	}
-
-	if (signal.aborted) {
-		return { status: "aborted" };
-	}
-
-	const sandboxPromise: Promise<BriefSandbox | null> = startSandbox
-		? invokeAsync(() => startSandbox(setupSignal)).then((started) => {
-				onSandboxStarted?.(started);
-				return started;
-			})
-		: Promise.resolve(null);
-
-	let diffIndex: DiffIndex;
-	try {
-		diffIndex = parseDiffFn(diffText);
-	} catch (error) {
-		setupController.abort(error);
-		await sandboxPromise.catch(() => undefined);
-		throw error;
-	}
-
-	const sandbox = await sandboxPromise;
-	if (signal.aborted) {
-		return { status: "aborted" };
-	}
-
-	return { status: "ready", diffIndex, sandbox };
-}
-
 interface ActiveBriefControl {
 	controller: AbortController;
 	conversation: Conversation | null;
@@ -652,61 +143,6 @@ async function teardownControlHandles(
 	}
 	if (sandbox) {
 		await sandbox.close().catch(() => undefined);
-	}
-}
-
-function resolveMaxConcurrentBriefs(explicit: number | undefined): number {
-	if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1) {
-		return explicit;
-	}
-	const raw = process.env.PIG_RUNNER_MAX_BRIEFS?.trim();
-	if (raw) {
-		const parsed = Number.parseInt(raw, 10);
-		if (Number.isInteger(parsed) && parsed >= 1) return parsed;
-	}
-	return 5;
-}
-
-class BriefSlotSemaphore {
-	private active = 0;
-	private readonly waiters: Array<() => void> = [];
-	private readonly limit: number;
-
-	constructor(limit: number) {
-		this.limit = Math.max(1, limit);
-	}
-
-	async acquire(signal: AbortSignal): Promise<(() => void) | null> {
-		if (signal.aborted) return null;
-		if (this.active < this.limit) {
-			this.active += 1;
-			return this.makeReleaser();
-		}
-		return new Promise<(() => void) | null>((resolvePromise) => {
-			const wake = () => {
-				signal.removeEventListener("abort", onAbort);
-				this.active += 1;
-				resolvePromise(this.makeReleaser());
-			};
-			const onAbort = () => {
-				const index = this.waiters.indexOf(wake);
-				if (index >= 0) this.waiters.splice(index, 1);
-				resolvePromise(null);
-			};
-			this.waiters.push(wake);
-			signal.addEventListener("abort", onAbort, { once: true });
-		});
-	}
-
-	private makeReleaser(): () => void {
-		let released = false;
-		return () => {
-			if (released) return;
-			released = true;
-			this.active = Math.max(0, this.active - 1);
-			const next = this.waiters.shift();
-			if (next) next();
-		};
 	}
 }
 
