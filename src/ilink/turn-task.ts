@@ -34,7 +34,7 @@ import {
 	type IlinkTurnStatus,
 	type IlinkTurnValue,
 } from "./docs.ts";
-import type { IlinkMediaStore } from "./http.ts";
+import type { IlinkMediaStore } from "./contracts.ts";
 import { formatForWechat, splitForWechat, type IlinkMediaRef } from "./messages.ts";
 import { IlinkDeliveryError, type IlinkSender } from "./sender.ts";
 import { errorMessage } from "../error-text.ts";

@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { MemoryStorage } from "@earendil-works/pi-durable";
@@ -15,13 +17,13 @@ import {
 	DEFAULT_ILINK_MEDIA_COALESCE_MS,
 	cloudflareIlinkConfig,
 } from "../src/cloudflare/ilink-config.ts";
+import { isAllowedPeer, type IlinkMediaStore } from "../src/ilink/contracts.ts";
 import type { IlinkGitHubBridge } from "../src/ilink/github-tools.ts";
 import {
 	ILINK_ROUTE_PREFIX,
 	handleIlinkDoRequest,
 	ilinkDoRequest,
 	routeIlinkRequest,
-	type IlinkMediaStore,
 } from "../src/ilink/http.ts";
 import {
 	formatForWechat,
@@ -56,7 +58,6 @@ import { IlinkWorkerClient } from "../src/ilink/relay/worker-client.ts";
 import {
 	DEFAULT_ILINK_INSTRUCTIONS,
 	createIlinkRuntime,
-	isAllowedPeer,
 	type IlinkRuntime,
 } from "../src/ilink/runtime.ts";
 import {
@@ -3247,4 +3248,240 @@ test("downloadAndDecryptMedia enforces maxBytes via Content-Length and bounded s
 		},
 	);
 	assert.deepEqual(decrypted, plaintext);
+});
+
+test("src/ilink/ has zero import cycles and src/ilink/relay/ never pulls durable runtime modules", () => {
+	const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+	const ilinkDir = join(repoRoot, "src/ilink");
+	const relayDir = join(ilinkDir, "relay");
+
+	function collectTsFiles(dir: string): string[] {
+		const files: string[] = [];
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			const full = join(dir, entry.name);
+			if (entry.isDirectory()) {
+				files.push(...collectTsFiles(full));
+			} else if (entry.isFile() && entry.name.endsWith(".ts")) {
+				files.push(full);
+			}
+		}
+		return files.sort();
+	}
+
+	interface ParsedImport {
+		specifier: string;
+		isTypeOnly: boolean;
+	}
+
+	function parseModuleImports(filePath: string): ParsedImport[] {
+		const source = readFileSync(filePath, "utf8");
+		const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true);
+		const imports: ParsedImport[] = [];
+		const visit = (node: ts.Node) => {
+			if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+				const clause = node.importClause;
+				const isTypeOnly =
+					clause !== undefined &&
+					(clause.isTypeOnly ||
+						(clause.name === undefined &&
+							clause.namedBindings !== undefined &&
+							ts.isNamedImports(clause.namedBindings) &&
+							clause.namedBindings.elements.length > 0 &&
+							clause.namedBindings.elements.every((el) => el.isTypeOnly)));
+				imports.push({ specifier: node.moduleSpecifier.text, isTypeOnly });
+			} else if (
+				ts.isExportDeclaration(node) &&
+				node.moduleSpecifier &&
+				ts.isStringLiteral(node.moduleSpecifier)
+			) {
+				const isTypeOnly =
+					node.isTypeOnly ||
+					(node.exportClause !== undefined &&
+						ts.isNamedExports(node.exportClause) &&
+						node.exportClause.elements.length > 0 &&
+						node.exportClause.elements.every((el) => el.isTypeOnly));
+				imports.push({ specifier: node.moduleSpecifier.text, isTypeOnly });
+			}
+			ts.forEachChild(node, visit);
+		};
+		visit(sf);
+		return imports;
+	}
+
+	const toRepoRel = (filePath: string) => relative(repoRoot, filePath).replaceAll("\\", "/");
+	const ilinkFiles = collectTsFiles(ilinkDir);
+	const ilinkFileSet = new Set(ilinkFiles);
+
+	// 1. Detect any cycle (value or type) across all files in src/ilink/.
+	const state = new Map<string, "visiting" | "visited">();
+	const stack: string[] = [];
+	const cycles: string[] = [];
+
+	function dfs(filePath: string): void {
+		state.set(filePath, "visiting");
+		stack.push(filePath);
+		for (const imp of parseModuleImports(filePath)) {
+			if (!imp.specifier.startsWith(".")) continue;
+			const target = resolve(dirname(filePath), imp.specifier);
+			if (!ilinkFileSet.has(target)) continue;
+			const targetState = state.get(target);
+			if (targetState === "visiting") {
+				const cycleStart = stack.indexOf(target);
+				cycles.push([...stack.slice(cycleStart), target].map(toRepoRel).join(" -> "));
+			} else if (!targetState) {
+				dfs(target);
+			}
+		}
+		stack.pop();
+		state.set(filePath, "visited");
+	}
+
+	for (const file of ilinkFiles) {
+		if (!state.has(file)) dfs(file);
+	}
+	assert.deepEqual(cycles, [], `Expected zero import cycles under src/ilink/, found: ${cycles.join("; ")}`);
+
+	// 2. Verify src/ilink/relay/ has zero imports from runtime.ts or docs.ts.
+	const forbiddenDirectTargets = new Set(["src/ilink/runtime.ts", "src/ilink/docs.ts"]);
+	for (const file of collectTsFiles(relayDir)) {
+		for (const imp of parseModuleImports(file)) {
+			if (imp.specifier.startsWith(".")) {
+				const targetRel = toRepoRel(resolve(dirname(file), imp.specifier));
+				assert.equal(
+					forbiddenDirectTargets.has(targetRel),
+					false,
+					`${toRepoRel(file)} must not import ${targetRel}`,
+				);
+			}
+			assert.notEqual(
+				imp.specifier,
+				"@earendil-works/pi-durable",
+				`${toRepoRel(file)} must not import @earendil-works/pi-durable`,
+			);
+		}
+	}
+
+	// 3. Trace transitive value imports from src/ilink/relay/main.ts.
+	const relayEntry = join(relayDir, "main.ts");
+	const visitedLocal = new Set<string>();
+	const externalModules = new Set<string>();
+	const queue: string[] = [relayEntry];
+	while (queue.length > 0) {
+		const current = queue.shift()!;
+		if (visitedLocal.has(current)) continue;
+		visitedLocal.add(current);
+		for (const imp of parseModuleImports(current)) {
+			if (imp.isTypeOnly) continue;
+			if (imp.specifier.startsWith(".")) {
+				queue.push(resolve(dirname(current), imp.specifier));
+			} else {
+				externalModules.add(imp.specifier);
+			}
+		}
+	}
+	const localModules = [...visitedLocal].map(toRepoRel).sort();
+	assert.equal(localModules.includes("src/ilink/runtime.ts"), false);
+	assert.equal(localModules.includes("src/ilink/docs.ts"), false);
+	assert.equal(localModules.includes("src/ilink/turn-task.ts"), false);
+	assert.equal(
+		localModules.some((mod) => mod.startsWith("src/durable/")),
+		false,
+		`Relay runtime graph must not include src/durable/* modules: ${localModules.join(", ")}`,
+	);
+	assert.equal(externalModules.has("@earendil-works/pi-durable"), false);
+	assert.equal(externalModules.has("@earendil-works/chord/context"), false);
+	assert.deepEqual([...externalModules].sort(), ["node:crypto", "node:http"]);
+});
+
+test("handleIlinkDoRequest validates operation/method once and handles outbox error paths", async () => {
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const runtime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender: new RecordingSender(),
+		config: {
+			modelSpec: "faux/faux-1",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 2,
+			turnTimeoutMs: 5_000,
+			maxDeliveryAttempts: 1,
+		},
+		logger: silentLogger(),
+	});
+	try {
+		const unknownRes = await handleIlinkDoRequest(new Request("https://ilink-do/unknown"), runtime);
+		assert.equal(unknownRes.status, 404);
+		assert.deepEqual(await unknownRes.json(), { error: "not found" });
+
+		const wrongMethodRes = await handleIlinkDoRequest(
+			new Request("https://ilink-do/state", { method: "POST" }),
+			runtime,
+		);
+		assert.equal(wrongMethodRes.status, 404);
+		assert.deepEqual(await wrongMethodRes.json(), { error: "not found" });
+
+		const noOutboxPollRes = await handleIlinkDoRequest(
+			ilinkDoRequest("outbox/poll", { method: "POST", body: JSON.stringify({ waitMs: 0 }) }),
+			runtime,
+		);
+		assert.equal(noOutboxPollRes.status, 404);
+		assert.deepEqual(await noOutboxPollRes.json(), {
+			error: "this iLink account uses inbound relay push",
+		});
+
+		const noOutboxAckRes = await handleIlinkDoRequest(
+			ilinkDoRequest("outbox/ack", { method: "POST", body: JSON.stringify({ id: "x" }) }),
+			runtime,
+		);
+		assert.equal(noOutboxAckRes.status, 404);
+		assert.deepEqual(await noOutboxAckRes.json(), {
+			error: "this iLink account uses inbound relay push",
+		});
+	} finally {
+		await runtime.shutdown();
+	}
+
+	const outbox = new OutboxBridge({ textTimeoutMs: 5_000, typingTimeoutMs: 2_000 });
+	const outboundRuntime = await createIlinkRuntime({
+		storage: new MemoryStorage(),
+		models,
+		sender: new OutboundRelaySender(outbox),
+		outbox,
+		config: {
+			modelSpec: "faux/faux-1",
+			thinking: null,
+			instructions: DEFAULT_ILINK_INSTRUCTIONS,
+			allowedUsers: "*",
+			maxTurns: 2,
+			turnTimeoutMs: 5_000,
+			maxDeliveryAttempts: 1,
+		},
+		logger: silentLogger(),
+	});
+	try {
+		const missingIdRes = await handleIlinkDoRequest(
+			ilinkDoRequest("outbox/ack", { method: "POST", body: JSON.stringify({}) }),
+			outboundRuntime,
+		);
+		assert.equal(missingIdRes.status, 400);
+		assert.deepEqual(await missingIdRes.json(), { error: "id is required" });
+
+		const ignoredAckRes = await handleIlinkDoRequest(
+			ilinkDoRequest("outbox/ack", { method: "POST", body: JSON.stringify({ id: "missing-item" }) }),
+			outboundRuntime,
+		);
+		assert.equal(ignoredAckRes.status, 200);
+		assert.deepEqual(await ignoredAckRes.json(), {
+			ok: true,
+			ignored: true,
+			activeTurns: 0,
+			nextWakeAt: null,
+		});
+	} finally {
+		await outboundRuntime.shutdown();
+	}
 });
