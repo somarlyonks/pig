@@ -152,10 +152,10 @@ function globToRegExp(glob: string): RegExp {
 	return new RegExp(out);
 }
 
-function matchesGlob(relPath: string, glob: string): boolean {
-	const normalized = relPath.replace(/\\/g, "/");
+export function compileGlobMatcher(glob: string): (relPath: string) => boolean {
 	const pattern = glob.includes("/") ? glob : `**/${glob}`;
-	return globToRegExp(pattern).test(normalized);
+	const regex = globToRegExp(pattern);
+	return (relPath: string) => regex.test(relPath.replace(/\\/g, "/"));
 }
 
 async function walkFiles(
@@ -456,9 +456,8 @@ export async function grepRepository(repoDir: string, options: GrepOptions): Pro
 	} else {
 		await walkFiles(rootReal, target, files, 5_000);
 	}
-	const candidates = options.glob
-		? files.filter((rel) => matchesGlob(rel, options.glob!))
-		: files;
+	const globMatcher = options.glob ? compileGlobMatcher(options.glob) : null;
+	const candidates = globMatcher ? files.filter(globMatcher) : files;
 	const hits: string[] = [];
 	let truncated = false;
 	for (let i = 0; i < candidates.length && !truncated; i += FS_BATCH_CONCURRENCY) {
@@ -639,13 +638,14 @@ async function listGitFiles(
 				maxBuffer: 4 * 1024 * 1024,
 			},
 		);
+		const globMatcher = options?.pattern ? compileGlobMatcher(options.pattern) : null;
 		const candidates: string[] = [];
 		for (const raw of stdout.split("\0")) {
 			const trimmed = raw.trim();
 			if (!trimmed) continue;
 			const normalized = trimmed.replace(/\\/g, "/");
 			if (normalized === ".git" || normalized.startsWith(".git/")) continue;
-			if (options?.pattern && !matchesGlob(normalized, options.pattern)) continue;
+			if (globMatcher && !globMatcher(normalized)) continue;
 			candidates.push(normalized);
 		}
 		candidates.sort((a, b) => PATH_COLLATOR.compare(a, b));
@@ -738,9 +738,8 @@ export async function findRepositoryFiles(repoDir: string, options: FindOptions 
 	} else {
 		walkTruncated = await walkFiles(rootReal, target, all, 10_000);
 	}
-	const filtered = options.pattern
-		? all.filter((file) => matchesGlob(file, options.pattern!))
-		: all;
+	const globMatcher = options.pattern ? compileGlobMatcher(options.pattern) : null;
+	const filtered = globMatcher ? all.filter(globMatcher) : all;
 	const truncated = walkTruncated || filtered.length > limit;
 	return { files: filtered.slice(0, limit), truncated };
 }
