@@ -574,13 +574,14 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 			createConcurrencyLimiter(
 				normalizeConcurrency(paginateOptions?.concurrency, DEFAULT_PAGINATION_CONCURRENCY),
 			);
+		const limiterConcurrency = normalizeConcurrency(limiter.maxConcurrency, 1);
 		const poolConcurrency =
 			paginateOptions?.concurrency !== undefined
 				? Math.min(
 						normalizeConcurrency(paginateOptions.concurrency, DEFAULT_PAGINATION_CONCURRENCY),
-						limiter.maxConcurrency,
+						limiterConcurrency,
 					)
-				: limiter.maxConcurrency;
+				: limiterConcurrency;
 
 		const results: unknown[] = [];
 		const visited = new Set<string>();
@@ -593,13 +594,13 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 
 		const linkHeader = response.headers["link"];
 		let nextUrl = extractLink(linkHeader, "next");
-		const lastUrl = extractLink(linkHeader, "last");
-		const parsedLast = lastUrl ? resolvePaginationUrl(lastUrl) : null;
 		if (!nextUrl) {
 			return results as PaginatedItem<D>[];
 		}
 
 		const parsedFirstNext = resolvePaginationUrl(nextUrl);
+		const lastUrl = extractLink(linkHeader, "last");
+		const parsedLast = lastUrl ? resolvePaginationUrl(lastUrl) : null;
 		const parallelUrls = parsedLast
 			? buildParallelPageUrls(parsedFirstNext, parsedLast, initialUrl)
 			: null;

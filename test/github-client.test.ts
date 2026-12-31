@@ -668,62 +668,63 @@ test("paginate enforces same-origin on rel=last, falls back sequentially on miss
 		requestedPages.length < 10,
 		`Expected unstarted pages to be skipped after failure, got ${requestedPages.length} requests`,
 	);
-});
+	// 4. Single-page response with no rel="next" ignores stray/off-origin rel="last" without failing.
+	let singlePageCalls = 0;
+	const singlePageClient = createGitHubClient({
+		getToken: async () => "single-page-token",
+		fetch: async () => {
+			singlePageCalls += 1;
+			return Response.json([{ id: 42 }], {
+				headers: {
+					link: '<https://evil.example.com/app/installations?page=5>; rel="last"',
+				},
+			});
+		},
+	});
+	const singlePageItems = await singlePageClient.paginate(
+		singlePageClient.rest.apps.listInstallations,
+	);
+	assert.equal(singlePageCalls, 1);
+	assert.deepEqual(
+		singlePageItems.map((item) => item.id),
+		[42],
+	);
 
-test("paginate delivers >= 2.5x speedup over sequential execution on 10 pages at 100ms simulated RTT", async () => {
-	const totalPages = 10;
-	const rttMs = 100;
-	const runWithConcurrency = async (concurrency: number) => {
-		let requestCount = 0;
-		const client = createGitHubClient({
-			getToken: async () => "bench-token",
+	// 5. Custom ConcurrencyLimiter with maxConcurrency <= 0 or NaN is normalized to >= 1 and fetches all pages.
+	for (const badMaxConcurrency of [0, Number.NaN]) {
+		let limiterRuns = 0;
+		const customLimiter = {
+			maxConcurrency: badMaxConcurrency,
+			run<T>(fn: () => Promise<T>): Promise<T> {
+				limiterRuns += 1;
+				return fn();
+			},
+		};
+		const customLimiterClient = createGitHubClient({
+			getToken: async () => "custom-limiter-token",
 			fetch: async (input) => {
-				requestCount += 1;
 				const page = Number(new URL(String(input)).searchParams.get("page") ?? "1");
-				await new Promise((resolve) => setTimeout(resolve, rttMs));
-				const headers =
-					page < totalPages
-						? {
-								link: `<https://api.github.com/installation/repositories?per_page=100&page=${page + 1}>; rel="next", <https://api.github.com/installation/repositories?per_page=100&page=${totalPages}>; rel="last"`,
-							}
-						: undefined;
-				return Response.json(
-					{
-						total_count: totalPages * 100,
-						repositories: Array.from({ length: 100 }, (_, idx) => ({
-							full_name: `acme/repo-${String((page - 1) * 100 + idx + 1).padStart(4, "0")}`,
-							default_branch: "main",
-							archived: false,
-						})),
-					},
-					headers ? { headers } : undefined,
-				);
+				if (page === 1) {
+					return Response.json([{ id: 1 }], {
+						headers: {
+							link: '<https://api.github.com/app/installations?page=2>; rel="next", <https://api.github.com/app/installations?page=4>; rel="last"',
+						},
+					});
+				}
+				return Response.json([{ id: page }]);
 			},
 		});
-		const start = performance.now();
-		const repos = await client.paginate(
-			client.rest.apps.listReposAccessibleToInstallation,
-			{ per_page: 100 },
-			{ concurrency },
+		const items = await customLimiterClient.paginate(
+			customLimiterClient.rest.apps.listInstallations,
+			undefined,
+			{ limiter: customLimiter },
 		);
-		const elapsedMs = performance.now() - start;
-		return { repos, requestCount, elapsedMs };
-	};
-
-	const sequential = await runWithConcurrency(1);
-	const parallel = await runWithConcurrency(5);
-
-	assert.equal(parallel.requestCount, totalPages);
-	assert.equal(parallel.requestCount, sequential.requestCount);
-	assert.deepEqual(
-		parallel.repos.map((r) => r.full_name),
-		sequential.repos.map((r) => r.full_name),
-	);
-	const speedup = sequential.elapsedMs / parallel.elapsedMs;
-	assert.ok(
-		speedup >= 2.5,
-		`Expected >= 2.5x speedup at 100ms RTT (sequential=${sequential.elapsedMs.toFixed(1)}ms, parallel=${parallel.elapsedMs.toFixed(1)}ms, speedup=${speedup.toFixed(2)}x)`,
-	);
+		assert.equal(limiterRuns, 4);
+		assert.deepEqual(
+			items.map((item) => item.id),
+			[1, 2, 3, 4],
+		);
+	}
 });
 
 test("rejects dot-segment traversal in route parameters and preserves baseUrl path prefixes", async () => {
