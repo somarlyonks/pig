@@ -9,8 +9,9 @@ import {
 } from "../dispatch/plan.ts";
 import { repoKey } from "../repositories.ts";
 import { planWebhook, type AdmissionPlan } from "../webhooks/plan.ts";
-import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc, RepoJobIndexDoc } from "./docs.ts";
+import { CommandDoc, DeliveryDoc, JobDoc, RepoJobIndexDoc } from "./docs.ts";
 import { upsertRepoJobIndex } from "./job-docs.ts";
+import { attachRepoChain } from "./repo-chain.ts";
 import type { JobTaskInput } from "./task-types.ts";
 
 export interface WebhookInput {
@@ -118,7 +119,6 @@ async function commitAdmission<S extends { phase: string }, R>(
 			// brief id, the checkout name — hangs off this one value, and folding on
 			// read is only for records written before the key was canonical.
 			const repo = repoKey(admission.repo);
-			const repoDoc = await tx.doc(RepoDoc, repo, null);
 			const jobIndex = await tx.doc(RepoJobIndexDoc, repo, null);
 			let markJobIndexInitialized = false;
 			if (!jobIndex.initialized) {
@@ -128,25 +128,26 @@ async function commitAdmission<S extends { phase: string }, R>(
 				);
 				markJobIndexInitialized = existing.items.length === 0;
 			}
-			const previousTaskId = admission.chained ? repoDoc.tailTaskId : null;
-			const taskInput: JobTaskInput = {
-				installationId: admission.installationId,
-				repo,
-				request: admission.request,
-				idempotencyKey: admission.idempotencyKey,
-				maxAttempts: admission.maxAttempts,
-				previousTaskId,
-				createdAt: admission.request.receivedAt,
+			const createAdmissionTask = (previousTaskId: number | null): Promise<number> => {
+				const taskInput: JobTaskInput = {
+					installationId: admission.installationId,
+					repo,
+					request: admission.request,
+					idempotencyKey: admission.idempotencyKey,
+					maxAttempts: admission.maxAttempts,
+					previousTaskId,
+					createdAt: admission.request.receivedAt,
+				};
+				return tx.createTask(deps.task, taskInput, {
+					ownership: { kind: "conversation" },
+					conversationId: deps.rootId,
+				});
 			};
-			taskId = await tx.createTask(deps.task, taskInput, {
-				ownership: { kind: "conversation" },
-				conversationId: deps.rootId,
-			});
+			taskId = admission.chained
+				? (await attachRepoChain(tx, repo, createAdmissionTask)).taskId
+				: await createAdmissionTask(null);
 			command.taskId = taskId;
 			command.at = options.now;
-			if (admission.chained) {
-				repoDoc.tailTaskId = taskId;
-			}
 			const jobDoc = await tx.doc(JobDoc, String(taskId), null);
 			jobDoc.status = "queued";
 			jobDoc.updatedAt = options.now;

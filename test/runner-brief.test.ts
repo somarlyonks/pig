@@ -2812,7 +2812,6 @@ test("LocalBriefRunner omits diffIndex on non-done/null-review runs and skips pu
 				files.set(path, content);
 			},
 			readTextFile: async (path: string) => files.get(path) ?? null,
-			initConversation: async () => {},
 		} as unknown as JobWorkspace;
 		return { workspace, files };
 	};
