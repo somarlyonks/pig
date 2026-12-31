@@ -80,36 +80,20 @@ function isOwnBot(login: string, appSlug: string): boolean {
 	return login.toLowerCase() === `${appSlug.toLowerCase()}[bot]`;
 }
 
-function isBot(login: string, type: string | null, appSlug: string): boolean {
-	if (type === "Bot") return true;
-	if (login.toLowerCase().endsWith("[bot]")) return true;
-	return isOwnBot(login, appSlug);
+function isBot(login: string, type: string | null): boolean {
+	return type === "Bot" || login.toLowerCase().endsWith("[bot]");
 }
 
-function controlAdmission(
-	input: CommandJobInput,
-	action: "help" | "cancel" | "notice",
-	message: string | null,
-): AdmissionPlan {
-	const request: JobRequest = {
-		kind: "control",
-		action,
-		message,
-		origin: "github",
-		actor: input.actor,
-		source: input.source,
-		trigger: input.trigger,
-		receivedAt: input.now,
-	};
-	return {
-		installationId: input.repo.installationId,
-		repo: input.repo.repo,
-		jobKind: "control",
-		request,
-		idempotencyKey: `${input.keyPrefix}:${action === "notice" ? "notice" : input.command.kind}`,
-		maxAttempts: 1,
-		chained: false,
-	};
+function resolveServedRepository(
+	payload: Record<string, unknown>,
+	servedRepos: readonly string[],
+): { ok: true; repo: RepositoryWebhook } | { ok: false; plan: WebhookPlan } {
+	const repo = resolveRepository(payload);
+	if (!repo) return { ok: false, plan: { kind: "ignore", reason: "missing installation" } };
+	if (!repoServed(servedRepos, repo.repo)) {
+		return { ok: false, plan: { kind: "ignore", reason: "repo not served" } };
+	}
+	return { ok: true, repo };
 }
 
 function buildCommentAdmission(input: CommandJobInput): AdmissionPlan {
@@ -127,25 +111,37 @@ function buildCommentAdmission(input: CommandJobInput): AdmissionPlan {
 		request: JobRequest,
 		maxAttempts: number,
 		chained = true,
+		idempotencyKey = key,
 	): AdmissionPlan => ({
 		installationId: input.repo.installationId,
 		repo: input.repo.repo,
 		jobKind,
 		request,
-		idempotencyKey: key,
+		idempotencyKey,
 		maxAttempts,
 		chained,
 	});
 
+	const control = (
+		action: "help" | "cancel" | "notice",
+		message: string | null,
+	): AdmissionPlan =>
+		admit(
+			"control",
+			{ kind: "control", action, message, source: input.source, ...base },
+			1,
+			false,
+			action === "notice" ? `${input.keyPrefix}:notice` : key,
+		);
+
 	switch (command.kind) {
 		case "help":
-			return controlAdmission(input, "help", null);
+			return control("help", null);
 		case "cancel":
-			return { ...controlAdmission(input, "cancel", null), idempotencyKey: key };
+			return control("cancel", null);
 		case "review": {
 			if (input.source.type !== "pull_request") {
-				return controlAdmission(
-					input,
+				return control(
 					"notice",
 					"Reviews run on pull requests. Comment `@pig review` on a PR to review it.",
 				);
@@ -193,8 +189,80 @@ function buildCommentAdmission(input: CommandJobInput): AdmissionPlan {
 				2,
 			);
 		case "invalid":
-			return controlAdmission(input, "notice", command.message);
+			return control("notice", command.message);
 	}
+}
+
+interface CommentTarget {
+	source: IssueAnchor | PullRequestAnchor;
+	threadBody: string | null;
+	reviewComment: TriggerContext["reviewComment"];
+	keyPrefix: string;
+}
+
+function planCommentWebhook(
+	payload: Record<string, unknown>,
+	appSlug: string,
+	now: number,
+	allowedActors: readonly string[],
+	servedRepos: readonly string[],
+	options: {
+		malformedReason: string;
+		extractTarget: (
+			repo: RepositoryWebhook,
+			comment: Record<string, unknown>,
+			commentId: number,
+			body: string,
+		) => CommentTarget | null;
+	},
+): WebhookPlan {
+	if (asString(payload.action) !== "created") {
+		return { kind: "ignore", reason: "action" };
+	}
+	const resolved = resolveServedRepository(payload, servedRepos);
+	if (!resolved.ok) return resolved.plan;
+	const { repo } = resolved;
+
+	const comment = asRecord(payload.comment);
+	const user = asRecord(comment?.user);
+	const commentId = asNumber(comment?.id);
+	const body = asString(comment?.body);
+	const login = asString(user?.login);
+	const userType = asString(user?.type);
+	const target =
+		comment && commentId !== null && body && login
+			? options.extractTarget(repo, comment, commentId, body)
+			: null;
+	if (!comment || commentId === null || !body || !login || !target) {
+		return { kind: "ignore", reason: options.malformedReason };
+	}
+	if (isBot(login, userType)) {
+		return { kind: "ignore", reason: "bot author" };
+	}
+	if (!actorAllowed(allowedActors, login)) {
+		return { kind: "ignore", reason: "actor not allowed" };
+	}
+	const command = parseMentionCommand(body, appSlug);
+	if (!command) return { kind: "ignore", reason: "no mention" };
+
+	return {
+		kind: "admit",
+		admission: buildCommentAdmission({
+			repo,
+			actor: login,
+			source: target.source,
+			threadBody: target.threadBody,
+			trigger: {
+				commentId,
+				commentBody: body,
+				commentAuthor: login,
+				reviewComment: target.reviewComment,
+			},
+			command,
+			keyPrefix: target.keyPrefix,
+			now,
+		}),
+	};
 }
 
 function handleIssueComment(
@@ -204,57 +272,22 @@ function handleIssueComment(
 	allowedActors: readonly string[],
 	servedRepos: readonly string[],
 ): WebhookPlan {
-	if (asString(payload.action) !== "created") {
-		return { kind: "ignore", reason: "action" };
-	}
-	const repo = resolveRepository(payload);
-	if (!repo) return { kind: "ignore", reason: "missing installation" };
-	if (!repoServed(servedRepos, repo.repo)) {
-		return { kind: "ignore", reason: "repo not served" };
-	}
-
-	const issue = asRecord(payload.issue);
-	const comment = asRecord(payload.comment);
-	const user = asRecord(comment?.user);
-	const issueNumber = asNumber(issue?.number);
-	const commentId = asNumber(comment?.id);
-	const body = asString(comment?.body);
-	const login = asString(user?.login);
-	const userType = asString(user?.type);
-	if (!issue || !comment || issueNumber === null || commentId === null || !body || !login) {
-		return { kind: "ignore", reason: "malformed issue comment" };
-	}
-	if (isBot(login, userType, appSlug)) {
-		return { kind: "ignore", reason: "bot author" };
-	}
-	if (!actorAllowed(allowedActors, login)) {
-		return { kind: "ignore", reason: "actor not allowed" };
-	}
-	const command = parseMentionCommand(body, appSlug);
-	if (!command) return { kind: "ignore", reason: "no mention" };
-
-	const source: IssueAnchor | PullRequestAnchor = asRecord(issue.pull_request)
-		? { type: "pull_request", number: issueNumber, title: asString(issue.title) }
-		: { type: "issue", number: issueNumber, title: asString(issue.title) };
-	const trigger: TriggerContext = {
-		commentId,
-		commentBody: body,
-		commentAuthor: login,
-		reviewComment: null,
-	};
-	return {
-		kind: "admit",
-		admission: buildCommentAdmission({
-			repo,
-			actor: login,
-			source,
-			threadBody: asString(issue.body),
-			trigger,
-			command,
-			keyPrefix: `comment:${repo.repo}:${commentId}`,
-			now,
-		}),
-	};
+	return planCommentWebhook(payload, appSlug, now, allowedActors, servedRepos, {
+		malformedReason: "malformed issue comment",
+		extractTarget: (repo, _comment, commentId) => {
+			const issue = asRecord(payload.issue);
+			const issueNumber = asNumber(issue?.number);
+			if (!issue || issueNumber === null) return null;
+			return {
+				source: asRecord(issue.pull_request)
+					? { type: "pull_request", number: issueNumber, title: asString(issue.title) }
+					: { type: "issue", number: issueNumber, title: asString(issue.title) },
+				threadBody: asString(issue.body),
+				reviewComment: null,
+				keyPrefix: `comment:${repo.repo}:${commentId}`,
+			};
+		},
+	});
 }
 
 function handleReviewComment(
@@ -264,69 +297,27 @@ function handleReviewComment(
 	allowedActors: readonly string[],
 	servedRepos: readonly string[],
 ): WebhookPlan {
-	if (asString(payload.action) !== "created") {
-		return { kind: "ignore", reason: "action" };
-	}
-	const repo = resolveRepository(payload);
-	if (!repo) return { kind: "ignore", reason: "missing installation" };
-	if (!repoServed(servedRepos, repo.repo)) {
-		return { kind: "ignore", reason: "repo not served" };
-	}
-
-	const comment = asRecord(payload.comment);
-	const user = asRecord(comment?.user);
-	const pullRequest = asRecord(payload.pull_request);
-	const commentId = asNumber(comment?.id);
-	const body = asString(comment?.body);
-	const login = asString(user?.login);
-	const userType = asString(user?.type);
-	let number = asNumber(pullRequest?.number);
-	if (number === null) {
-		const pullRequestUrl = asString(comment?.pull_request_url);
-		const match = pullRequestUrl ? /\/pulls\/(\d+)(?:$|[?#])/.exec(pullRequestUrl) : null;
-		number = match?.[1] ? Number(match[1]) : null;
-	}
-	if (!comment || commentId === null || number === null || !body || !login) {
-		return { kind: "ignore", reason: "malformed review comment" };
-	}
-	if (isBot(login, userType, appSlug)) {
-		return { kind: "ignore", reason: "bot author" };
-	}
-	if (!actorAllowed(allowedActors, login)) {
-		return { kind: "ignore", reason: "actor not allowed" };
-	}
-	const command = parseMentionCommand(body, appSlug);
-	if (!command) return { kind: "ignore", reason: "no mention" };
-
-	const path = asString(comment.path);
-	const line = asNumber(comment.line) ?? asNumber(comment.original_line);
-	const trigger: TriggerContext = {
-		commentId,
-		commentBody: body,
-		commentAuthor: login,
-		reviewComment:
-			path !== null
-				? {
-						id: commentId,
-						path,
-						line,
-						body,
-					}
-				: null,
-	};
-	return {
-		kind: "admit",
-		admission: buildCommentAdmission({
-			repo,
-			actor: login,
-			source: { type: "pull_request", number, title: asString(pullRequest?.title) },
-			threadBody: asString(pullRequest?.body),
-			trigger,
-			command,
-			keyPrefix: `review-comment:${repo.repo}:${commentId}`,
-			now,
-		}),
-	};
+	return planCommentWebhook(payload, appSlug, now, allowedActors, servedRepos, {
+		malformedReason: "malformed review comment",
+		extractTarget: (repo, comment, commentId, body) => {
+			const pullRequest = asRecord(payload.pull_request);
+			let number = asNumber(pullRequest?.number);
+			if (number === null) {
+				const pullRequestUrl = asString(comment.pull_request_url);
+				const match = pullRequestUrl ? /\/pulls\/(\d+)(?:$|[?#])/.exec(pullRequestUrl) : null;
+				number = match?.[1] ? Number(match[1]) : null;
+			}
+			if (number === null) return null;
+			const path = asString(comment.path);
+			const line = asNumber(comment.line) ?? asNumber(comment.original_line);
+			return {
+				source: { type: "pull_request", number, title: asString(pullRequest?.title) },
+				threadBody: asString(pullRequest?.body),
+				reviewComment: path !== null ? { id: commentId, path, line, body } : null,
+				keyPrefix: `review-comment:${repo.repo}:${commentId}`,
+			};
+		},
+	});
 }
 
 const AUTO_REVIEW_ACTIONS = new Set(["opened", "reopened", "synchronize", "ready_for_review"]);
@@ -342,11 +333,9 @@ function handlePullRequest(
 	if (!action || !AUTO_REVIEW_ACTIONS.has(action)) {
 		return { kind: "ignore", reason: "action" };
 	}
-	const repo = resolveRepository(payload);
-	if (!repo) return { kind: "ignore", reason: "missing installation" };
-	if (!repoServed(servedRepos, repo.repo)) {
-		return { kind: "ignore", reason: "repo not served" };
-	}
+	const resolved = resolveServedRepository(payload, servedRepos);
+	if (!resolved.ok) return resolved.plan;
+	const { repo } = resolved;
 	const pullRequest = asRecord(payload.pull_request);
 	const head = asRecord(pullRequest?.head);
 	const user = asRecord(pullRequest?.user);
@@ -360,7 +349,7 @@ function handlePullRequest(
 	if (isOwnBot(login, appSlug)) {
 		return { kind: "ignore", reason: "own pull request" };
 	}
-	if (isBot(login, userType, appSlug)) {
+	if (isBot(login, userType)) {
 		// External bots only trigger automatic reviews when explicitly named in
 		// PIG_ALLOWED_ACTORS; an empty allowlist never admits bot-authored PRs.
 		if (!isExplicitlyAllowed(allowedActors, login)) {

@@ -73,8 +73,4 @@ export class RepoConfigLoader {
 		});
 		return result.config;
 	}
-
-	invalidate(repoFullName: string): void {
-		this.cache.delete(repoFullName);
-	}
 }

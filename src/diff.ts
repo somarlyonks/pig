@@ -61,9 +61,6 @@ function pathFromDiffGitHeader(line: string): string | null {
 		return unquoteGitPath(`"${quoted[2]}"`);
 	}
 	const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-	if (match?.[1] && match[1] === match[2]) {
-		return unquoteGitPath(match[1]);
-	}
 	if (match?.[2]) {
 		return unquoteGitPath(match[2]);
 	}
@@ -214,12 +211,7 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 			continue;
 		}
 
-		if (!inHunk || !current) {
-			if (line.startsWith("\\ No newline")) {
-				continue;
-			}
-			continue;
-		}
+		if (!inHunk || !current) continue;
 
 		if (line.startsWith("+")) {
 			if (rightLine > 0) current.rightLines.add(rightLine);

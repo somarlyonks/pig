@@ -68,11 +68,6 @@ function readNumber(params: Record<string, unknown>, name: string): number | nul
 	return typeof value === "number" && Number.isInteger(value) ? value : null;
 }
 
-function readBoolean(params: Record<string, unknown>, name: string): boolean | null {
-	const value = params[name];
-	return typeof value === "boolean" ? value : null;
-}
-
 function readChoice<T extends string>(
 	params: Record<string, unknown>,
 	name: string,
@@ -171,7 +166,7 @@ export function planDispatch(
 					kind: "control",
 					action: "cancel",
 					message: null,
-					source: repositorySource(),
+					source: { type: "repository", number: null, title: null },
 					...base,
 				},
 				{ maxAttempts: 1, chained: false },
@@ -222,8 +217,4 @@ export function planDispatch(
 		default:
 			return reject(400, `unknown capability: ${input.capability}`);
 	}
-}
-
-function repositorySource(): JobSource {
-	return { type: "repository", number: null, title: null };
 }
