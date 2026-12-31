@@ -1556,9 +1556,7 @@ function makeLocalBriefRunnerForTest(options: {
 		workspace: options.workspace,
 		context: {} as never,
 		remoteUrl: "https://github.com/acme/app.git",
-		getGitToken: async () => "",
 		addEvent: async () => {},
-		recordCacheMetrics: async () => {},
 	});
 }
 

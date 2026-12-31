@@ -1,13 +1,24 @@
-import type { RunnerBriefTransport } from "../jobs/brief.ts";
-import type { RunnerCrashHooks } from "./crash-hooks.ts";
 import type { RunnerBriefRequest, RunnerBriefResult } from "./runner-brief.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc } from "@earendil-works/pi-durable";
+
+/**
+ * What a Durable Object needs from the coding runner: one brief, and its
+ * cancellation. The runner reaches the Worker; the Worker never dials it.
+ */
+export interface RunnerBriefTransport {
+	runBrief(brief: RunnerBriefRequest, signal?: AbortSignal): Promise<RunnerBriefResult>;
+	cancelBrief(briefId: string): Promise<unknown>;
+}
 
 export interface RunnerCall {
 	id: string;
 	operation: string;
 	args: Record<string, unknown>;
+}
+
+export interface RunnerCrashHooks {
+	afterClaimBeforeReturn?: (call: RunnerCall) => void | Promise<void>;
 }
 
 /**

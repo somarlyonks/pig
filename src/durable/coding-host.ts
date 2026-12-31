@@ -1,5 +1,6 @@
 import type { Extension, HarnessOptions } from "@earendil-works/pi-durable";
-import type { BriefRunnerFactory, RunnerBriefTransport } from "../jobs/brief.ts";
+import type { LocalBriefRunnerFactory } from "./local-brief.ts";
+import type { RunnerBriefTransport } from "./outbound-runner.ts";
 import { JOB_TASK_NAME, ORCHESTRATION_TASK_NAME } from "./task-types.ts";
 import type { WorkspaceFactory } from "./workspace.ts";
 
@@ -16,7 +17,7 @@ export type CodingHost =
 			kind: "local";
 			workspaceFactory: WorkspaceFactory;
 			toolExtensions: { work: Extension; review: Extension };
-			briefRunnerFactory: BriefRunnerFactory;
+			briefRunnerFactory: LocalBriefRunnerFactory;
 			env: NonNullable<HarnessOptions["env"]>;
 	  }
 	| {
