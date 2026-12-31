@@ -1,5 +1,5 @@
 import type { Api, Model, ModelCost, ModelInputModality, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { ReviewResult, WorkResult } from "../agent/contract.ts";
+import type { ReviewFinding, ReviewResult, WorkResult } from "../agent/contract.ts";
 import type { DiffFile, DiffIndex } from "../diff.ts";
 import type { PromptCacheMetrics } from "./prompt-cache.ts";
 import type { WorkTarget } from "../jobs/types.ts";
@@ -138,17 +138,49 @@ function decodeLineRanges(
 	return lines;
 }
 
+function serializeDiffFile(file: DiffFile, format: DiffIndexFormat): SerializedDiffFile {
+	return {
+		path: file.path,
+		leftLines: format === "flat" ? [...file.leftLines] : encodeLineRanges(file.leftLines),
+		rightLines: format === "flat" ? [...file.rightLines] : encodeLineRanges(file.rightLines),
+	};
+}
+
+/**
+ * Collects candidate `DiffIndex` keys for review findings using the same
+ * trimming and leading `a/` / `b/` stripping rules as `normalizePath`, keeping
+ * both the raw trimmed path and stripped path so valid findings are never dropped.
+ */
+export function collectFindingDiffPaths(findings: readonly Pick<ReviewFinding, "path">[]): Set<string> {
+	const paths = new Set<string>();
+	for (const finding of findings) {
+		const trimmed = finding.path.trim();
+		if (!trimmed) continue;
+		paths.add(trimmed);
+		const withoutPrefix = trimmed.replace(/^[ab]\//, "");
+		if (withoutPrefix) {
+			paths.add(withoutPrefix);
+		}
+	}
+	return paths;
+}
+
 export function serializeDiffIndex(
 	index: DiffIndex,
 	format: DiffIndexFormat = "ranges",
+	pathFilter?: ReadonlySet<string>,
 ): SerializedDiffIndex {
 	const files: SerializedDiffFile[] = [];
-	for (const file of index.files.values()) {
-		files.push({
-			path: file.path,
-			leftLines: format === "flat" ? [...file.leftLines] : encodeLineRanges(file.leftLines),
-			rightLines: format === "flat" ? [...file.rightLines] : encodeLineRanges(file.rightLines),
-		});
+	if (pathFilter !== undefined) {
+		for (const path of pathFilter) {
+			const file = index.files.get(path);
+			if (!file) continue;
+			files.push(serializeDiffFile(file, format));
+		}
+	} else {
+		for (const file of index.files.values()) {
+			files.push(serializeDiffFile(file, format));
+		}
 	}
 	return {
 		files,

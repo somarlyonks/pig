@@ -39,6 +39,7 @@ import {
 	MAX_DIFF_PARSE_BYTES,
 	cancelledBriefResult,
 	caughtBriefResult,
+	collectFindingDiffPaths,
 	defaultBranchRefusal,
 	formatReviewContextJson,
 	incompleteBriefResult,
@@ -796,7 +797,15 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 						...reviewBriefResult(brief.briefId),
 						review,
 						finalText: run.finalText,
-						...(review ? { diffIndex: serializeDiffIndex(diffIndex, diffIndexFormat) } : {}),
+						...(review
+							? {
+									diffIndex: serializeDiffIndex(
+										diffIndex,
+										diffIndexFormat,
+										collectFindingDiffPaths(review.findings),
+									),
+								}
+							: {}),
 						...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 					};
 				},
