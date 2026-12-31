@@ -1,7 +1,7 @@
 import { readBoundedRequestBody } from "../bounded-body.ts";
 import { parseModelGateway } from "../durable/model-gateway.ts";
 import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
-import { constantTimeEquals } from "../webcrypto-auth.ts";
+import { requireRunnerBearer } from "../http-api.ts";
 import {
 	getCloudflareProvider,
 	type CloudflareProviderEnvKey,
@@ -117,14 +117,8 @@ export async function handleRunnerModelProxy(
 	url: URL,
 	fetchImpl: typeof fetch = fetch,
 ): Promise<Response> {
-	const expectedToken = env.PIG_RUNNER_TOKEN?.trim();
-	if (!expectedToken) {
-		return Response.json({ error: "no runner is configured" }, { status: 404 });
-	}
-	const provided = extractRunnerToken(request);
-	if (!provided || !(await constantTimeEquals(provided, expectedToken))) {
-		return Response.json({ error: "unauthorized" }, { status: 401 });
-	}
+	const denied = await requireRunnerBearer(request, env.PIG_RUNNER_TOKEN, extractRunnerToken);
+	if (denied) return denied;
 	if (!url.pathname.startsWith(RUNNER_MODEL_PROXY_PREFIX)) {
 		return Response.json({ error: "not found" }, { status: 404 });
 	}

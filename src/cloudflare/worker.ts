@@ -12,21 +12,39 @@ import { RUNNER_MODEL_PROXY_PREFIX } from "../durable/runner-brief.ts";
 import { r2MediaStore } from "./do-host.ts";
 import { handleRunner } from "./runner-complete.ts";
 import { createRunnerReposHandler } from "./runner-repos.ts";
-import { bearerEquals } from "../webcrypto-auth.ts";
+import {
+	json,
+	readBoundedJsonBody,
+	requireAdminBearer,
+	requireRunnerBearer,
+} from "../http-api.ts";
 import type { CloudflareEnv } from "./env.ts";
-import { json, requireRunnerBearer } from "./http.ts";
+import type { RepoNamespace } from "./http.ts";
 import { IlinkDurableObject } from "./ilink-do.ts";
 import { handleRunnerModelProxy } from "./model-proxy.ts";
 import { RepoDurableObject } from "./repo-do.ts";
 import { handleWebhook } from "./webhook.ts";
 import { errorMessage } from "../error-text.ts";
 
-function requireAdmin(request: Request, token: string | undefined): Response | null {
-	if (token && bearerEquals(request.headers.get("authorization"), token)) return null;
-	return json({ error: "not found" }, token ? 401 : 404);
-}
+type WorkerFetchHandler = NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>;
+type WorkerResponse = Awaited<ReturnType<WorkerFetchHandler>>;
 
 const handleRunnerRepos = createRunnerReposHandler();
+
+/**
+ * Bridges `@cloudflare/workers-types` and standard Fetch `Request`/`Response`
+ * types at the Worker entry boundary so route handlers stay portable.
+ */
+function adaptWorkerFetch(
+	handler: (request: Request, env: CloudflareEnv) => Promise<Response>,
+): WorkerFetchHandler {
+	return (request, env) =>
+		handler(request as unknown as Request, env) as unknown as Promise<WorkerResponse>;
+}
+
+function asRepoNamespace(namespace: CloudflareEnv["REPOS"]): RepoNamespace {
+	return namespace as unknown as RepoNamespace;
+}
 
 /**
  * Every repository-scoped route resolves its object here, so the canonical key
@@ -39,7 +57,7 @@ function stubFor(env: CloudflareEnv, repo: string) {
 }
 
 async function handleRunnerConnect(request: Request, env: CloudflareEnv, url: URL): Promise<Response> {
-	const denied = requireRunnerBearer(request, env.PIG_RUNNER_TOKEN);
+	const denied = await requireRunnerBearer(request, env.PIG_RUNNER_TOKEN);
 	if (denied) return denied;
 	if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
 		return json({ error: "expected WebSocket upgrade" }, 426);
@@ -50,8 +68,10 @@ async function handleRunnerConnect(request: Request, env: CloudflareEnv, url: UR
 }
 
 async function handleDispatch(request: Request, env: CloudflareEnv): Promise<Response> {
+	const body = await readBoundedJsonBody(request);
+	if (!body.ok) return body.response;
 	const parsed = parseDispatchEnvelope({
-		value: await request.json(),
+		value: body.value,
 		now: Date.now(),
 	});
 	if (!parsed.ok) return json({ error: parsed.error }, 400);
@@ -65,7 +85,7 @@ async function handleDispatch(request: Request, env: CloudflareEnv): Promise<Res
 }
 
 async function handleAdmin(request: Request, env: CloudflareEnv, url: URL): Promise<Response> {
-	const denied = requireAdmin(request, env.PIG_ADMIN_TOKEN);
+	const denied = await requireAdminBearer(request, env.PIG_ADMIN_TOKEN);
 	if (denied) return denied;
 	const repo = url.searchParams.get("repo");
 	if (!repo) {
@@ -100,98 +120,97 @@ async function handleAdmin(request: Request, env: CloudflareEnv, url: URL): Prom
 	);
 }
 
-const worker: ExportedHandler<CloudflareEnv> = {
-	async fetch(request, env): Promise<Response> {
-		const url = new URL(request.url);
-		try {
-			if (request.method === "GET" && url.pathname === "/healthz") {
-				return json({ ok: true, host: "cloudflare" });
+async function handleWorkerRequest(request: Request, env: CloudflareEnv): Promise<Response> {
+	const url = new URL(request.url);
+	try {
+		if (request.method === "GET" && url.pathname === "/healthz") {
+			return json({ ok: true, host: "cloudflare" });
+		}
+		if (request.method === "GET" && url.pathname === "/") {
+			return json({ name: "PiG", description: "Pi-durable In GitHub" });
+		}
+		if (url.pathname === "/api/github/webhooks") {
+			if (request.method !== "POST") {
+				return json({ error: "method not allowed" }, 405);
 			}
-			if (request.method === "GET" && url.pathname === "/") {
-				return json({ name: "PiG", description: "Pi-durable In GitHub" });
+			return await handleWebhook(request, {
+				...env,
+				REPOS: asRepoNamespace(env.REPOS),
+			});
+		}
+		if (request.method === "GET" && url.pathname === "/api/capabilities") {
+			const denied = await requireAdminBearer(request, env.PIG_ADMIN_TOKEN);
+			if (denied) return denied;
+			return json({
+				worker: { name: "PiG", version: "cloudflare" },
+				capabilities: PIG_CAPABILITIES,
+			});
+		}
+		if (url.pathname === "/api/runner/repos") {
+			return await handleRunnerRepos(request, env);
+		}
+		if (url.pathname === "/api/runner/connect") {
+			if (request.method !== "GET") {
+				return json({ error: "method not allowed" }, 405);
 			}
-			if (url.pathname === "/api/github/webhooks") {
-				if (request.method !== "POST") {
-					return json({ error: "method not allowed" }, 405);
-				}
-				return (await handleWebhook(
-					request as unknown as Request,
-					env as unknown as Parameters<typeof handleWebhook>[1],
-				)) as unknown as ReturnType<NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>>;
+			return await handleRunnerConnect(request, env, url);
+		}
+		if (url.pathname === "/api/runner/complete") {
+			if (request.method !== "POST") {
+				return json({ error: "method not allowed" }, 405);
 			}
-			if (request.method === "GET" && url.pathname === "/api/capabilities") {
-				const denied = requireAdmin(request, env.PIG_ADMIN_TOKEN);
-				if (denied) return denied;
-				return json({
-					worker: { name: "PiG", version: "cloudflare" },
-					capabilities: PIG_CAPABILITIES,
-				});
-			}
-			if (url.pathname === "/api/runner/repos") {
-				return await handleRunnerRepos(request, env);
-			}
-			if (url.pathname === "/api/runner/connect") {
-				if (request.method !== "GET") {
-					return json({ error: "method not allowed" }, 405);
-				}
-				return await handleRunnerConnect(request, env, url);
-			}
-			if (url.pathname === "/api/runner/complete") {
-				if (request.method !== "POST") {
-					return json({ error: "method not allowed" }, 405);
-				}
-				return (await handleRunner(
-					request as unknown as Request,
-					env as unknown as Parameters<typeof handleRunner>[1],
-					url.pathname.slice("/api".length),
-					url,
-				)) as unknown as ReturnType<NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>>;
-			}
-			if (url.pathname.startsWith(RUNNER_MODEL_PROXY_PREFIX)) {
-				return (await handleRunnerModelProxy(
-					request as unknown as Request,
-					env,
-					url,
-				)) as unknown as ReturnType<NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>>;
-			}
-			if (url.pathname === "/api/dispatch") {
-				if (request.method !== "POST") {
-					return json({ error: "method not allowed" }, 405);
-				}
-				const denied = requireAdmin(request, env.PIG_ADMIN_TOKEN);
-				if (denied) return denied;
-				return await handleDispatch(request, env);
-			}
-			if (url.pathname.startsWith(ILINK_ROUTE_PREFIX)) {
-				const namespace = env.ILINK;
-				if (!namespace) return json({ error: "not found" }, 404);
-				return (await routeIlinkRequest(request as unknown as Request, url, {
-					secret: env.PIG_ILINK_SECRET,
-					adminToken: env.PIG_ADMIN_TOKEN,
-					now: () => Date.now(),
-					...(env.ILINK_MEDIA ? { media: r2MediaStore(env.ILINK_MEDIA) } : {}),
-					forward: (account, operation, forward) => {
-						const stub = namespace.get(namespace.idFromName(account));
-						return stub.fetch(
-							ilinkDoRequest(operation, forward) as unknown as Parameters<typeof stub.fetch>[0],
-						) as unknown as Promise<Response>;
-					},
-				})) as unknown as ReturnType<NonNullable<ExportedHandler<CloudflareEnv>["fetch"]>>;
-			}
-			if (
-				request.method === "GET" &&
-				(url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/"))
-			) {
-				return await handleAdmin(request, env, url);
-			}
-			return json({ error: "not found" }, 404);
-		} catch (error) {
-			return json(
-				{ error: errorMessage(error) },
-				500,
+			return await handleRunner(
+				request,
+				{
+					...env,
+					REPOS: asRepoNamespace(env.REPOS),
+				},
+				url.pathname.slice("/api".length),
+				url,
 			);
 		}
-	},
+		if (url.pathname.startsWith(RUNNER_MODEL_PROXY_PREFIX)) {
+			return await handleRunnerModelProxy(request, env, url);
+		}
+		if (url.pathname === "/api/dispatch") {
+			if (request.method !== "POST") {
+				return json({ error: "method not allowed" }, 405);
+			}
+			const denied = await requireAdminBearer(request, env.PIG_ADMIN_TOKEN);
+			if (denied) return denied;
+			return await handleDispatch(request, env);
+		}
+		if (url.pathname.startsWith(ILINK_ROUTE_PREFIX)) {
+			const namespace = env.ILINK;
+			if (!namespace) return json({ error: "not found" }, 404);
+			return await routeIlinkRequest(request, url, {
+				secret: env.PIG_ILINK_SECRET,
+				adminToken: env.PIG_ADMIN_TOKEN,
+				now: () => Date.now(),
+				...(env.ILINK_MEDIA ? { media: r2MediaStore(env.ILINK_MEDIA) } : {}),
+				forward: (account, operation, forward) => {
+					const stub = namespace.get(namespace.idFromName(account));
+					return stub.fetch(ilinkDoRequest(operation, forward));
+				},
+			});
+		}
+		if (url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/")) {
+			if (request.method !== "GET") {
+				return json({ error: "method not allowed" }, 405);
+			}
+			return await handleAdmin(request, env, url);
+		}
+		return json({ error: "not found" }, 404);
+	} catch (error) {
+		return json(
+			{ error: errorMessage(error) },
+			500,
+		);
+	}
+}
+
+const worker: ExportedHandler<CloudflareEnv> = {
+	fetch: adaptWorkerFetch(handleWorkerRequest),
 };
 
 export { IlinkDurableObject, RepoDurableObject };
