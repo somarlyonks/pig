@@ -283,6 +283,449 @@ test("Worker model proxy authenticates runner token, blocks traversal, injects g
 	assert.equal(badGatewayRes.status, 404);
 });
 
+test("Worker model proxy streams known-length bodies, enforces exact length, and falls back when Content-Length is absent", async () => {
+	const { createServer } = await import("node:http");
+	const env = {
+		PIG_RUNNER_TOKEN: "runner-secret",
+		PIG_MODEL_GATEWAY: JSON.stringify({
+			baseUrl: "https://gateway.example.invalid/v1",
+			apiKey: "upstream-gateway-secret",
+			models: ["deepseek-v4"],
+		}),
+	};
+	const proxyUrl = new URL("https://pig.example/api/runner/model-proxy/gateway/v1/chat/completions");
+
+	// 1. Known-length request starts fetchImpl with ReadableStream + duplex:"half" + Content-Length
+	// before the final input chunk arrives.
+	const chunk1 = new TextEncoder().encode('{"model":"deepseek-v4",');
+	const chunk2 = new TextEncoder().encode('"messages":[]}');
+	const totalBytes = chunk1.byteLength + chunk2.byteLength;
+	let releaseFinalChunk!: () => void;
+	const finalChunkGate = new Promise<void>((resolve) => {
+		releaseFinalChunk = resolve;
+	});
+	let finalChunkSent = false;
+	const gatedStream = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			controller.enqueue(chunk1);
+			await finalChunkGate;
+			finalChunkSent = true;
+			controller.enqueue(chunk2);
+			controller.close();
+		},
+	});
+	let fetchCalledBeforeFinalChunk = false;
+	let streamedBodyText = "";
+	let streamedDuplex: string | undefined;
+	let streamedContentLength: string | null = null;
+	const streamedRes = await handleRunnerModelProxy(
+		new Request(proxyUrl, {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-type": "application/json",
+				"content-length": String(totalBytes),
+			},
+			body: gatedStream,
+			duplex: "half",
+		} as RequestInit),
+		env,
+		proxyUrl,
+		async (_input, init) => {
+			fetchCalledBeforeFinalChunk = !finalChunkSent;
+			streamedDuplex = (init as RequestInit & { duplex?: string } | undefined)?.duplex;
+			streamedContentLength = new Headers(init?.headers).get("content-length");
+			assert.ok(init?.body instanceof ReadableStream);
+			releaseFinalChunk();
+			streamedBodyText = await new Response(init.body).text();
+			return Response.json({ ok: true });
+		},
+	);
+	assert.equal(streamedRes.status, 200);
+	assert.equal(fetchCalledBeforeFinalChunk, true);
+	assert.equal(streamedDuplex, "half");
+	assert.equal(streamedContentLength, String(totalBytes));
+	assert.equal(streamedBodyText, '{"model":"deepseek-v4","messages":[]}');
+
+	// 2. Uses globalThis.FixedLengthStream when available (Cloudflare Workers runtime).
+	const globalRecord = globalThis as Record<string, unknown>;
+	const originalFixedLengthStream = globalRecord.FixedLengthStream;
+	const observedExpectedLengths: number[] = [];
+	class StubFixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
+		constructor(expectedLength: number) {
+			super();
+			observedExpectedLengths.push(expectedLength);
+		}
+	}
+	try {
+		globalRecord.FixedLengthStream = StubFixedLengthStream;
+		const payload = '{"ok":1}';
+		const flsRes = await handleRunnerModelProxy(
+			new Request(proxyUrl, {
+				method: "POST",
+				headers: {
+					authorization: "Bearer runner-secret",
+					"content-length": String(Buffer.byteLength(payload)),
+				},
+				body: payload,
+			}),
+			env,
+			proxyUrl,
+			async (_input, init) => {
+				assert.ok(init?.body instanceof ReadableStream);
+				assert.equal(await new Response(init.body).text(), payload);
+				return Response.json({ ok: true });
+			},
+		);
+		assert.equal(flsRes.status, 200);
+		assert.deepEqual(observedExpectedLengths, [Buffer.byteLength(payload)]);
+	} finally {
+		if (originalFixedLengthStream === undefined) {
+			delete globalRecord.FixedLengthStream;
+		} else {
+			globalRecord.FixedLengthStream = originalFixedLengthStream;
+		}
+	}
+
+	// 3. Spoofed Content-Length (more bytes than declared) errors outbound stream and cancels input.
+	let overflowCancelled = false;
+	const overflowSource = new ReadableStream<Uint8Array>(
+		{
+			start(controller) {
+				controller.enqueue(new Uint8Array(6));
+				controller.enqueue(new Uint8Array(6));
+				controller.close();
+			},
+			cancel() {
+				overflowCancelled = true;
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	await assert.rejects(
+		() =>
+			handleRunnerModelProxy(
+				new Request(proxyUrl, {
+					method: "POST",
+					headers: {
+						authorization: "Bearer runner-secret",
+						"content-length": "5",
+					},
+					body: overflowSource,
+					duplex: "half",
+				} as RequestInit),
+				env,
+				proxyUrl,
+				async (_input, init) => {
+					assert.ok(init?.body instanceof ReadableStream);
+					await new Response(init.body).arrayBuffer();
+					return Response.json({ ok: true });
+				},
+			),
+		/exceeded declared Content-Length/,
+	);
+	assert.equal(overflowCancelled, true);
+
+	// 4. Spoofed Content-Length (fewer bytes than declared) errors outbound stream on close.
+	const truncatedSource = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(new Uint8Array(3));
+			controller.close();
+		},
+	});
+	await assert.rejects(
+		() =>
+			handleRunnerModelProxy(
+				new Request(proxyUrl, {
+					method: "POST",
+					headers: {
+						authorization: "Bearer runner-secret",
+						"content-length": "5",
+					},
+					body: truncatedSource,
+					duplex: "half",
+				} as RequestInit),
+				env,
+				proxyUrl,
+				async (_input, init) => {
+					assert.ok(init?.body instanceof ReadableStream);
+					await new Response(init.body).arrayBuffer();
+					return Response.json({ ok: true });
+				},
+			),
+		/truncated before declared Content-Length/,
+	);
+
+	// 5. Declared Content-Length > 20 MiB cancels request.body and returns 413 without calling fetchImpl.
+	let oversizedPulled = 0;
+	let oversizedCancelled = false;
+	let oversizedFetchCalls = 0;
+	const oversizedSource = new ReadableStream<Uint8Array>(
+		{
+			pull(controller) {
+				oversizedPulled += 1024;
+				controller.enqueue(new Uint8Array(1024));
+			},
+			cancel() {
+				oversizedCancelled = true;
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	const oversizedDeclaredRes = await handleRunnerModelProxy(
+		new Request(proxyUrl, {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-length": String(20 * 1024 * 1024 + 1),
+			},
+			body: oversizedSource,
+			duplex: "half",
+		} as RequestInit),
+		env,
+		proxyUrl,
+		async () => {
+			oversizedFetchCalls += 1;
+			return Response.json({ ok: true });
+		},
+	);
+	assert.equal(oversizedDeclaredRes.status, 413);
+	assert.equal(oversizedPulled, 0);
+	assert.equal(oversizedCancelled, true);
+	assert.equal(oversizedFetchCalls, 0);
+
+	// 6. Declared Content-Length: 0 forwards Content-Length: 0 without a streaming pipeline.
+	let zeroCancelled = false;
+	let zeroBody: RequestInit["body"] | undefined = "sentinel";
+	let zeroDuplex: string | undefined = "sentinel";
+	let zeroContentLength: string | null = null;
+	const zeroSource = new ReadableStream<Uint8Array>({
+		cancel() {
+			zeroCancelled = true;
+		},
+	});
+	const zeroRes = await handleRunnerModelProxy(
+		new Request(proxyUrl, {
+			method: "POST",
+			headers: {
+				authorization: "Bearer runner-secret",
+				"content-length": "0",
+			},
+			body: zeroSource,
+			duplex: "half",
+		} as RequestInit),
+		env,
+		proxyUrl,
+		async (_input, init) => {
+			zeroBody = init?.body;
+			zeroDuplex = (init as RequestInit & { duplex?: string } | undefined)?.duplex;
+			zeroContentLength = new Headers(init?.headers).get("content-length");
+			return Response.json({ ok: true });
+		},
+	);
+	assert.equal(zeroRes.status, 200);
+	assert.equal(zeroCancelled, true);
+	assert.equal(zeroBody, undefined);
+	assert.equal(zeroDuplex, undefined);
+	assert.equal(zeroContentLength, "0");
+
+	// 7. Missing and malformed Content-Length fall back to readBoundedRequestBody with explicit Content-Length.
+	for (const headers of [
+		{ authorization: "Bearer runner-secret" },
+		{ authorization: "Bearer runner-secret", "content-length": "not-a-number" },
+	] as Record<string, string>[]) {
+		const fallbackPayload = '{"fallback":true}';
+		let fallbackBody: RequestInit["body"] | undefined;
+		let fallbackContentLength: string | null = null;
+		const fallbackRes = await handleRunnerModelProxy(
+			new Request(proxyUrl, {
+				method: "POST",
+				headers,
+				body: new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode(fallbackPayload));
+						controller.close();
+					},
+				}),
+				duplex: "half",
+			} as RequestInit),
+			env,
+			proxyUrl,
+			async (_input, init) => {
+				fallbackBody = init?.body;
+				fallbackContentLength = new Headers(init?.headers).get("content-length");
+				return Response.json({ ok: true });
+			},
+		);
+		assert.equal(fallbackRes.status, 200);
+		assert.ok(fallbackBody instanceof ArrayBuffer);
+		assert.equal(new TextDecoder().decode(fallbackBody), fallbackPayload);
+		assert.equal(fallbackContentLength, String(Buffer.byteLength(fallbackPayload)));
+	}
+
+	// Unknown-length streaming body > 20 MiB is rejected with 413 without calling fetchImpl.
+	let unknownOversizedSent = 0;
+	let unknownOversizedFetchCalls = 0;
+	const unknownOversizedStream = new ReadableStream<Uint8Array>(
+		{
+			pull(controller) {
+				if (unknownOversizedSent >= 21 * 1024 * 1024) {
+					controller.close();
+					return;
+				}
+				const size = 256 * 1024;
+				unknownOversizedSent += size;
+				controller.enqueue(new Uint8Array(size));
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	const unknownOversizedRes = await handleRunnerModelProxy(
+		new Request(proxyUrl, {
+			method: "POST",
+			headers: { authorization: "Bearer runner-secret" },
+			body: unknownOversizedStream,
+			duplex: "half",
+		} as RequestInit),
+		env,
+		proxyUrl,
+		async () => {
+			unknownOversizedFetchCalls += 1;
+			return Response.json({ ok: true });
+		},
+	);
+	assert.equal(unknownOversizedRes.status, 413);
+	assert.equal(unknownOversizedFetchCalls, 0);
+
+	// 8. Real HTTP/1.1 upstream receives explicit Content-Length and no Transfer-Encoding: chunked
+	// on both known-length streamed requests and unknown-length buffered fallback requests.
+	const receivedRequests: Array<{
+		contentLength: string | undefined;
+		transferEncoding: string | undefined;
+		body: string;
+	}> = [];
+	const upstreamServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (c: Buffer) => chunks.push(c));
+		req.on("end", () => {
+			receivedRequests.push({
+				contentLength: req.headers["content-length"],
+				transferEncoding: req.headers["transfer-encoding"],
+				body: Buffer.concat(chunks).toString("utf8"),
+			});
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end('{"ok":true}');
+		});
+	});
+	await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", () => resolve()));
+	try {
+		const addr = upstreamServer.address();
+		const port = typeof addr === "object" && addr ? addr.port : 0;
+		const httpEnv = {
+			PIG_RUNNER_TOKEN: "runner-secret",
+			PIG_MODEL_GATEWAY: JSON.stringify({
+				baseUrl: `http://127.0.0.1:${port}/v1`,
+				apiKey: "upstream-secret",
+				models: ["deepseek-v4"],
+			}),
+		};
+		const knownBody = '{"mode":"streamed"}';
+		const knownHttpRes = await handleRunnerModelProxy(
+			new Request(proxyUrl, {
+				method: "POST",
+				headers: {
+					authorization: "Bearer runner-secret",
+					"content-type": "application/json",
+					"content-length": String(Buffer.byteLength(knownBody)),
+				},
+				body: new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode(knownBody));
+						controller.close();
+					},
+				}),
+				duplex: "half",
+			} as RequestInit),
+			httpEnv,
+			proxyUrl,
+		);
+		assert.equal(knownHttpRes.status, 200);
+		await knownHttpRes.text();
+
+		const unknownBody = '{"mode":"buffered"}';
+		const unknownHttpRes = await handleRunnerModelProxy(
+			new Request(proxyUrl, {
+				method: "POST",
+				headers: {
+					authorization: "Bearer runner-secret",
+					"content-type": "application/json",
+				},
+				body: new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode(unknownBody));
+						controller.close();
+					},
+				}),
+				duplex: "half",
+			} as RequestInit),
+			httpEnv,
+			proxyUrl,
+		);
+		assert.equal(unknownHttpRes.status, 200);
+		await unknownHttpRes.text();
+
+		assert.deepEqual(receivedRequests, [
+			{
+				contentLength: String(Buffer.byteLength(knownBody)),
+				transferEncoding: undefined,
+				body: knownBody,
+			},
+			{
+				contentLength: String(Buffer.byteLength(unknownBody)),
+				transferEncoding: undefined,
+				body: unknownBody,
+			},
+		]);
+	} finally {
+		await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+	}
+
+	// 9. When fetchImpl rejects before reading init.body, the piped stream and source stream are cancelled.
+	let rejectCancelled = false;
+	const rejectSource = new ReadableStream<Uint8Array>(
+		{
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode('{"ok":true}'));
+			},
+			cancel() {
+				rejectCancelled = true;
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	await assert.rejects(
+		() =>
+			handleRunnerModelProxy(
+				new Request(proxyUrl, {
+					method: "POST",
+					headers: {
+						authorization: "Bearer runner-secret",
+						"content-length": "11",
+					},
+					body: rejectSource,
+					duplex: "half",
+				} as RequestInit),
+				env,
+				proxyUrl,
+				async () => {
+					throw new TypeError("connect ECONNREFUSED");
+				},
+			),
+		/connect ECONNREFUSED/,
+	);
+	assert.equal(rejectCancelled, true);
+});
+
 test("RunnerBriefRuntime runs one review brief locally, verifies idempotency, and runs work briefs with workflow guard", async () => {
 	const repo = await createMultiCommitRepo();
 	const wsRoot = mkdtempSync(join(tmpdir(), "pig-brief-runtime-"));
