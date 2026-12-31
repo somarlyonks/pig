@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { access, lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { delimiter, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { isSafeRepositoryPath } from "./diff.ts";
 import { errorMessage } from "./error-text.ts";
 import { buildShellEnvironment } from "./shell-env.ts";
+import { runSpawnStream } from "./spawn-stream.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -260,106 +261,38 @@ type RipgrepStreamOutcome =
 	| { kind: "error"; message: string }
 	| { kind: "fallback" };
 
-function runRipgrepStream(
+async function runRipgrepStream(
 	rg: string,
 	args: string[],
 	cwd: string,
 	limit: number,
 	timeoutMs = SEARCH_TIMEOUT_MS,
 ): Promise<RipgrepStreamOutcome> {
-	return new Promise((resolveOutcome) => {
-		const child = spawn(rg, args, {
-			cwd,
-			env: buildShellEnvironment(),
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+	const decoder = new StringDecoder("utf8");
+	const budget = createGrepOutputBudget(limit);
+	let pendingLine = "";
+	let stopped = false;
 
-		const decoder = new StringDecoder("utf8");
-		const budget = createGrepOutputBudget(limit);
-		let pendingLine = "";
-		let stoppedEarly = false;
-		let timedOut = false;
-		let settled = false;
+	const processLine = (raw: string, stop?: () => void) => {
+		if (stopped || raw === "") return;
+		if (!budget.push(raw)) {
+			stopped = true;
+			stop?.();
+		}
+	};
 
-		const stderrChunks: Buffer[] = [];
-		let stderrBytes = 0;
-
-		let timeoutTimer: NodeJS.Timeout | undefined;
-		let killTimer: NodeJS.Timeout | undefined;
-
-		const clearTimers = () => {
-			if (timeoutTimer) {
-				clearTimeout(timeoutTimer);
-				timeoutTimer = undefined;
-			}
-			if (killTimer) {
-				clearTimeout(killTimer);
-				killTimer = undefined;
-			}
-		};
-
-		const settle = (outcome: RipgrepStreamOutcome) => {
-			if (settled) return;
-			settled = true;
-			clearTimers();
-			resolveOutcome(outcome);
-		};
-
-		const terminateChild = () => {
-			if (child.exitCode !== null || child.signalCode !== null) return;
-			try {
-				child.kill("SIGTERM");
-			} catch {
-				// Process may have already exited.
-			}
-			if (!killTimer) {
-				killTimer = setTimeout(() => {
-					if (child.exitCode === null && child.signalCode === null) {
-						try {
-							child.kill("SIGKILL");
-						} catch {
-							// Process may have already exited.
-						}
-					}
-				}, RG_SIGKILL_GRACE_MS);
-				killTimer.unref();
-			}
-		};
-
-		const stopEarly = () => {
-			if (stoppedEarly) return;
-			stoppedEarly = true;
-			if (timeoutTimer) {
-				clearTimeout(timeoutTimer);
-				timeoutTimer = undefined;
-			}
-			child.stdout.destroy();
-			terminateChild();
-		};
-
-		const processLine = (raw: string) => {
-			if (stoppedEarly || raw === "") return;
-			if (!budget.push(raw)) {
-				stopEarly();
-			}
-		};
-
-		timeoutTimer = setTimeout(() => {
-			if (stoppedEarly || settled) return;
-			timedOut = true;
-			child.stdout.destroy();
-			terminateChild();
-		}, timeoutMs);
-		timeoutTimer.unref();
-
-		child.stdout.on("error", () => {});
-		child.stderr.on("error", () => {});
-
-		child.stdout.on("data", (chunk: Buffer) => {
-			if (stoppedEarly || timedOut) return;
+	const res = await runSpawnStream({
+		command: rg,
+		args,
+		cwd,
+		env: buildShellEnvironment(),
+		timeoutMs,
+		maxStderrBytes: RG_STDERR_MAX_BYTES,
+		sigkillGraceMs: RG_SIGKILL_GRACE_MS,
+		onStdoutChunk: (chunk, stop) => {
 			pendingLine += decoder.write(chunk);
 			let start = 0;
-			while (!stoppedEarly) {
+			while (!stopped) {
 				const nl = pendingLine.indexOf("\n", start);
 				if (nl === -1) break;
 				const raw =
@@ -367,55 +300,34 @@ function runRipgrepStream(
 						? pendingLine.slice(start, nl - 1)
 						: pendingLine.slice(start, nl);
 				start = nl + 1;
-				processLine(raw);
+				processLine(raw, stop);
 			}
-			pendingLine = stoppedEarly ? "" : pendingLine.slice(start);
-		});
-
-		child.stderr.on("data", (chunk: Buffer) => {
-			if (stderrBytes >= RG_STDERR_MAX_BYTES) return;
-			const remaining = RG_STDERR_MAX_BYTES - stderrBytes;
-			const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-			stderrChunks.push(slice);
-			stderrBytes += slice.length;
-		});
-
-		child.on("error", () => {
-			settle({ kind: "fallback" });
-		});
-
-		child.on("close", (code) => {
-			if (stoppedEarly) {
-				settle({ kind: "ok", result: budget.result(true) });
-				return;
-			}
-			if (timedOut) {
-				settle({ kind: "fallback" });
-				return;
-			}
-			if (code === 0) {
-				pendingLine += decoder.end();
-				if (pendingLine !== "") {
-					const raw = pendingLine.endsWith("\r") ? pendingLine.slice(0, -1) : pendingLine;
-					processLine(raw);
-					pendingLine = "";
-				}
-				settle({ kind: "ok", result: budget.result() });
-				return;
-			}
-			if (code === 1) {
-				settle({ kind: "ok", result: { output: "", matches: 0, truncated: false } });
-				return;
-			}
-			// Exit code 2 means invalid regex or search error; surface cleanly.
-			const stderrText = Buffer.concat(stderrChunks, stderrBytes).toString("utf8").trim();
-			if (code === 2 && stderrText !== "") {
-				settle({ kind: "error", message: stderrText.slice(0, 500) });
-				return;
-			}
-			settle({ kind: "fallback" });
-		});
+			pendingLine = stopped ? "" : pendingLine.slice(start);
+		},
 	});
+
+	if (res.stoppedEarly) {
+		return { kind: "ok", result: budget.result(true) };
+	}
+	if (res.spawnError || res.timedOut) {
+		return { kind: "fallback" };
+	}
+	if (res.code === 0) {
+		pendingLine += decoder.end();
+		if (pendingLine !== "") {
+			processLine(pendingLine.endsWith("\r") ? pendingLine.slice(0, -1) : pendingLine);
+		}
+		return { kind: "ok", result: budget.result() };
+	}
+	if (res.code === 1) {
+		return { kind: "ok", result: { output: "", matches: 0, truncated: false } };
+	}
+	// Exit code 2 means invalid regex or search error; surface cleanly.
+	const stderrText = res.stderr.trim();
+	if (res.code === 2 && stderrText !== "") {
+		return { kind: "error", message: stderrText.slice(0, 500) };
+	}
+	return { kind: "fallback" };
 }
 
 /**
@@ -481,58 +393,49 @@ export async function grepRepository(repoDir: string, options: GrepOptions): Pro
 		}
 	};
 
+	const scanFile = async (idx: number, rel: string | undefined): Promise<string[]> => {
+		if (!rel || idx >= stopAtIndex) return [];
+		let content: string;
+		try {
+			const full = join(rootReal, rel);
+			const stats = await lstat(full);
+			if (
+				idx >= stopAtIndex ||
+				stats.isSymbolicLink() ||
+				!stats.isFile() ||
+				stats.size > MAX_FALLBACK_FILE_BYTES
+			) {
+				return [];
+			}
+			const buf = await readFile(full);
+			if (idx >= stopAtIndex || buf.includes(0)) return [];
+			content = buf.toString("utf8");
+		} catch {
+			return [];
+		}
+		const fileBudget = Math.max(1, limit + 1 - budget.matches);
+		const fileHits: string[] = [];
+		const lines = content.split(/\r?\n/);
+		for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+			const line = lines[lineIdx]!;
+			if (matcher.test(line)) {
+				fileHits.push(`${rel}:${lineIdx + 1}:${line}`);
+				if (fileHits.length >= fileBudget) {
+					if (idx + 1 < stopAtIndex) stopAtIndex = idx + 1;
+					break;
+				}
+			}
+		}
+		return fileHits;
+	};
+
 	const workerCount = Math.min(GREP_READ_CONCURRENCY, candidates.length);
 	await Promise.all(
 		Array.from({ length: workerCount }, async () => {
 			while (nextIndex < stopAtIndex) {
 				const idx = nextIndex;
 				nextIndex += 1;
-				const rel = candidates[idx];
-				if (!rel || idx >= stopAtIndex) {
-					completed.set(idx, []);
-					advanceCommitted();
-					continue;
-				}
-				let content: string;
-				try {
-					const full = join(rootReal, rel);
-					const stats = await lstat(full);
-					if (
-						idx >= stopAtIndex ||
-						stats.isSymbolicLink() ||
-						!stats.isFile() ||
-						stats.size > MAX_FALLBACK_FILE_BYTES
-					) {
-						completed.set(idx, []);
-						advanceCommitted();
-						continue;
-					}
-					const buf = await readFile(full);
-					if (idx >= stopAtIndex || buf.includes(0)) {
-						completed.set(idx, []);
-						advanceCommitted();
-						continue;
-					}
-					content = buf.toString("utf8");
-				} catch {
-					completed.set(idx, []);
-					advanceCommitted();
-					continue;
-				}
-				const fileBudget = Math.max(1, limit + 1 - budget.matches);
-				const fileHits: string[] = [];
-				const lines = content.split(/\r?\n/);
-				for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
-					const line = lines[lineIdx]!;
-					if (matcher.test(line)) {
-						fileHits.push(`${rel}:${lineIdx + 1}:${line}`);
-						if (fileHits.length >= fileBudget) {
-							if (idx + 1 < stopAtIndex) stopAtIndex = idx + 1;
-							break;
-						}
-					}
-				}
-				completed.set(idx, fileHits);
+				completed.set(idx, await scanFile(idx, candidates[idx]));
 				advanceCommitted();
 			}
 		}),

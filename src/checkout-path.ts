@@ -231,35 +231,21 @@ export async function isSafeReviewWriteTarget(rootDir: string, rawPath: string):
 		return false;
 	}
 
-	try {
-		const pigStats = await lstat(pigDir);
-		if (pigStats.isSymbolicLink() || !pigStats.isDirectory()) {
-			return false;
+	const isSafeOptionalEntry = async (target: string, kind: "dir" | "file"): Promise<boolean> => {
+		try {
+			const stats = await lstat(target);
+			const okType = kind === "dir" ? stats.isDirectory() : stats.isFile();
+			if (stats.isSymbolicLink() || !okType) return false;
+			return isWithinRoot(realRoot, await realpath(target));
+		} catch (error) {
+			return errorCode(error) === "ENOENT";
 		}
-		if (!isWithinRoot(realRoot, await realpath(pigDir))) {
-			return false;
-		}
-	} catch (error) {
-		if (errorCode(error) !== "ENOENT") {
-			return false;
-		}
-	}
+	};
 
-	try {
-		const reviewStats = await lstat(reviewFile);
-		if (reviewStats.isSymbolicLink() || !reviewStats.isFile()) {
-			return false;
-		}
-		if (!isWithinRoot(realRoot, await realpath(reviewFile))) {
-			return false;
-		}
-	} catch (error) {
-		if (errorCode(error) !== "ENOENT") {
-			return false;
-		}
-	}
-
-	return true;
+	return (
+		(await isSafeOptionalEntry(pigDir, "dir")) &&
+		(await isSafeOptionalEntry(reviewFile, "file"))
+	);
 }
 
 export interface SafeCheckoutParent {

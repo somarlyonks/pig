@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	appendFileSync,
@@ -22,6 +22,7 @@ import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { assertSafeCheckoutParents, removeCheckoutPath } from "./checkout-path.ts";
 import { isSafeRepositoryPath } from "./diff.ts";
+import { runSpawnStream } from "./spawn-stream.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -176,168 +177,43 @@ async function streamGitStdout(
 	}
 
 	const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
-
-	return await new Promise<StreamGitResult>((resolvePromise, rejectPromise) => {
-		const child = spawn("git", [...GIT_READONLY_FLAGS, ...args], {
-			cwd: options.cwd,
-			env: gitEnvironment(options.auth),
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-
-		const stderrChunks: Buffer[] = [];
-		let stderrBytes = 0;
-		let settled = false;
-		let stoppedEarly = false;
-		let timedOut = false;
-		let aborted = false;
-		let callbackError: unknown = undefined;
-		let hasCallbackError = false;
-		let killFallbackTimer: ReturnType<typeof setTimeout> | null = null;
-		let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
-
-		const terminateChild = (): void => {
-			if (!child.stdout.destroyed) {
-				child.stdout.destroy();
-			}
-			if (!child.stderr.destroyed) {
-				child.stderr.destroy();
-			}
-			if (child.exitCode === null && child.signalCode === null) {
-				try {
-					child.kill("SIGTERM");
-				} catch {
-					// Ignore races where the child exited right before kill.
-				}
-				if (killFallbackTimer === null) {
-					killFallbackTimer = setTimeout(() => {
-						if (child.exitCode === null && child.signalCode === null) {
-							try {
-								child.kill("SIGKILL");
-							} catch {
-								// Ignore if already exited.
-							}
-						}
-					}, SIGKILL_FALLBACK_MS);
-					killFallbackTimer.unref();
-				}
-			}
-		};
-
-		const cleanup = (): void => {
-			if (timeoutTimer !== null) {
-				clearTimeout(timeoutTimer);
-				timeoutTimer = null;
-			}
-			if (killFallbackTimer !== null) {
-				clearTimeout(killFallbackTimer);
-				killFallbackTimer = null;
-			}
-			options.signal?.removeEventListener("abort", onAbort);
-		};
-
-		const readStderr = (): string =>
-			stderrChunks.length > 0 ? Buffer.concat(stderrChunks, stderrBytes).toString("utf8") : "";
-
-		const stop = (): void => {
-			if (stoppedEarly) return;
-			stoppedEarly = true;
-			terminateChild();
-		};
-
-		const onAbort = (): void => {
-			if (settled || stoppedEarly || aborted) return;
-			aborted = true;
-			terminateChild();
-		};
-
-		if (options.signal) {
-			options.signal.addEventListener("abort", onAbort, { once: true });
-		}
-
-		if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
-			timeoutTimer = setTimeout(() => {
-				if (settled || stoppedEarly || aborted || timedOut) return;
-				timedOut = true;
-				terminateChild();
-			}, timeoutMs);
-			timeoutTimer.unref();
-		}
-
-		child.stdout.on("error", () => {
-			// Expected when destroying stdout during early termination, abort, or timeout.
-		});
-		child.stderr.on("error", () => {
-			// Expected when destroying stderr during early termination, abort, or timeout.
-		});
-
-		child.stdout.on("data", (chunk: Buffer) => {
-			if (stoppedEarly || aborted || timedOut || hasCallbackError) {
-				return;
-			}
-			try {
-				options.onStdoutChunk(chunk, stop);
-			} catch (error) {
-				hasCallbackError = true;
-				callbackError = error;
-				stop();
-			}
-		});
-
-		child.stderr.on("data", (chunk: Buffer) => {
-			if (stoppedEarly || stderrBytes >= MAX_STREAM_STDERR_BYTES) {
-				return;
-			}
-			const remaining = MAX_STREAM_STDERR_BYTES - stderrBytes;
-			const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-			stderrChunks.push(slice);
-			stderrBytes += slice.length;
-		});
-
-		const finish = (code: number | null, fallbackDetail: string): void => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			const stderr = readStderr();
-			if (aborted) {
-				rejectPromise(abortError(options.signal!));
-				return;
-			}
-			if (hasCallbackError) {
-				rejectPromise(callbackError);
-				return;
-			}
-			if (timedOut) {
-				rejectPromise(
-					new GitError(`git ${args[0] ?? "command"} timed out after ${timeoutMs}ms`, stderr),
-				);
-				return;
-			}
-			if (stoppedEarly) {
-				resolvePromise({ code: 0, stderr, stoppedEarly: true });
-				return;
-			}
-			if (code === 0) {
-				resolvePromise({ code: 0, stderr, stoppedEarly: false });
-				return;
-			}
-			if (options.allowFailure) {
-				resolvePromise({ code: code ?? 1, stderr, stoppedEarly: false });
-				return;
-			}
-			const detail = stderr.trim() || fallbackDetail;
-			rejectPromise(
-				new GitError(`git ${args[0] ?? "command"} failed: ${detail.slice(0, 5000)}`, stderr),
-			);
-		};
-
-		child.on("error", (error) => {
-			finish(null, error.message || "unknown git failure");
-		});
-
-		child.on("close", (code, signal) => {
-			finish(code, signal ? `terminated by signal ${signal}` : `exited with code ${code ?? 1}`);
-		});
+	const res = await runSpawnStream({
+		command: "git",
+		args: [...GIT_READONLY_FLAGS, ...args],
+		cwd: options.cwd,
+		env: gitEnvironment(options.auth),
+		signal: options.signal,
+		timeoutMs,
+		maxStderrBytes: MAX_STREAM_STDERR_BYTES,
+		sigkillGraceMs: SIGKILL_FALLBACK_MS,
+		onStdoutChunk: options.onStdoutChunk,
 	});
+
+	if (res.aborted) {
+		throw abortError(options.signal!);
+	}
+	if (res.hasCallbackError) {
+		throw res.callbackError;
+	}
+	if (res.timedOut) {
+		throw new GitError(`git ${args[0] ?? "command"} timed out after ${timeoutMs}ms`, res.stderr);
+	}
+	if (res.stoppedEarly) {
+		return { code: 0, stderr: res.stderr, stoppedEarly: true };
+	}
+	if (res.code === 0) {
+		return { code: 0, stderr: res.stderr, stoppedEarly: false };
+	}
+	if (options.allowFailure) {
+		return { code: res.code ?? 1, stderr: res.stderr, stoppedEarly: false };
+	}
+	const fallbackDetail = res.spawnError
+		? res.spawnError.message || "unknown git failure"
+		: res.signal
+			? `terminated by signal ${res.signal}`
+			: `exited with code ${res.code ?? 1}`;
+	const detail = res.stderr.trim() || fallbackDetail;
+	throw new GitError(`git ${args[0] ?? "command"} failed: ${detail.slice(0, 5000)}`, res.stderr);
 }
 
 export async function withGitAskpass<T>(
@@ -1017,6 +893,19 @@ export async function checkoutFromMirror(options: CheckoutFromMirrorOptions): Pr
 
 const DEFAULT_DIFF_RANGE_MAX_BYTES = 32 * 1024 * 1024;
 
+async function diffWithTwoDotFallback<T>(
+	commonArgs: string[],
+	base: string,
+	head: string,
+	run: (args: string[], allowFailure: boolean) => Promise<{ code: number; value?: T }>,
+	tailArgs: string[] = [],
+): Promise<T> {
+	const threeDot = await run([...commonArgs, `${base}...${head}`, ...tailArgs], true);
+	if (threeDot.code === 0) return threeDot.value!;
+	const twoDot = await run([...commonArgs, base, head, ...tailArgs], false);
+	return twoDot.value!;
+}
+
 export async function diffRange(options: {
 	cwd: string;
 	base: string;
@@ -1032,7 +921,7 @@ export async function diffRange(options: {
 	const runDiff = async (
 		args: string[],
 		allowFailure: boolean,
-	): Promise<{ code: number; output: string }> => {
+	): Promise<{ code: number; value?: string }> => {
 		const chunks: Buffer[] = [];
 		let totalBytes = 0;
 		const res = await streamGitStdout(args, {
@@ -1049,26 +938,20 @@ export async function diffRange(options: {
 			},
 		});
 		if (res.code !== 0) {
-			return { code: res.code, output: "" };
+			return { code: res.code };
 		}
 		return {
 			code: 0,
-			output: chunks.length > 0 ? Buffer.concat(chunks, totalBytes).toString("utf8") : "",
+			value: chunks.length > 0 ? Buffer.concat(chunks, totalBytes).toString("utf8") : "",
 		};
 	};
 
-	const threeDot = await runDiff(
-		["diff", "--no-color", "--no-ext-diff", `${options.base}...${options.head}`],
-		true,
+	return diffWithTwoDotFallback(
+		["diff", "--no-color", "--no-ext-diff"],
+		options.base,
+		options.head,
+		runDiff,
 	);
-	if (threeDot.code === 0) {
-		return threeDot.output;
-	}
-	const twoDot = await runDiff(
-		["diff", "--no-color", "--no-ext-diff", options.base, options.head],
-		false,
-	);
-	return twoDot.output;
 }
 
 export interface ScopedDiffOptions {
@@ -1126,7 +1009,7 @@ export async function diffScoped(options: ScopedDiffOptions): Promise<ScopedDiff
 	const runScoped = async (
 		args: string[],
 		allowFailure: boolean,
-	): Promise<{ code: number; result?: ScopedDiffResult }> => {
+	): Promise<{ code: number; value?: ScopedDiffResult }> => {
 		const decoder = new StringDecoder("utf8");
 		let sawAnyOutput = false;
 		let lineIndex = 0;
@@ -1136,6 +1019,20 @@ export async function diffScoped(options: ScopedDiffOptions): Promise<ScopedDiff
 		let outputChars = 0;
 		let exceededCharBudget = false;
 		let hasMoreLines = false;
+
+		const beginCurrentLine = (stop?: () => void): boolean => {
+			if (currentLineStarted) return true;
+			if (collectedLines.length > 0) {
+				if (outputChars + 1 > MAX_SCOPED_DIFF_CHARS) {
+					exceededCharBudget = true;
+					stop?.();
+					return false;
+				}
+				outputChars += 1;
+			}
+			currentLineStarted = true;
+			return true;
+		};
 
 		const processText = (text: string, stop?: () => void): void => {
 			if (!text) return;
@@ -1147,17 +1044,7 @@ export async function diffScoped(options: ScopedDiffOptions): Promise<ScopedDiff
 				const segment = text.slice(pos, segmentEnd);
 
 				if (lineIndex >= startIndex && lineIndex < endIndex) {
-					if (!currentLineStarted) {
-						if (collectedLines.length > 0) {
-							if (outputChars + 1 > MAX_SCOPED_DIFF_CHARS) {
-								exceededCharBudget = true;
-								stop?.();
-								return;
-							}
-							outputChars += 1;
-						}
-						currentLineStarted = true;
-					}
+					if (!beginCurrentLine(stop)) return;
 					const remaining = MAX_SCOPED_DIFF_CHARS - outputChars;
 					if (segment.length > remaining) {
 						currentLine += segment.slice(0, remaining);
@@ -1217,27 +1104,20 @@ export async function diffScoped(options: ScopedDiffOptions): Promise<ScopedDiff
 		if (!sawAnyOutput) {
 			return {
 				code: 0,
-				result: { output: "", totalLines: 0, returnedLines: 0, truncated: false },
+				value: { output: "", totalLines: 0, returnedLines: 0, truncated: false },
 			};
 		}
 
 		let totalLines: number | undefined;
 		if (!res.stoppedEarly) {
-			if (!exceededCharBudget && !hasMoreLines && lineIndex >= startIndex && lineIndex < endIndex) {
-				if (!currentLineStarted) {
-					if (collectedLines.length > 0) {
-						if (outputChars + 1 > MAX_SCOPED_DIFF_CHARS) {
-							exceededCharBudget = true;
-						} else {
-							outputChars += 1;
-							collectedLines.push("");
-						}
-					} else {
-						collectedLines.push("");
-					}
-				} else {
-					collectedLines.push(currentLine);
-				}
+			if (
+				!exceededCharBudget &&
+				!hasMoreLines &&
+				lineIndex >= startIndex &&
+				lineIndex < endIndex &&
+				beginCurrentLine()
+			) {
+				collectedLines.push(currentLine);
 			}
 			totalLines = lineIndex + 1;
 		}
@@ -1250,7 +1130,7 @@ export async function diffScoped(options: ScopedDiffOptions): Promise<ScopedDiff
 
 		return {
 			code: 0,
-			result: {
+			value: {
 				output: collectedLines.join("\n"),
 				...(totalLines !== undefined ? { totalLines } : {}),
 				returnedLines: collectedLines.length,
@@ -1270,7 +1150,7 @@ export async function diffScoped(options: ScopedDiffOptions): Promise<ScopedDiff
 			...(cleanedPath ? ["--", cleanedPath] : []),
 		];
 		const res = await runScoped(args, false);
-		return res.result!;
+		return res.value!;
 	}
 
 	const commonArgs = [
@@ -1280,15 +1160,7 @@ export async function diffScoped(options: ScopedDiffOptions): Promise<ScopedDiff
 		...(options.statOnly ? ["--stat"] : [`-U${contextLines}`]),
 	];
 	const pathArgs = cleanedPath ? ["--", cleanedPath] : [];
-	const threeDot = await runScoped(
-		[...commonArgs, `${options.base}...${options.head}`, ...pathArgs],
-		true,
-	);
-	if (threeDot.code === 0) {
-		return threeDot.result!;
-	}
-	const twoDot = await runScoped([...commonArgs, options.base, options.head, ...pathArgs], false);
-	return twoDot.result!;
+	return diffWithTwoDotFallback(commonArgs, options.base, options.head, runScoped, pathArgs);
 }
 
 export { branchSlug, sanitizeCommitMessage } from "./git-text.ts";
