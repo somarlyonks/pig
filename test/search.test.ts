@@ -160,11 +160,11 @@ process.stdout.write("alpha.ts:1:export const needle = 1;\\n");
 		const preArgs = gitCall.argv.slice(0, lsFilesIndex);
 		assert.deepEqual(preArgs, [
 			"-c",
-			"core.fsmonitor=false",
-			"-c",
 			"core.hooksPath=/dev/null",
 			"-c",
-			"core.pager=cat",
+			"core.fsmonitor=false",
+			"-c",
+			"credential.helper=",
 		]);
 		assert.equal(gitCall.env.PIG_DUMMY_SECRET, null);
 		assert.equal(gitCall.env.PIG_RUNNER_TOKEN, null);

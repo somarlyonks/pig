@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { isWithinRoot } from "./checkout-path.ts";
 import { isSafeRepositoryPath } from "./diff.ts";
 import { errorMessage } from "./error-text.ts";
+import { runGit } from "./git/exec.ts";
 import { buildShellEnvironment } from "./shell-env.ts";
 import { runSpawnStream } from "./spawn-stream.ts";
 
@@ -487,15 +488,8 @@ async function listGitFiles(
 	const git = await gitPath();
 	if (!git || !(await pathExists(join(rootReal, ".git")))) return null;
 	try {
-		const { stdout } = await execFileAsync(
-			git,
+		const { stdout } = await runGit(
 			[
-				"-c",
-				"core.fsmonitor=false",
-				"-c",
-				"core.hooksPath=/dev/null",
-				"-c",
-				"core.pager=cat",
 				"ls-files",
 				"--cached",
 				"--others",
@@ -506,14 +500,8 @@ async function listGitFiles(
 			],
 			{
 				cwd: rootReal,
-				env: {
-					...buildShellEnvironment(),
-					GIT_CONFIG_NOSYSTEM: "1",
-					GIT_CONFIG_GLOBAL: "/dev/null",
-					GIT_TERMINAL_PROMPT: "0",
-					GIT_PAGER: "cat",
-				},
-				timeout: SEARCH_TIMEOUT_MS,
+				gitPath: git,
+				timeoutMs: SEARCH_TIMEOUT_MS,
 				maxBuffer: 4 * 1024 * 1024,
 			},
 		);
