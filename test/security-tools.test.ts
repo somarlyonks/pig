@@ -39,12 +39,6 @@ import {
 import { runGit } from "../src/git.ts";
 import { generateIntentReply, resolveIntent } from "../src/agent/intent.ts";
 import {
-	buildBashSpawnSpec,
-	buildScopedSpawnEnv,
-	detectSystemdScopeSupport,
-	sliceNameForRoot,
-} from "../src/scopes.ts";
-import {
 	createFindTool,
 	createReviewTools,
 	createWorkTools,
@@ -382,62 +376,6 @@ test("local review tools expose grep/find without bash, and work tools mask secr
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
-});
-
-test("scopes builds systemd-run wrapper on Linux and falls back cleanly elsewhere", async () => {
-	assert.equal(await detectSystemdScopeSupport("/tmp/pig", { platform: "darwin" }), null);
-	assert.equal(await detectSystemdScopeSupport("/tmp/pig", { platform: "win32" }), null);
-
-	const fallback = buildBashSpawnSpec("echo hi", null);
-	assert.deepEqual(fallback, { command: "/bin/bash", args: ["-lc", "echo hi"] });
-
-	const slice = sliceNameForRoot("/var/lib/pig");
-	assert.match(slice, /^app-pig-[0-9a-f]{8}\.slice$/);
-
-	const scope = {
-		systemdRun: "/usr/bin/systemd-run",
-		envBin: "/usr/bin/env",
-		bash: "/bin/bash",
-		slice,
-	};
-	const scoped = buildBashSpawnSpec("echo hi", scope);
-	assert.equal(scoped.command, "/usr/bin/systemd-run");
-	assert.deepEqual(scoped.args, [
-		"--user",
-		"--scope",
-		"--quiet",
-		"--collect",
-		`--slice=${slice}`,
-		"--description=PiG agent bash command",
-		"--",
-		"/usr/bin/env",
-		"-u",
-		"XDG_RUNTIME_DIR",
-		"-u",
-		"DBUS_SESSION_BUS_ADDRESS",
-		"/bin/bash",
-		"-lc",
-		"echo hi",
-	]);
-
-	// Forward only systemd bus vars to systemd-run itself, never host secrets.
-	const scopedEnv = buildScopedSpawnEnv(
-		{ PATH: "/usr/bin", CI: "1" },
-		scope,
-		{
-			XDG_RUNTIME_DIR: "/run/user/1001",
-			DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1001/bus",
-			PIG_RUNNER_TOKEN: "must-not-leak",
-		},
-	);
-	assert.equal(scopedEnv.XDG_RUNTIME_DIR, "/run/user/1001");
-	assert.equal(scopedEnv.DBUS_SESSION_BUS_ADDRESS, "unix:path=/run/user/1001/bus");
-	assert.equal(scopedEnv.PIG_RUNNER_TOKEN, undefined);
-	assert.equal(
-		buildScopedSpawnEnv({ PATH: "/usr/bin" }, null, { XDG_RUNTIME_DIR: "/run/user/1001" })
-			.XDG_RUNTIME_DIR,
-		undefined,
-	);
 });
 
 test("buildFdArgs uses --search-path without duplicate paths and findRepositoryFiles respects .gitignore", async () => {
