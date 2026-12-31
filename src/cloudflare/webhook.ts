@@ -1,7 +1,9 @@
 import { readBoundedRequestBody } from "../bounded-body.ts";
+import type { PigApp } from "../durable/runtime-types.ts";
 import { parseAllowedActors, parseServedRepos } from "../env-config.ts";
+import { asRecord } from "../json.ts";
 import { repoKey } from "../repositories.ts";
-import { planWebhook } from "../webhooks/plan.ts";
+import { isAdmissionPlan, planWebhook } from "../webhooks/plan.ts";
 import {
 	hasValidWebhookSignatureHeader,
 	verifyWebhookSignatureWebCrypto,
@@ -70,6 +72,55 @@ export async function handleWebhook<Id>(
 	return stub.fetch("https://pig-do/admit", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ event, deliveryId, payload }),
+		body: JSON.stringify({ event, deliveryId, admission: plan.admission }),
 	});
+}
+
+/**
+ * Handles `POST /admit` inside `RepoDurableObject`.
+ *
+ * Accepts the pre-computed `{ event, deliveryId, admission }` body forwarded by
+ * the edge Worker without re-running `planWebhook`, while temporarily keeping
+ * `{ event, deliveryId, payload }` compatibility for rolling deployments.
+ */
+export async function handleRepoAdmit(
+	request: Request,
+	runtime: Pick<PigApp, "admit" | "admitPlanned">,
+): Promise<Response> {
+	let parsed: unknown;
+	try {
+		parsed = await request.json();
+	} catch {
+		return json({ error: "invalid JSON body" }, 400);
+	}
+	const body = asRecord(parsed);
+	if (!body) {
+		return json({ error: "request body must be a JSON object" }, 400);
+	}
+	const event = typeof body.event === "string" && body.event.length > 0 ? body.event : null;
+	const deliveryId =
+		typeof body.deliveryId === "string" && body.deliveryId.length > 0 ? body.deliveryId : null;
+	if (!event || !deliveryId) {
+		return json({ error: "event and deliveryId are required" }, 400);
+	}
+	if ("admission" in body) {
+		if (!isAdmissionPlan(body.admission)) {
+			return json({ error: "invalid admission plan" }, 400);
+		}
+		const result = await runtime.admitPlanned({
+			event,
+			deliveryId,
+			admission: body.admission,
+		});
+		return json(result.body, result.status);
+	}
+	if ("payload" in body) {
+		const result = await runtime.admit({
+			event,
+			deliveryId,
+			payload: body.payload,
+		});
+		return json(result.body, result.status);
+	}
+	return json({ error: "admission is required" }, 400);
 }

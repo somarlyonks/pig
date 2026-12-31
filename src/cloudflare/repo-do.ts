@@ -24,6 +24,7 @@ import { createConsoleLogger } from "../logger.ts";
 import { openDoModels } from "./models.ts";
 import { createDurableRunnerBridge } from "./runner-bridge.ts";
 import { handleRunnerComplete } from "./runner-complete.ts";
+import { handleRepoAdmit } from "./webhook.ts";
 import { errorMessage } from "../error-text.ts";
 import { parsePageLimit } from "../http-api.ts";
 
@@ -216,13 +217,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 				return new Response(null, { status: 101, webSocket: client });
 			}
 			if (request.method === "POST" && url.pathname === "/admit") {
-				const input = (await request.json()) as {
-					event: string;
-					deliveryId: string;
-					payload: unknown;
-				};
-				const result = await runtime.admit(input);
-				return Response.json(result.body, { status: result.status });
+				return await handleRepoAdmit(request, runtime);
 			}
 			if (request.method === "POST" && url.pathname === "/runner/complete") {
 				return handleRunnerComplete(request, this.#runnerBridge);

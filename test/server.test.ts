@@ -94,6 +94,10 @@ function fakeApp(overrides: Partial<PigApp> = {}): PigApp {
 			status: 202,
 			body: { ok: true, jobId: "7", event: input.event },
 		}),
+		admitPlanned: async (input) => ({
+			status: 202,
+			body: { ok: true, jobId: "7", event: input.event },
+		}),
 		dispatch: async () => ({ status: 202, body: { ok: true, jobId: "7" } }),
 		listJobs: async () => [summary()],
 		getJob: async (id) => (id === "7" ? detail() : null),
