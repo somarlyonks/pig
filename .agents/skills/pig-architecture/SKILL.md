@@ -45,12 +45,12 @@ webhook
   -> GitHub side effects + checkpoints + progress comment
 ```
 
-Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work and review are chained. `PIG_ALLOWED_ACTORS` filters actors at planning time, before admission.
+Control jobs (`help`, `cancel`, notices) bypass all lanes and concurrency pools. Work jobs serialize on the per-repository `work` lane; review jobs serialize per PR (`review:pr:<number>`) and run concurrently across PRs up to `PIG_MAX_CONCURRENT_REVIEWS` (default `5`). `PIG_ALLOWED_ACTORS` filters actors at planning time, before admission.
 
 ## Where to change what
 
 - Command parsing / webhook planning: `src/webhooks/commands.ts`, `src/webhooks/plan.ts`
-- Admission, dedupe, repository chain: `src/durable/admission.ts`
+- Admission, dedupe, lane chains & concurrency pools: `src/durable/admission.ts`, `src/durable/schedule.ts`
 - Host-neutral job lifecycle: `src/durable/job-task.ts`
 - Model runtime and `PIG_MODEL` resolution: `src/durable/models.ts`; OpenAI-compatible endpoint declaration: `src/durable/model-gateway.ts`
 - Coding execution port: `src/jobs/brief.ts`; in-process runner: `src/durable/local-brief.ts`; remote runner: `src/durable/remote-brief.ts`
@@ -71,7 +71,7 @@ Control jobs (`help`, `cancel`, notices) bypass the per-repository chain. Work a
 
 - Webhook signatures are checked from the raw body before parsing.
 - Admission commits delivery, command, repository chain, task, and job doc atomically before returning `202`.
-- One repository serializes agent jobs through the durable chain. Control jobs bypass it.
+- Work jobs serialize per repository on the `work` lane; review jobs serialize per PR and run concurrently across PRs up to `PIG_MAX_CONCURRENT_REVIEWS` (default `5`). Control jobs bypass all lanes and pools, and GitHub `@pig cancel` only cancels jobs for the current issue/PR.
 - One process or Durable Object owns one `pi-durable` storage. No parallel queue or lease layer.
 - Agent jobs have one conversation per attempt, owned by the job task.
 - Work and review handlers know exactly one execution path: build a brief, call `context.brief`, then finalize the returned `WorkBriefResult`/`ReviewBriefResult`. Handlers never touch a workspace, Git, or an agent directly; a host difference is a different `BriefRunner`, not a different handler.
