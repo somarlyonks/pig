@@ -3530,3 +3530,206 @@ test("handleIlinkDoRequest validates operation/method once and handles outbox er
 		await outboundRuntime.shutdown();
 	}
 });
+
+test("media GET streams immediately, PUT verifies incrementally, and IlinkWorkerClient.putMedia sends zero-copy Uint8Array", async () => {
+	const secret = "streaming-media-secret";
+	const now = 1_700_000_000_000;
+	const payload = new Uint8Array([10, 20, 30, 40, 50, 60]);
+	const stored = new Map<string, { body: ArrayBuffer; contentType: string }>();
+
+	let sentBody: unknown;
+	const mediaStore: IlinkMediaStore = {
+		async put(key, data, contentType) {
+			stored.set(key, { body: data.slice(0), contentType });
+		},
+		async get() {
+			return null;
+		},
+	};
+
+	const client = new IlinkWorkerClient({
+		workerUrl: "https://worker.test",
+		secret,
+		account: "default",
+		now: () => now,
+		fetch: async (input, init) => {
+			sentBody = init?.body;
+			const url = new URL(typeof input === "string" ? input : input.toString());
+			const headers = new Headers(init?.headers);
+			// Stream the uploaded bytes in small chunks with content-length set.
+			const bodyBytes = init?.body instanceof Uint8Array ? init.body : new Uint8Array();
+			headers.set("content-length", String(bodyBytes.byteLength));
+			const chunked = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(bodyBytes.subarray(0, 2));
+					controller.enqueue(bodyBytes.subarray(2, 4));
+					controller.enqueue(bodyBytes.subarray(4));
+					controller.close();
+				},
+			});
+			return routeIlinkRequest(
+				new Request(url, {
+					method: init?.method ?? "PUT",
+					headers,
+					body: chunked,
+					duplex: "half",
+				} as RequestInit),
+				url,
+				{
+					secret,
+					adminToken: undefined,
+					now: () => now,
+					media: mediaStore,
+					forward: async () => new Response("unexpected", { status: 500 }),
+				},
+			);
+		},
+	});
+
+	const putResult = await client.putMedia("stream-test.bin", payload, "application/octet-stream");
+	assert.equal(sentBody, payload, "IlinkWorkerClient.putMedia must pass the caller Uint8Array without copying");
+	assert.deepEqual(putResult, { ok: true, key: "default/stream-test.bin", size: payload.byteLength });
+	assert.deepEqual(
+		Array.from(new Uint8Array(stored.get("default/stream-test.bin")!.body)),
+		Array.from(payload),
+	);
+
+	// Streaming GET: Response resolves before the second chunk is released.
+	let releaseSecondChunk: (() => void) | null = null;
+	const secondChunkGate = new Promise<void>((resolve) => {
+		releaseSecondChunk = resolve;
+	});
+	const streamingMedia: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			if (key !== "default/stream-test.bin") return null;
+			return {
+				contentType: "application/octet-stream",
+				size: 6,
+				body: new ReadableStream<Uint8Array>({
+					async start(controller) {
+						controller.enqueue(new Uint8Array([10, 20, 30]));
+						await secondChunkGate;
+						controller.enqueue(new Uint8Array([40, 50, 60]));
+						controller.close();
+					},
+				}),
+			};
+		},
+	};
+	const getPath = `${ILINK_ROUTE_PREFIX}default/media/stream-test.bin`;
+	const getHeaders = await signedIlinkHeaders(secret, { method: "GET", path: getPath, body: "" }, now);
+	const getResponse = await routeIlinkRequest(
+		new Request(`https://worker.test${getPath}`, { method: "GET", headers: getHeaders }),
+		new URL(`https://worker.test${getPath}`),
+		{
+			secret,
+			adminToken: undefined,
+			now: () => now,
+			media: streamingMedia,
+			forward: async () => new Response("unexpected", { status: 500 }),
+		},
+	);
+	assert.equal(getResponse.status, 200);
+	assert.equal(getResponse.headers.get("content-type"), "application/octet-stream");
+	assert.equal(getResponse.headers.get("cache-control"), "private, max-age=3600");
+	const reader = getResponse.body!.getReader();
+	const first = await reader.read();
+	assert.equal(first.done, false);
+	assert.deepEqual(Array.from(first.value!), [10, 20, 30]);
+	releaseSecondChunk!();
+	const second = await reader.read();
+	assert.equal(second.done, false);
+	assert.deepEqual(Array.from(second.value!), [40, 50, 60]);
+	const end = await reader.read();
+	assert.equal(end.done, true);
+});
+
+test("buildUserInput skips oversized streaming images before reading bytes and cancels their streams", async () => {
+	let oversizedPulled = 0;
+	let oversizedCancelled = false;
+	let unknownSizePulled = 0;
+	let unknownSizeCancelled = false;
+
+	const mediaStore: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			if (key === "small.png") {
+				const bytes = Buffer.from("small-stream-image");
+				return {
+					contentType: "image/png",
+					size: bytes.byteLength,
+					body: new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(bytes.subarray(0, 6));
+							controller.enqueue(bytes.subarray(6));
+							controller.close();
+						},
+					}),
+				};
+			}
+			if (key === "too-big-known.png") {
+				return {
+					contentType: "image/png",
+					size: 4 * 1024 * 1024 + 1,
+					body: new ReadableStream<Uint8Array>(
+						{
+							pull(controller) {
+								oversizedPulled += 1024;
+								controller.enqueue(new Uint8Array(1024));
+							},
+							cancel() {
+								oversizedCancelled = true;
+							},
+						},
+						{ highWaterMark: 0 },
+					),
+				};
+			}
+			if (key === "too-big-unknown.png") {
+				return {
+					contentType: "image/png",
+					body: new ReadableStream<Uint8Array>(
+						{
+							pull(controller) {
+								const chunk = 512 * 1024;
+								unknownSizePulled += chunk;
+								controller.enqueue(new Uint8Array(chunk));
+							},
+							cancel() {
+								unknownSizeCancelled = true;
+							},
+						},
+						{ highWaterMark: 0 },
+					),
+				};
+			}
+			return null;
+		},
+	};
+
+	const result = await buildUserInput(
+		{ media: mediaStore, logger: silentLogger() },
+		{
+			text: "check streaming images",
+			media: [
+				{ key: "too-big-known.png", kind: "image", fileName: null, contentType: "image/png", size: 5_000_000 },
+				{ key: "too-big-unknown.png", kind: "image", fileName: null, contentType: "image/png", size: 5_000_000 },
+				{ key: "small.png", kind: "image", fileName: null, contentType: "image/png", size: 18 },
+			],
+		},
+		true,
+	);
+
+	assert.equal(oversizedPulled, 0, "must not pull bytes when reported size exceeds 4 MiB");
+	assert.equal(oversizedCancelled, true, "must cancel stream when skipped by size");
+	assert.equal(unknownSizeCancelled, true, "must cancel stream when streamed bytes exceed 4 MiB");
+	assert.ok(unknownSizePulled <= 4 * 1024 * 1024 + 512 * 1024);
+	assert(Array.isArray(result));
+	const images = result.filter(
+		(part): part is { type: "image"; data: string; mimeType: string } => part.type === "image",
+	);
+	assert.equal(images.length, 1);
+	assert.equal(Buffer.from(images[0]!.data, "base64").toString("utf8"), "small-stream-image");
+});
+

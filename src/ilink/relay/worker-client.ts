@@ -72,9 +72,11 @@ export class IlinkWorkerClient {
 			this.now(),
 		);
 		const hasBody = options.body !== undefined && options.body !== "";
-		const fetchBody =
+		const fetchBody: RequestInit["body"] | undefined =
 			options.body instanceof Uint8Array
-				? Uint8Array.from(options.body)
+				? options.body.buffer instanceof ArrayBuffer
+					? (options.body as Uint8Array<ArrayBuffer>)
+					: Uint8Array.from(options.body)
 				: hasBody
 					? options.body
 					: undefined;

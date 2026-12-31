@@ -13,8 +13,8 @@ import type { OutboxBridge } from "./sender.ts";
 import {
 	ILINK_SIGNATURE_HEADER,
 	ILINK_TIMESTAMP_HEADER,
-	hasValidIlinkRequestHeaders,
-	verifyIlinkRequest,
+	createIlinkRequestHmac,
+	validateIlinkRequestHeaders,
 } from "./signing.ts";
 import { errorMessage } from "../error-text.ts";
 
@@ -72,28 +72,32 @@ async function readVerifiedIlinkBody(
 	now: number,
 	options: { readBody: boolean; maxBytes: number; tooLargeError: string },
 ): Promise<{ ok: true; buffer: ArrayBuffer } | { ok: false; response: Response }> {
-	const timestamp = request.headers.get(ILINK_TIMESTAMP_HEADER);
-	const signature = request.headers.get(ILINK_SIGNATURE_HEADER);
-	if (!hasValidIlinkRequestHeaders({ timestamp, signature, now })) {
+	const headers = validateIlinkRequestHeaders({
+		timestamp: request.headers.get(ILINK_TIMESTAMP_HEADER),
+		signature: request.headers.get(ILINK_SIGNATURE_HEADER),
+		now,
+	});
+	if (!headers) {
 		return { ok: false, response: json({ error: "invalid signature" }, 401) };
 	}
+	const hmac = createIlinkRequestHmac(secret, {
+		method: request.method,
+		path: `${url.pathname}${url.search}`,
+		timestamp: headers.timestamp,
+	});
 	let buffer: ArrayBuffer;
 	if (options.readBody) {
-		const bodyResult = await readBoundedRequestBody(request, options.maxBytes);
+		const bodyResult = await readBoundedRequestBody(request, options.maxBytes, {
+			onChunk: (chunk) => hmac.update(chunk),
+		});
 		if (!bodyResult.ok) return { ok: false, response: json({ error: options.tooLargeError }, 413) };
 		buffer = bodyResult.buffer;
 	} else {
 		buffer = new ArrayBuffer(0);
 	}
-	const verified = await verifyIlinkRequest(secret, {
-		method: request.method,
-		path: `${url.pathname}${url.search}`,
-		body: new Uint8Array(buffer),
-		timestamp,
-		signature,
-		now,
-	});
-	if (!verified) return { ok: false, response: json({ error: "invalid signature" }, 401) };
+	if (!hmac.verify(headers.signatureHex)) {
+		return { ok: false, response: json({ error: "invalid signature" }, 401) };
+	}
 	return { ok: true, buffer };
 }
 
