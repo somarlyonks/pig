@@ -1,11 +1,11 @@
 import type { RunnerBriefRequest } from "../durable/runner-brief.ts";
 import { asRecord } from "../json.ts";
 import type { Logger } from "../logger.ts";
+import { sleep as sleepAbortable } from "../sleep.ts";
 import {
 	RunnerBriefRuntime,
 	type RunnerBriefExecutorHandle,
 } from "./brief-runtime.ts";
-import { RunnerError } from "./errors.ts";
 
 export interface RunnerSocket {
 	readonly readyState: number;
@@ -110,22 +110,6 @@ function defaultConnectWebSocket(url: string, headers: Record<string, string>): 
 	return new WebSocket(url, { headers }) as unknown as RunnerSocket;
 }
 
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-	return new Promise((resolve) => {
-		if (signal.aborted) {
-			resolve();
-			return;
-		}
-		const timer = setTimeout(done, ms);
-		function done() {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", done);
-			resolve();
-		}
-		signal.addEventListener("abort", done, { once: true });
-	});
-}
-
 function describe(error: unknown): string {
 	if (error instanceof Error) return error.message;
 	if (typeof error === "object" && error !== null && "message" in error) {
@@ -176,10 +160,10 @@ async function executeCall(
 	if (call.operation === "cancel-brief") {
 		const runtime = await getBriefRuntime();
 		const briefId = typeof call.args.briefId === "string" ? call.args.briefId : "";
-		if (!briefId) throw new RunnerError(400, "briefId is required");
+		if (!briefId) throw new Error("briefId is required");
 		return runtime.cancelBrief(briefId);
 	}
-	throw new RunnerError(400, `Unsupported runner operation: ${call.operation}`);
+	throw new Error(`Unsupported runner operation: ${call.operation}`);
 }
 
 /**
