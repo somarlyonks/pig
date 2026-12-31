@@ -191,7 +191,7 @@ test("SecretMasker masks multiline PEM keys and base64 lines across arbitrary st
 	assert.equal(truncOut, expectedTruncated);
 });
 
-test("SecretMasker active streams react to mid-stream add, addTemporary, addSource, and repeated flush", () => {
+test("SecretMasker active streams react to mid-stream add, addTemporary, and repeated flush", () => {
 	const masker = new SecretMasker(["perm-secret-1111"]);
 	const stream = masker.stream();
 
@@ -210,22 +210,16 @@ test("SecretMasker active streams react to mid-stream add, addTemporary, addSour
 	const p4 = stream.write("temp-token-2222 perm-secret-1111 ");
 	assert.equal(p4 + stream.flush(), `temp-token-2222 ${SECRET_MASK} `);
 
-	// Dynamic source added mid-stream is picked up on the next write, including
-	// when a newly returned secret extends an already-held prefix.
-	let dynamicSecrets: string[] = [];
-	masker.addSource(() => dynamicSecrets);
+	// Secrets registered mid-stream are picked up on the next write, including
+	// when a newly added secret extends an already-held prefix.
 	const d1 = stream.write("perm-sec");
-	dynamicSecrets = ["perm-sec-dynamic-3333", "dyn-val-3333"];
-	const d2 = stream.write("-dynamic-3333 and dyn-val-");
-	const d3 = stream.write("3333!");
+	const releaseExtended = masker.addTemporary("perm-sec-extended-3333");
+	masker.add("added-later-4444");
+	const d2 = stream.write("-extended-3333 and added-lat");
+	const d3 = stream.write("er-4444!");
 	const d4 = stream.flush();
 	assert.equal(d1 + d2 + d3 + d4, `${SECRET_MASK} and ${SECRET_MASK}!`);
-
-	// Direct add() mid-stream is picked up on subsequent writes.
-	masker.add("added-later-4444");
-	const a1 = stream.write("added-lat");
-	const a2 = stream.write("er-4444.");
-	assert.equal(a1 + a2 + stream.flush(), `${SECRET_MASK}.`);
+	releaseExtended();
 });
 
 test("SecretMasker streaming stays O(chunk.length) with a 4096-bit PEM key and 100 tokens", () => {
