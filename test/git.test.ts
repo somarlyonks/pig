@@ -16,7 +16,9 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { abortError } from "../src/abort-error.ts";
 import { CheckoutPathError } from "../src/checkout-path.ts";
+import { createDiffPageWindow } from "../src/git/diff.ts";
 import {
 	assertSafeGitRef,
 	branchSlug,
@@ -1689,3 +1691,115 @@ sleep 30
 		rmSync(rootDir, { recursive: true, force: true });
 	}
 });
+
+test("createDiffPageWindow slices line windows, enforces char budgets, and decodes split UTF-8 chunks", () => {
+	// 1. Empty output.
+	const empty = createDiffPageWindow();
+	assert.deepEqual(empty.finish(false), {
+		output: "",
+		totalLines: 0,
+		returnedLines: 0,
+		truncated: false,
+	});
+
+	// 2. Line windowing stops early once endIndex is reached.
+	const paged = createDiffPageWindow({ offset: 2, limit: 2 });
+	let stopped = false;
+	paged.pushText("line1\nline2\nline3\nline4\n", () => {
+		stopped = true;
+	});
+	assert.equal(stopped, true);
+	assert.deepEqual(paged.finish(true), {
+		output: "line2\nline3",
+		returnedLines: 2,
+		truncated: true,
+	});
+
+	// 3. Final page without early stop reports exact totalLines and truncated=false.
+	const tail = createDiffPageWindow({ offset: 3, limit: 5 });
+	let tailStopped = false;
+	tail.pushText("a\nb\nc\nd", () => {
+		tailStopped = true;
+	});
+	assert.equal(tailStopped, false);
+	assert.deepEqual(tail.finish(false), {
+		output: "c\nd",
+		totalLines: 4,
+		returnedLines: 2,
+		truncated: false,
+	});
+
+	// 4. Character budget truncates mid-line and triggers stop.
+	const charCapped = createDiffPageWindow({ offset: 1, limit: 10, maxChars: 8 });
+	let capStopped = false;
+	charCapped.pushText("12345\n67890\n", () => {
+		capStopped = true;
+	});
+	assert.equal(capStopped, true);
+	const capResult = charCapped.finish(true);
+	assert.equal(capResult.output, "12345\n67");
+	assert.equal(capResult.output.length, 8);
+	assert.equal(capResult.returnedLines, 2);
+	assert.equal(capResult.truncated, true);
+
+	// 5. Character budget stops cleanly at newline separator boundary (outputChars + 1 > maxChars).
+	const nlCapped = createDiffPageWindow({ offset: 1, limit: 10, maxChars: 5 });
+	let nlStopped = false;
+	nlCapped.pushText("12345\n678\n", () => {
+		nlStopped = true;
+	});
+	assert.equal(nlStopped, true);
+	const nlResult = nlCapped.finish(true);
+	assert.equal(nlResult.output, "12345");
+	assert.equal(nlResult.returnedLines, 1);
+	assert.equal(nlResult.truncated, true);
+
+	// 6. Split multi-byte UTF-8 chunks decode intact via pushChunk.
+	const utf8 = createDiffPageWindow({ offset: 1, limit: 5 });
+	const bytes = Buffer.from("héllo 🚀\nworld", "utf8");
+	utf8.pushChunk(bytes.subarray(0, 2));
+	utf8.pushChunk(bytes.subarray(2, 9));
+	utf8.pushChunk(bytes.subarray(9));
+	assert.deepEqual(utf8.finish(false), {
+		output: "héllo 🚀\nworld",
+		totalLines: 2,
+		returnedLines: 2,
+		truncated: false,
+	});
+});
+
+test("abortError preserves Error reasons and wraps string or empty reasons as AbortError", () => {
+	// 1. Preserves Error instance by identity.
+	const customError = new TypeError("custom abort cause");
+	const errorController = new AbortController();
+	errorController.abort(customError);
+	assert.equal(abortError(errorController.signal), customError);
+
+	// 2. Wraps non-empty string reason as AbortError.
+	const stringController = new AbortController();
+	stringController.abort("cancelled by user");
+	const fromString = abortError(stringController.signal);
+	assert.equal(fromString.name, "AbortError");
+	assert.equal(fromString.message, "cancelled by user");
+
+	// 3. Wraps empty string reason as AbortError with default message.
+	const emptyStringController = new AbortController();
+	emptyStringController.abort("");
+	const fromEmpty = abortError(emptyStringController.signal);
+	assert.equal(fromEmpty.name, "AbortError");
+	assert.equal(fromEmpty.message, "The operation was aborted");
+
+	// 4. Wraps non-string / non-Error reasons as AbortError with default message.
+	const objectController = new AbortController();
+	objectController.abort({ code: 499 });
+	const fromObject = abortError(objectController.signal);
+	assert.equal(fromObject.name, "AbortError");
+	assert.equal(fromObject.message, "The operation was aborted");
+
+	// 5. Handles default AbortController.abort() (DOMException is an Error in Node).
+	const defaultController = new AbortController();
+	defaultController.abort();
+	const fromDefault = abortError(defaultController.signal);
+	assert.equal(fromDefault.name, "AbortError");
+});
+

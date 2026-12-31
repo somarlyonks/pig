@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
+import { abortError } from "../abort-error.ts";
 import { errorMessage } from "../error-text.ts";
 import { asRecord } from "../json.ts";
 
@@ -133,13 +134,6 @@ function sliceUnicode(text: string, maxCodePoints: number): string {
 function truncate(text: string, maxChars: number): string {
 	if (text.length <= maxChars) return text;
 	return `${text.slice(0, maxChars)}\n…(truncated)`;
-}
-
-function abortError(signal: AbortSignal): Error {
-	if (signal.reason instanceof Error) return signal.reason;
-	const error = new Error(typeof signal.reason === "string" ? signal.reason : "Aborted");
-	error.name = "AbortError";
-	return error;
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
