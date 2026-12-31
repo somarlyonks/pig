@@ -209,7 +209,7 @@ export async function handleRunnerModelProxy(
 
 	const canHaveBody = request.method !== "GET" && request.method !== "HEAD";
 	let body: RequestInit["body"] | undefined;
-	let isStreamingBody = false;
+	let streamingBody: ReadableStream<Uint8Array> | undefined;
 
 	if (canHaveBody && request.body !== null) {
 		if (declaredLength === 0) {
@@ -217,8 +217,8 @@ export async function handleRunnerModelProxy(
 			headers.set("content-length", "0");
 		} else if (declaredLength !== null) {
 			headers.set("content-length", String(declaredLength));
-			body = createExactLengthStream(request.body, declaredLength);
-			isStreamingBody = true;
+			streamingBody = createExactLengthStream(request.body, declaredLength);
+			body = streamingBody;
 		} else {
 			const bodyResult = await readBoundedRequestBody(request, MAX_MODEL_PROXY_BODY_BYTES);
 			if (!bodyResult.ok) {
@@ -235,10 +235,16 @@ export async function handleRunnerModelProxy(
 		method: request.method,
 		headers,
 		...(body !== undefined ? { body } : {}),
-		...(isStreamingBody ? { duplex: "half" } : {}),
+		...(streamingBody !== undefined ? { duplex: "half" } : {}),
 	};
 
-	const upstream = await fetchImpl(upstreamUrl, init);
+	let upstream: Response;
+	try {
+		upstream = await fetchImpl(upstreamUrl, init);
+	} catch (error) {
+		await streamingBody?.cancel().catch(() => {});
+		throw error;
+	}
 	const responseHeaders = new Headers();
 	upstream.headers.forEach((value, key) => {
 		const lower = key.toLowerCase();

@@ -688,6 +688,41 @@ test("Worker model proxy streams known-length bodies, enforces exact length, and
 	} finally {
 		await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
 	}
+
+	// 9. When fetchImpl rejects before reading init.body, the piped stream and source stream are cancelled.
+	let rejectCancelled = false;
+	const rejectSource = new ReadableStream<Uint8Array>(
+		{
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode('{"ok":true}'));
+			},
+			cancel() {
+				rejectCancelled = true;
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	await assert.rejects(
+		() =>
+			handleRunnerModelProxy(
+				new Request(proxyUrl, {
+					method: "POST",
+					headers: {
+						authorization: "Bearer runner-secret",
+						"content-length": "11",
+					},
+					body: rejectSource,
+					duplex: "half",
+				} as RequestInit),
+				env,
+				proxyUrl,
+				async () => {
+					throw new TypeError("connect ECONNREFUSED");
+				},
+			),
+		/connect ECONNREFUSED/,
+	);
+	assert.equal(rejectCancelled, true);
 });
 
 test("RunnerBriefRuntime runs one review brief locally, verifies idempotency, and runs work briefs with workflow guard", async () => {
