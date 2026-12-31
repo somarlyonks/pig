@@ -158,21 +158,34 @@ export function createIlinkGitHubTools(bridge: IlinkGitHubBridge): Extension {
 
 	const cancelJobsTool = defineTool({
 		name: "github_cancel_jobs",
-		description: "Cancel queued or running PiG jobs on a GitHub repository.",
+		description:
+			"Cancel queued or running PiG jobs on a GitHub repository, or only for a specific issue or pull request when anchor is provided.",
 		parameters: {
 			type: "object",
 			properties: {
 				repo: { type: "string", description: "GitHub repository in owner/name form." },
+				anchor: {
+					type: "number",
+					description: "Optional issue or pull request number to scope cancellation to.",
+				},
+				anchorType: {
+					type: "string",
+					enum: ["issue", "pull_request"],
+					description: "Required when anchor is provided.",
+				},
 			},
 			required: ["repo"],
 			additionalProperties: false,
 		},
 		replay: "safe",
 		async execute(params, api) {
-			const input = params as { repo?: unknown };
+			const input = params as { repo?: unknown; anchor?: unknown; anchorType?: unknown };
 			const repo = validRepo(input.repo);
 			if (!repo) return textResult("repo must be in owner/name form.", true);
-			return dispatch("pig.cancel", { repo }, api);
+			const dispatchParams: Record<string, unknown> = { repo };
+			if (typeof input.anchor === "number") dispatchParams.anchor = input.anchor;
+			if (typeof input.anchorType === "string") dispatchParams.anchorType = input.anchorType;
+			return dispatch("pig.cancel", dispatchParams, api);
 		},
 	});
 

@@ -61,7 +61,12 @@ export interface CommandDocValue {
 
 export interface RepoDocValue {
 	[key: string]: JsonValue;
+	/** Serial `work` lane tail (also the legacy single-chain tail for seamless upgrades). */
 	tailTaskId: number | null;
+	/** Per-lane chain tails (e.g. `review:pr:42`, or future per-anchor `work:*` lanes). */
+	lanes: Record<string, number>;
+	/** Active task IDs holding a concurrency slot, keyed by pool name (e.g. `review`, `work`). */
+	activeSlots: Record<string, number[]>;
 }
 
 /** The state of a job that has not started yet; also the shape a missing doc reads as. */
@@ -117,7 +122,7 @@ export const RepoDoc = defineDocFamily<RepoDocValue, null>({
 	version: 1,
 	scope: "session",
 	family: true,
-	initial: () => ({ tailTaskId: null }),
+	initial: () => ({ tailTaskId: null, lanes: {}, activeSlots: {} }),
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= CHECKPOINT_EVERY,
 });
 

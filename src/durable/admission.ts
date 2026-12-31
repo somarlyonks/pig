@@ -11,6 +11,12 @@ import { repoKey } from "../repositories.ts";
 import { planWebhook, type AdmissionPlan } from "../webhooks/plan.ts";
 import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc, RepoJobIndexDoc } from "./docs.ts";
 import { upsertRepoJobIndex } from "./job-docs.ts";
+import {
+	getLaneTail,
+	jobScheduleForRequest,
+	setLaneTail,
+	type JobSchedulePolicy,
+} from "./schedule.ts";
 import type { JobTaskInput } from "./task-types.ts";
 
 export interface WebhookInput {
@@ -41,6 +47,7 @@ export interface AdmissionDeps<S extends { phase: string }, R> {
 	allowedActors?: readonly string[];
 	/** When non-empty, PiG serves only these repositories. */
 	servedRepos?: readonly string[];
+	schedulePolicy?: JobSchedulePolicy;
 }
 
 interface AdmissionOutcome {
@@ -128,7 +135,13 @@ async function commitAdmission<S extends { phase: string }, R>(
 				);
 				markJobIndexInitialized = existing.items.length === 0;
 			}
-			const previousTaskId = admission.chained ? repoDoc.tailTaskId : null;
+			const schedule = admission.chained
+				? jobScheduleForRequest(admission.request, {
+						idempotencyKey: admission.idempotencyKey,
+						...(deps.schedulePolicy ? { policy: deps.schedulePolicy } : {}),
+					})
+				: null;
+			const previousTaskId = schedule ? getLaneTail(repoDoc, schedule.lane) : null;
 			const taskInput: JobTaskInput = {
 				installationId: admission.installationId,
 				repo,
@@ -144,8 +157,8 @@ async function commitAdmission<S extends { phase: string }, R>(
 			});
 			command.taskId = taskId;
 			command.at = options.now;
-			if (admission.chained) {
-				repoDoc.tailTaskId = taskId;
+			if (schedule) {
+				setLaneTail(repoDoc, schedule.lane, taskId);
 			}
 			const jobDoc = await tx.doc(JobDoc, String(taskId), null);
 			jobDoc.status = "queued";

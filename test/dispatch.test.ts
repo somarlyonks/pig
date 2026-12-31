@@ -188,6 +188,41 @@ test("plans reviews, releases, and control commands", () => {
 		planDispatch(input({ capability: "pig.cancel", params: { repo: "acme/app" } }), 42),
 	);
 	assert.equal(cancel.request.kind === "control" ? cancel.request.action : null, "cancel");
+	assert.deepEqual(cancel.request.source, { type: "repository", number: null, title: null });
+
+	const scopedCancel = admitted(
+		planDispatch(
+			input({
+				capability: "pig.cancel",
+				params: { repo: "acme/app", anchor: 12, anchorType: "pull_request" },
+			}),
+			42,
+		),
+	);
+	assert.equal(scopedCancel.request.kind === "control" ? scopedCancel.request.action : null, "cancel");
+	assert.deepEqual(scopedCancel.request.source, {
+		type: "pull_request",
+		number: 12,
+		title: null,
+	});
+
+	assert.equal(
+		planDispatch(
+			input({ capability: "pig.cancel", params: { repo: "acme/app", anchor: 12 } }),
+			42,
+		).kind,
+		"reject",
+	);
+	assert.equal(
+		planDispatch(
+			input({
+				capability: "pig.cancel",
+				params: { repo: "acme/app", anchor: 0, anchorType: "issue" },
+			}),
+			42,
+		).kind,
+		"reject",
+	);
 });
 
 test("parses a dispatch envelope", () => {

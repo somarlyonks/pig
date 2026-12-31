@@ -40,6 +40,10 @@ export interface AgentSettings {
 	timeoutMs: number;
 }
 
+export type CancelScope =
+	| { type: "issue" | "pull_request"; number: number }
+	| { type: "repository" };
+
 export interface OrchestrationContext {
 	job: JobInfo;
 	request: JobRequest;
@@ -53,7 +57,7 @@ export interface OrchestrationContext {
 	checkpoint: unknown;
 	setCheckpoint(value: unknown): Promise<void>;
 	setProgressAnchor(issueNumber: number): void;
-	cancelRepositoryJobs(): Promise<{ cancelled: number; running: number }>;
+	cancelRepositoryJobs(scope?: CancelScope): Promise<{ cancelled: number; running: number }>;
 	addEvent(level: string, message: string): Promise<void>;
 }
 

@@ -829,3 +829,244 @@ test("cancelJobsForRepo returns zero counts on empty match and waits for settled
 		await app.harness.close(BACKGROUND_CONTEXT);
 	}
 });
+
+test("admits reviews on independent per-PR lanes while keeping same-PR reviews and repo work serialized", async () => {
+	const app = await setup();
+	try {
+		const prReview = (prNumber: number, headSha: string) => ({
+			action: "opened",
+			...REPOSITORY,
+			pull_request: {
+				number: prNumber,
+				title: `PR ${prNumber}`,
+				user: { login: "alice", type: "User" },
+				head: { sha: headSha },
+			},
+		});
+
+		const rev10a = await app.admit({
+			event: "pull_request",
+			deliveryId: "rev-10-a",
+			payload: prReview(10, "sha-10-a"),
+		});
+		const rev11 = await app.admit({
+			event: "pull_request",
+			deliveryId: "rev-11",
+			payload: prReview(11, "sha-11"),
+		});
+		const work1 = await app.admit({
+			event: "issue_comment",
+			deliveryId: "work-lane-1",
+			payload: issueComment("@pig fix one", 9001),
+		});
+		const rev10b = await app.admit({
+			event: "pull_request",
+			deliveryId: "rev-10-b",
+			payload: prReview(10, "sha-10-b"),
+		});
+		const work2 = await app.admit({
+			event: "issue_comment",
+			deliveryId: "work-lane-2",
+			payload: issueComment("@pig fix two", 9002),
+		});
+
+		const read = async (id: unknown): Promise<JobTaskInput> => {
+			const record = await app.harness.getTask(Number(id) as TaskId, BACKGROUND_CONTEXT);
+			assert.ok(record);
+			return record.input as unknown as JobTaskInput;
+		};
+
+		assert.equal((await read(rev10a.body.jobId)).previousTaskId, null);
+		assert.equal(
+			(await read(rev11.body.jobId)).previousTaskId,
+			null,
+			"different PRs must not chain on each other",
+		);
+		assert.equal(
+			(await read(work1.body.jobId)).previousTaskId,
+			null,
+			"work lane must not block behind reviews",
+		);
+		assert.equal(
+			(await read(rev10b.body.jobId)).previousTaskId,
+			Number(rev10a.body.jobId),
+			"same-PR reviews must stay serialized",
+		);
+		assert.equal(
+			(await read(work2.body.jobId)).previousTaskId,
+			Number(work1.body.jobId),
+			"work jobs remain serialized per repository by default",
+		);
+
+		const repoDoc = await app.harness.snapshot(RepoDoc, "acme/app", BACKGROUND_CONTEXT);
+		assert.equal(repoDoc?.tailTaskId, Number(work2.body.jobId));
+		assert.equal(repoDoc?.lanes?.["review:pr:10"], Number(rev10b.body.jobId));
+		assert.equal(repoDoc?.lanes?.["review:pr:11"], Number(rev11.body.jobId));
+	} finally {
+		await app.harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("supports future concurrent work lanes when schedulePolicy.maxConcurrentWork > 1", async () => {
+	const registry = createRegistry();
+	registry.install({ name: "probe", tasks: [Probe] });
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{ models: createModels(), registry },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		const deps = {
+			harness,
+			rootId: root.id,
+			appSlug: "pig",
+			logger: silentLogger(),
+			task: Probe,
+			schedulePolicy: { maxConcurrentWork: 2 },
+		};
+		const w1 = await admitWebhook(deps, {
+			event: "issue_comment",
+			deliveryId: "cw-1",
+			payload: issueComment("@pig fix issue 7", 9101),
+		});
+		const w2 = await admitWebhook(deps, {
+			event: "issue_comment",
+			deliveryId: "cw-2",
+			payload: {
+				...issueComment("@pig fix issue 8", 9102),
+				issue: { number: 8, title: "Other", body: "", user: { login: "alice" } },
+			},
+		});
+		const w3 = await admitWebhook(deps, {
+			event: "issue_comment",
+			deliveryId: "cw-3",
+			payload: issueComment("@pig fix issue 7 again", 9103),
+		});
+
+		const read = async (id: unknown): Promise<JobTaskInput> => {
+			const record = await harness.getTask(Number(id) as TaskId, BACKGROUND_CONTEXT);
+			assert.ok(record);
+			return record.input as unknown as JobTaskInput;
+		};
+		assert.equal((await read(w1.body.jobId)).previousTaskId, null);
+		assert.equal((await read(w2.body.jobId)).previousTaskId, null);
+		assert.equal((await read(w3.body.jobId)).previousTaskId, Number(w1.body.jobId));
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("cancelJobsForRepo scopes cancellation to the requested issue or PR including generated anchors", async () => {
+	const HoldProbe = defineTask<JobTaskInput, { phase: "run" }, { summary: string }>({
+		name: "scoped.job",
+		version: 1,
+		initial: () => ({ phase: "run" }),
+		phases: {
+			run: async (_task, runtime, context) => {
+				await runtime.commit(
+					() => ({ status: "sleeping", checkpoint: { phase: "run" }, until: Date.now() + 60_000 }),
+					context,
+				);
+			},
+		},
+		abort: async (_task, runtime, context) =>
+			runtime.commit(
+				() => ({ status: "terminal", outcome: { status: "aborted" } }),
+				context,
+			),
+	});
+
+	const registry = createRegistry();
+	registry.install({ name: "scoped", tasks: [HoldProbe] });
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{ models: createModels(), registry },
+		BACKGROUND_CONTEXT,
+	);
+	harness.resume();
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		const createWithSource = async (
+			key: string,
+			source: JobTaskInput["request"]["source"],
+			anchorCheckpoint?: number,
+		) => {
+			const input = makeJobInput("acme/app", key);
+			input.request =
+				source.type === "pull_request"
+					? {
+							kind: "review",
+							auto: true,
+							headSha: "abc",
+							focus: null,
+							origin: "github",
+							actor: "alice",
+							source,
+							trigger: input.request.trigger,
+							receivedAt: 1,
+						}
+					: {
+							kind: "work",
+							target: "new",
+							instructions: "work",
+							origin: source.type === "generated" ? "console" : "github",
+							actor: "alice",
+							source: source as Extract<JobTaskInput["request"], { kind: "work" }>["source"],
+							trigger: input.request.trigger,
+							receivedAt: 1,
+						};
+			const id = await harness.commit(async (tx) => {
+				const taskId = await tx.createTask(HoldProbe, input, {
+					ownership: { kind: "conversation" },
+					conversationId: root.id,
+				});
+				if (anchorCheckpoint !== undefined) {
+					const doc = await tx.doc(JobDoc, String(taskId), null);
+					doc.checkpoint = { anchorNumber: anchorCheckpoint };
+				}
+				return taskId;
+			}, BACKGROUND_CONTEXT);
+			for (let attempt = 0; attempt < 50; attempt += 1) {
+				const record = await harness.getTask(id, BACKGROUND_CONTEXT);
+				if (record?.state.status === "sleeping") break;
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			}
+			return id;
+		};
+
+		const pr10 = await createWithSource("pr-10", { type: "pull_request", number: 10, title: null });
+		const pr11 = await createWithSource("pr-11", { type: "pull_request", number: 11, title: null });
+		const issue7 = await createWithSource("issue-7", { type: "issue", number: 7, title: null });
+		const gen99 = await createWithSource("gen-99", { type: "generated", number: null, title: "Auto" }, 99);
+
+		// Cancel only PR #10.
+		const prCancel = await cancelJobsForRepo(harness, "scoped.job", "acme/app", 0 as TaskId, {
+			type: "pull_request",
+			number: 10,
+		});
+		assert.deepEqual(prCancel, { cancelled: 1, running: 0 });
+		assert.equal((await harness.waitForTask(pr10, BACKGROUND_CONTEXT)).state.outcome?.status, "aborted");
+		assert.equal((await harness.getTask(pr11, BACKGROUND_CONTEXT))?.state.status, "sleeping");
+		assert.equal((await harness.getTask(issue7, BACKGROUND_CONTEXT))?.state.status, "sleeping");
+		assert.equal((await harness.getTask(gen99, BACKGROUND_CONTEXT))?.state.status, "sleeping");
+
+		// Cancel Issue #99 (matches console-generated work job via checkpoint.anchorNumber).
+		const genCancel = await cancelJobsForRepo(harness, "scoped.job", "acme/app", 0 as TaskId, {
+			type: "issue",
+			number: 99,
+		});
+		assert.deepEqual(genCancel, { cancelled: 1, running: 0 });
+		assert.equal((await harness.waitForTask(gen99, BACKGROUND_CONTEXT)).state.outcome?.status, "aborted");
+		assert.equal((await harness.getTask(pr11, BACKGROUND_CONTEXT))?.state.status, "sleeping");
+		assert.equal((await harness.getTask(issue7, BACKGROUND_CONTEXT))?.state.status, "sleeping");
+
+		// Repository-wide cancel aborts all remaining live jobs.
+		const repoCancel = await cancelJobsForRepo(harness, "scoped.job", "acme/app", 0 as TaskId, {
+			type: "repository",
+		});
+		assert.deepEqual(repoCancel, { cancelled: 2, running: 0 });
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});

@@ -121,6 +121,24 @@ function workSource(
 	return { source: { type: anchorType, number: anchor, title }, target: resolved };
 }
 
+function cancelSource(params: Record<string, unknown>): { source: JobSource } | { error: string } {
+	const anchor = readNumber(params, "anchor");
+	if (anchor === null) {
+		return { source: { type: "repository", number: null, title: null } };
+	}
+	if (anchor <= 0) {
+		return { error: "params.anchor must be a positive number" };
+	}
+	const anchorType = readChoice(params, "anchorType", ["issue", "pull_request"] as const);
+	if (anchorType === null) {
+		return { error: "params.anchorType is required when params.anchor is set" };
+	}
+	if (anchorType === "invalid") {
+		return { error: "params.anchorType must be issue or pull_request" };
+	}
+	return { source: { type: anchorType, number: anchor, title: null } };
+}
+
 export function planDispatch(
 	input: DispatchPlanInput,
 	installationId: number,
@@ -159,18 +177,23 @@ export function planDispatch(
 	});
 
 	switch (input.capability) {
-		case "pig.cancel":
+		case "pig.cancel": {
+			const resolved = cancelSource(input.params);
+			if ("error" in resolved) {
+				return reject(400, resolved.error);
+			}
 			return admitRequest(
 				"control",
 				{
 					kind: "control",
 					action: "cancel",
 					message: null,
-					source: { type: "repository", number: null, title: null },
+					source: resolved.source,
 					...base,
 				},
 				{ maxAttempts: 1, chained: false },
 			);
+		}
 		case "pig.review": {
 			const number = readNumber(input.params, "pullRequest");
 			if (number === null || number <= 0) {
