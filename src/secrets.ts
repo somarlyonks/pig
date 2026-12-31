@@ -36,35 +36,26 @@ class AhoCorasickAutomaton {
 	private readonly fail: Int32Array;
 	private readonly matchLen: Int32Array;
 	private readonly rootAscii: Int32Array;
-	private readonly rootNonAscii: Map<number, number> | null;
 	private readonly singleChar: Int32Array;
 	private readonly singleNext: Int32Array;
 	private readonly edges: Array<Map<number, number> | null>;
-	private readonly hotAscii: Int32Array;
-	private readonly numHotStates: number;
 
 	private constructor(
 		depth: Int32Array,
 		fail: Int32Array,
 		matchLen: Int32Array,
 		rootAscii: Int32Array,
-		rootNonAscii: Map<number, number> | null,
 		singleChar: Int32Array,
 		singleNext: Int32Array,
 		edges: Array<Map<number, number> | null>,
-		hotAscii: Int32Array,
-		numHotStates: number,
 	) {
 		this.depth = depth;
 		this.fail = fail;
 		this.matchLen = matchLen;
 		this.rootAscii = rootAscii;
-		this.rootNonAscii = rootNonAscii;
 		this.singleChar = singleChar;
 		this.singleNext = singleNext;
 		this.edges = edges;
-		this.hotAscii = hotAscii;
-		this.numHotStates = numHotStates;
 	}
 
 	static build(secrets: Iterable<string>): AhoCorasickAutomaton | null {
@@ -102,24 +93,15 @@ class AhoCorasickAutomaton {
 				singleChar[state] = ch;
 				singleNext[state] = next;
 			} else {
-				const map = new Map<number, number>([
+				edges[state] = new Map<number, number>([
 					[singleChar[state]!, singleNext[state]!],
 					[ch, next],
 				]);
-				edges[state] = map;
 				singleChar[state] = -1;
 				singleNext[state] = 0;
 			}
 			return next;
 		};
-
-		// Allocate all ASCII depth-1 states contiguously right after root (0) so
-		// hotAscii can serve both depth-0 and depth-1 transitions in one lookup.
-		for (const secret of list) {
-			const first = secret.charCodeAt(0);
-			if (first < 128) getOrCreateChild(0, first);
-		}
-		const depth1AsciiEnd = depth.length;
 
 		for (const secret of list) {
 			let state = 0;
@@ -131,19 +113,13 @@ class AhoCorasickAutomaton {
 
 		const numStates = depth.length;
 		const rootAscii = new Int32Array(128);
-		let rootNonAscii: Map<number, number> | null = null;
 		const fail = new Int32Array(numStates);
 		const queue = new Int32Array(numStates);
 		let head = 0;
 		let tail = 0;
 
 		const enqueueRootEdge = (ch: number, next: number) => {
-			if (ch < 128) {
-				rootAscii[ch] = next;
-			} else {
-				if (rootNonAscii === null) rootNonAscii = new Map<number, number>();
-				rootNonAscii.set(ch, next);
-			}
+			if (ch < 128) rootAscii[ch] = next;
 			queue[tail] = next;
 			tail += 1;
 		};
@@ -157,15 +133,12 @@ class AhoCorasickAutomaton {
 
 		const lookup = (state: number, ch: number): number => {
 			if (state === 0) {
-				return ch < 128 ? rootAscii[ch]! : (rootNonAscii?.get(ch) ?? 0);
+				if (ch < 128) return rootAscii[ch]!;
+				if (singleChar[0] === ch) return singleNext[0]!;
+				return edges[0]?.get(ch) ?? 0;
 			}
 			if (singleChar[state] === ch) return singleNext[state]!;
-			const map = edges[state]!;
-			if (map !== null) {
-				const found = map.get(ch);
-				if (found !== undefined) return found;
-			}
-			return -1;
+			return edges[state]?.get(ch) ?? -1;
 		};
 
 		const linkChild = (parentFail: number, ch: number, next: number) => {
@@ -195,57 +168,27 @@ class AhoCorasickAutomaton {
 			}
 		}
 
-		// Only states with matchLen === 0 may participate in the hotAscii fast loop.
-		let numHotStates = 1;
-		while (numHotStates < depth1AsciiEnd && matchLen[numHotStates] === 0) {
-			numHotStates += 1;
-		}
-		const hotAscii = new Int32Array(numHotStates * 128);
-		for (let ch = 0; ch < 128; ch += 1) {
-			hotAscii[ch] = rootAscii[ch]!;
-		}
-		for (let s = 1; s < numHotStates; s += 1) {
-			const base = s << 7;
-			// Every depth-1 state has fail[s] === 0, so any non-matching ASCII char
-			// transitions directly to rootAscii[ch].
-			hotAscii.set(rootAscii, base);
-			const map = edges[s]!;
-			if (map !== null) {
-				for (const [ch, next] of map) {
-					if (ch < 128) hotAscii[base | ch] = next;
-				}
-			} else if (singleChar[s] !== -1 && singleChar[s]! < 128) {
-				hotAscii[base | singleChar[s]!] = singleNext[s]!;
-			}
-		}
-
 		return new AhoCorasickAutomaton(
 			Int32Array.from(depth),
 			fail,
 			Int32Array.from(matchLen),
 			rootAscii,
-			rootNonAscii,
 			Int32Array.from(singleChar),
 			Int32Array.from(singleNext),
 			edges,
-			hotAscii,
-			numHotStates,
 		);
 	}
 
 	private transition(state: number, ch: number): number {
 		while (state !== 0) {
-			if (this.singleChar[state] === ch) {
-				return this.singleNext[state]!;
-			}
-			const map = this.edges[state]!;
-			if (map !== null) {
-				const next = map.get(ch);
-				if (next !== undefined) return next;
-			}
+			if (this.singleChar[state] === ch) return this.singleNext[state]!;
+			const next = this.edges[state]?.get(ch);
+			if (next !== undefined) return next;
 			state = this.fail[state]!;
 		}
-		return ch < 128 ? this.rootAscii[ch]! : (this.rootNonAscii?.get(ch) ?? 0);
+		if (ch < 128) return this.rootAscii[ch]!;
+		if (this.singleChar[0] === ch) return this.singleNext[0]!;
+		return this.edges[0]?.get(ch) ?? 0;
 	}
 
 	/**
@@ -255,10 +198,7 @@ class AhoCorasickAutomaton {
 	 */
 	scan(text: string, startIndex: number, cursor: ScanCursor | null): string {
 		const len = text.length;
-		const hotAscii = this.hotAscii;
-		const numHotStates = this.numHotStates;
 		const rootAscii = this.rootAscii;
-		const rootNonAscii = this.rootNonAscii;
 		const singleChar = this.singleChar;
 		const singleNext = this.singleNext;
 		const edges = this.edges;
@@ -272,46 +212,23 @@ class AhoCorasickAutomaton {
 		let bestEnd = cursor === null ? -1 : cursor.bestEnd;
 		let i = startIndex;
 
+		const emitBestMatch = (): string[] => {
+			const out = parts ?? [];
+			if (bestStart > emitPos) out.push(text.slice(emitPos, bestStart));
+			out.push(SECRET_MASK);
+			emitPos = bestEnd;
+			i = bestEnd;
+			state = 0;
+			bestStart = -1;
+			bestEnd = -1;
+			return out;
+		};
+
 		while (true) {
 			while (i < len) {
-				if (bestStart === -1 && state < numHotStates) {
-					while (i < len) {
-						const ch = text.charCodeAt(i);
-						if (ch >= 128) break;
-						const next = hotAscii[(state << 7) | ch]!;
-						if (next >= numHotStates) {
-							state = next;
-							i += 1;
-							break;
-						}
-						state = next;
-						i += 1;
-					}
-					if (state >= numHotStates) {
-						const mLen = matchLen[state]!;
-						if (mLen > 0) {
-							bestStart = i - mLen;
-							bestEnd = i;
-							if (singleChar[state] === -1 && edges[state] === null) {
-								if (parts === null) parts = [];
-								if (bestStart > emitPos) parts.push(text.slice(emitPos, bestStart));
-								parts.push(SECRET_MASK);
-								emitPos = bestEnd;
-								state = 0;
-								bestStart = -1;
-								bestEnd = -1;
-							}
-						}
-						continue;
-					}
-					if (i >= len) break;
-				}
-
 				const ch = text.charCodeAt(i);
-				if (state < numHotStates && ch < 128) {
-					state = hotAscii[(state << 7) | ch]!;
-				} else if (state === 0) {
-					state = ch < 128 ? rootAscii[ch]! : (rootNonAscii?.get(ch) ?? 0);
+				if (state === 0 && ch < 128) {
+					state = rootAscii[ch]!;
 				} else if (singleChar[state] === ch) {
 					state = singleNext[state]!;
 				} else {
@@ -333,14 +250,7 @@ class AhoCorasickAutomaton {
 					(pos - depth[state]! > bestStart ||
 						(singleChar[state] === -1 && edges[state] === null))
 				) {
-					if (parts === null) parts = [];
-					if (bestStart > emitPos) parts.push(text.slice(emitPos, bestStart));
-					parts.push(SECRET_MASK);
-					emitPos = bestEnd;
-					i = bestEnd;
-					state = 0;
-					bestStart = -1;
-					bestEnd = -1;
+					parts = emitBestMatch();
 					continue;
 				}
 
@@ -373,14 +283,7 @@ class AhoCorasickAutomaton {
 			}
 
 			if (bestStart === -1) break;
-			if (parts === null) parts = [];
-			if (bestStart > emitPos) parts.push(text.slice(emitPos, bestStart));
-			parts.push(SECRET_MASK);
-			emitPos = bestEnd;
-			i = bestEnd;
-			state = 0;
-			bestStart = -1;
-			bestEnd = -1;
+			parts = emitBestMatch();
 			if (i >= len) break;
 		}
 
@@ -438,7 +341,6 @@ export class SecretMasker {
 	private readonly valuesSet = new Set<string>();
 	private readonly permanentValues = new Set<string>();
 	private readonly temporaryCounts = new Map<string, number>();
-	private readonly dynamicSources: Array<() => readonly string[]> = [];
 	private automaton: AhoCorasickAutomaton | null = null;
 	private compileVersion = 0;
 	private dirty = false;
@@ -492,25 +394,8 @@ export class SecretMasker {
 		for (const value of values) this.add(value);
 	}
 
-	addSource(source: () => readonly string[]): void {
-		this.dynamicSources.push(source);
-		this.dirty = true;
-	}
-
 	private compile(): void {
-		let changed = this.dirty;
-		if (this.dynamicSources.length > 0) {
-			for (const source of this.dynamicSources) {
-				for (const candidate of source()) {
-					const trimmed = candidate.trim();
-					if (isMaskableSecret(trimmed) && !this.valuesSet.has(trimmed)) {
-						this.valuesSet.add(trimmed);
-						changed = true;
-					}
-				}
-			}
-		}
-		if (!changed) return;
+		if (!this.dirty) return;
 		this.dirty = false;
 		this.automaton = AhoCorasickAutomaton.build(this.valuesSet);
 		this.compileVersion += 1;
