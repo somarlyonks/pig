@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -527,6 +528,183 @@ setTimeout(() => {
 		assert.equal(utf8Res.matches, 2);
 		assert.equal(utf8Res.truncated, true);
 		assert.equal(utf8Res.output, "src/alpha.ts:1:emoji=🚀\nsrc/alpha.ts:2:second");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("findRepositoryFiles streams >4 MiB of git ls-files output without overflowing or leaking .gitignore files", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-search-git-stream-"));
+	const repoDir = join(root, "repo");
+	const shimDir = join(root, "bin");
+	const failShimDir = join(root, "bin-fail");
+	try {
+		mkdirSync(join(repoDir, ".git"), { recursive: true });
+		mkdirSync(join(repoDir, "build"), { recursive: true });
+		mkdirSync(join(repoDir, "src"), { recursive: true });
+		mkdirSync(shimDir, { recursive: true });
+		mkdirSync(failShimDir, { recursive: true });
+
+		// build/ sorts before src/ so any fallback to walkFiles would immediately leak build/leaked.ts.
+		writeFileSync(join(repoDir, ".gitignore"), "build/\n", "utf8");
+		writeFileSync(join(repoDir, "build", "leaked.ts"), "export const ignored = true;\n", "utf8");
+
+		const regularFiles = [
+			"src/a_00_first.ts",
+			"src/a_01_utf8_🚀.ts",
+			"src/a_02_trailing.ts",
+			"src/a_03.ts",
+			"src/a_04.ts",
+			"src/a_05.ts",
+		];
+		for (const rel of regularFiles) {
+			writeFileSync(join(repoDir, rel), "export const ok = true;\n", "utf8");
+		}
+		symlinkSync(join(repoDir, "src", "a_00_first.ts"), join(repoDir, "src", "a_00_symlink.ts"));
+
+		// Emit >4.5 MiB of NUL-delimited paths (~55,000 * 88 bytes) in reverse order so the
+		// bounded top-K heap must evict larger paths while keeping the smallest ones.
+		const gitShim = join(shimDir, "git");
+		writeFileSync(
+			gitShim,
+			`#!${process.execPath}
+process.stdout.on("error", () => process.exit(0));
+const pad = "x".repeat(60);
+let idx = 55000;
+function writeBulk() {
+	while (idx > 0) {
+		let chunk = "";
+		const stop = Math.max(0, idx - 500);
+		for (; idx > stop; idx -= 1) {
+			chunk += \`src/z_bulk_\${String(idx).padStart(5, "0")}_\${pad}.ts\\0\`;
+		}
+		if (!process.stdout.write(chunk)) {
+			process.stdout.once("drain", writeBulk);
+			return;
+		}
+	}
+	process.stdout.write(".git/HEAD\\0.git/config\\0");
+	process.stdout.write("src/a_00_deleted.ts\\0src/a_00_symlink.ts\\0");
+	process.stdout.write("src/a_05.ts\\0src/a_03.ts\\0src/a_00_first.ts\\0src/a_04.ts\\0");
+	// Split a 4-byte UTF-8 character across two stdout chunks.
+	const utf8Entry = Buffer.from("src/a_01_utf8_🚀.ts\\0", "utf8");
+	const splitAt = utf8Entry.indexOf(0xf0) + 2;
+	process.stdout.write(utf8Entry.subarray(0, splitAt));
+	setImmediate(() => {
+		process.stdout.write(utf8Entry.subarray(splitAt));
+		// Trailing non-NUL entry flushed on stream end.
+		process.stdout.end("src/a_02_trailing.ts");
+	});
+}
+writeBulk();
+`,
+			"utf8",
+		);
+		chmodSync(gitShim, 0o755);
+
+		const res = await withPath(shimDir, () =>
+			findRepositoryFiles(repoDir, { pattern: "**/*.ts", limit: 5 }),
+		);
+		assert.deepEqual(res.files, [
+			"src/a_00_first.ts",
+			"src/a_01_utf8_🚀.ts",
+			"src/a_02_trailing.ts",
+			"src/a_03.ts",
+			"src/a_04.ts",
+		]);
+		assert.equal(res.truncated, true);
+		assert.ok(!res.files.some((f) => f.startsWith("build/")), "must not leak .gitignore-excluded files");
+
+		// Non-zero git exit code falls back to the pure-Node walker.
+		const failingGitShim = join(failShimDir, "git");
+		writeFileSync(failingGitShim, `#!${process.execPath}\nprocess.exit(128);\n`, "utf8");
+		chmodSync(failingGitShim, 0o755);
+
+		const fallbackRes = await withPath(failShimDir, () =>
+			findRepositoryFiles(repoDir, { pattern: "src/*.ts", limit: 10 }),
+		);
+		assert.deepEqual(fallbackRes.files, regularFiles);
+		assert.equal(fallbackRes.truncated, false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("findRepositoryFiles fallback stops early at limit + 1, finds late glob matches past 10,000 files, and reports truncated accurately", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-search-walk-inline-"));
+	const repoDir = join(root, "repo");
+	try {
+		mkdirSync(join(repoDir, "exact"), { recursive: true });
+		for (let i = 0; i < 5; i += 1) {
+			writeFileSync(join(repoDir, "exact", `f${i}.ts`), "", "utf8");
+		}
+
+		// 105 dirs * 100 .txt files = 10,500 non-matching files sorting before z_late/.
+		for (let d = 0; d < 105; d += 1) {
+			const dir = join(repoDir, `d${String(d).padStart(3, "0")}`);
+			mkdirSync(dir, { recursive: true });
+			for (let f = 0; f < 100; f += 1) {
+				writeFileSync(join(dir, `f${String(f).padStart(2, "0")}.txt`), "", "utf8");
+			}
+		}
+		mkdirSync(join(repoDir, "z_late"), { recursive: true });
+		writeFileSync(join(repoDir, "z_late", "match_0.ts"), "", "utf8");
+		writeFileSync(join(repoDir, "z_late", "match_1.ts"), "", "utf8");
+		writeFileSync(join(repoDir, "z_late", "match_2.ts"), "", "utf8");
+
+		// Empty PATH forces the pure-Node collectWalkedFiles fallback.
+		await withPath("", async () => {
+			const exactFit = await findRepositoryFiles(repoDir, { path: "exact", limit: 5 });
+			assert.equal(exactFit.files.length, 5);
+			assert.equal(exactFit.truncated, false);
+
+			const exactTruncated = await findRepositoryFiles(repoDir, { path: "exact", limit: 4 });
+			assert.deepEqual(exactTruncated.files, [
+				"exact/f0.ts",
+				"exact/f1.ts",
+				"exact/f2.ts",
+				"exact/f3.ts",
+			]);
+			assert.equal(exactTruncated.truncated, true);
+
+			// Unfiltered search stops early at limit + 1 instead of walking all 10,500+ files.
+			const earlyStop = await findRepositoryFiles(repoDir, { limit: 3 });
+			assert.deepEqual(earlyStop.files, [
+				"d000/f00.txt",
+				"d000/f01.txt",
+				"d000/f02.txt",
+			]);
+			assert.equal(earlyStop.truncated, true);
+
+			// Glob matches past file 10,500 are found when filtered inline.
+			const lateAll = await findRepositoryFiles(repoDir, { pattern: "z_late/*.ts", limit: 5 });
+			assert.deepEqual(lateAll.files, [
+				"z_late/match_0.ts",
+				"z_late/match_1.ts",
+				"z_late/match_2.ts",
+			]);
+			assert.equal(lateAll.truncated, false);
+
+			const lateTruncated = await findRepositoryFiles(repoDir, { pattern: "z_late/*.ts", limit: 2 });
+			assert.deepEqual(lateTruncated.files, [
+				"z_late/match_0.ts",
+				"z_late/match_1.ts",
+			]);
+			assert.equal(lateTruncated.truncated, true);
+
+			// Single-file target honors glob filtering.
+			const singleMatch = await findRepositoryFiles(repoDir, {
+				path: "z_late/match_0.ts",
+				pattern: "*.ts",
+			});
+			assert.deepEqual(singleMatch, { files: ["z_late/match_0.ts"], truncated: false });
+
+			const singleMiss = await findRepositoryFiles(repoDir, {
+				path: "z_late/match_0.ts",
+				pattern: "*.rs",
+			});
+			assert.deepEqual(singleMiss, { files: [], truncated: false });
+		});
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
