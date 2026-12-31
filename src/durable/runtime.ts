@@ -15,6 +15,7 @@ import type { AdmissionPlan } from "../webhooks/plan.ts";
 import { dispatchCommand } from "../dispatch/admit.ts";
 import {
 	admissionNotice,
+	admitPlannedWebhook,
 	admitWebhook,
 	type AdmissionDecision,
 	type AdmissionDeps,
@@ -130,6 +131,7 @@ export async function createPigRuntime(
 		config,
 		harness,
 		admit: (input) => admitWebhook(deps, input),
+		admitPlanned: (input) => admitPlannedWebhook(deps, input),
 		dispatch: (input) =>
 			dispatchCommand({ app: options.clients.app, input, deps }),
 		listJobs: (repo, limit) => listJobsForRepo(harness, taskName, repo, limit),

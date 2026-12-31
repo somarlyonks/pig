@@ -12,6 +12,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc } from "../src/durable/docs.ts";
 import {
 	admitDispatch,
+	admitPlannedWebhook,
 	admitWebhook,
 	type AdmissionDecision,
 	type DispatchInput,
@@ -21,7 +22,7 @@ import {
 	getJobDetail,
 	listJobsForRepo,
 } from "../src/durable/inspect.ts";
-import type { AdmissionPlan } from "../src/webhooks/plan.ts";
+import { planWebhook, type AdmissionPlan } from "../src/webhooks/plan.ts";
 import type { JobTaskInput } from "../src/durable/job-task.ts";
 import type { Logger } from "../src/logger.ts";
 
@@ -827,5 +828,131 @@ test("cancelJobsForRepo returns zero counts on empty match and waits for settled
 		assert.equal(secondSettled, true);
 	} finally {
 		await app.harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("admitPlannedWebhook applies filterAdmission, deduplicates deliveries, and logs identically to admitWebhook", async () => {
+	const registry = createRegistry();
+	registry.install({ name: "probe", tasks: [Probe] });
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{ models: createModels(), registry },
+		BACKGROUND_CONTEXT,
+	);
+	const logs: Array<{ message: string; fields: Record<string, unknown> | undefined }> = [];
+	const logger: Logger = {
+		debug: () => {},
+		info: (message, fields) => {
+			logs.push({ message, fields });
+		},
+		warn: () => {},
+		error: () => {},
+		child: () => logger,
+	};
+
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		const deps = {
+			harness,
+			rootId: root.id,
+			appSlug: "pig",
+			logger,
+			task: Probe,
+			filterAdmission: (admission: AdmissionPlan): AdmissionDecision => {
+				if (admission.request.kind === "review" && admission.request.auto) {
+					return { kind: "ignore", reason: "filtered by host" };
+				}
+				return admission;
+			},
+		};
+
+		const plannedWork = planWebhook(
+			"issue_comment",
+			issueComment("@pig fix the parser", 5001),
+			"pig",
+			1_700_000_000_000,
+		);
+		assert.equal(plannedWork.kind, "admit");
+
+		const first = await admitPlannedWebhook(deps, {
+			event: "issue_comment",
+			deliveryId: "planned-d1",
+			admission: plannedWork.admission,
+		});
+		assert.equal(first.status, 202);
+		assert.equal(first.body.duplicate, undefined);
+		const jobId = String(first.body.jobId);
+		assert.match(jobId, /^\d+$/);
+
+		const replay = await admitPlannedWebhook(deps, {
+			event: "issue_comment",
+			deliveryId: "planned-d1",
+			admission: plannedWork.admission,
+		});
+		assert.equal(replay.status, 202);
+		assert.deepEqual(replay.body, { ok: true, jobId, duplicate: true });
+
+		const plannedAutoReview = planWebhook(
+			"pull_request",
+			{
+				action: "opened",
+				...REPOSITORY,
+				pull_request: {
+					number: 9,
+					title: "PR",
+					draft: false,
+					user: { login: "alice", type: "User" },
+					head: { sha: "deadbeef" },
+				},
+			},
+			"pig",
+			1_700_000_000_000,
+		);
+		assert.equal(plannedAutoReview.kind, "admit");
+
+		const ignored = await admitPlannedWebhook(deps, {
+			event: "pull_request",
+			deliveryId: "planned-d2",
+			admission: plannedAutoReview.admission,
+		});
+		assert.equal(ignored.status, 202);
+		assert.deepEqual(ignored.body, { ok: true, jobId: null, ignored: "filtered by host" });
+
+		assert.deepEqual(logs, [
+			{
+				message: "Webhook admitted",
+				fields: {
+					event: "issue_comment",
+					deliveryId: "planned-d1",
+					taskId: Number(jobId),
+					ignored: null,
+					duplicate: false,
+				},
+			},
+			{
+				message: "Webhook admitted",
+				fields: {
+					event: "issue_comment",
+					deliveryId: "planned-d1",
+					taskId: Number(jobId),
+					ignored: null,
+					duplicate: true,
+				},
+			},
+			{
+				message: "Webhook admitted",
+				fields: {
+					event: "pull_request",
+					deliveryId: "planned-d2",
+					taskId: null,
+					ignored: "filtered by host",
+					duplicate: false,
+				},
+			},
+		]);
+
+		await harness.waitForTask(Number(jobId) as TaskId, BACKGROUND_CONTEXT);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
 	}
 });

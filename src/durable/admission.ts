@@ -19,6 +19,12 @@ export interface WebhookInput {
 	payload: unknown;
 }
 
+export interface PlannedWebhookInput {
+	event: string;
+	deliveryId: string;
+	admission: AdmissionPlan;
+}
+
 export interface DispatchInput extends DispatchPlanInput {
 	installationId: number;
 }
@@ -198,6 +204,67 @@ function accepted(duplicate: boolean, taskId: number | null): Record<string, unk
 	};
 }
 
+async function finalizeWebhookDecision<S extends { phase: string }, R>(
+	deps: AdmissionDeps<S, R>,
+	options: {
+		event: string;
+		deliveryId: string;
+		decision: AdmissionDecision;
+		now: number;
+	},
+): Promise<WebhookResult> {
+	const { event, deliveryId, decision, now } = options;
+	if (isIgnoredDecision(decision)) {
+		deps.logger.info("Webhook admitted", {
+			event,
+			deliveryId,
+			taskId: null,
+			ignored: decision.reason,
+			duplicate: false,
+		});
+		return {
+			status: 202,
+			body: { ...accepted(false, null), ignored: decision.reason },
+		};
+	}
+
+	const outcome = await commitAdmission(deps, {
+		deliveryDocKey: deliveryKey(deliveryId),
+		admission: decision,
+		expiresAt: null,
+		now,
+	});
+
+	deps.logger.info("Webhook admitted", {
+		event,
+		deliveryId,
+		taskId: outcome.taskId,
+		ignored: null,
+		duplicate: outcome.duplicate,
+	});
+
+	return {
+		status: 202,
+		body: accepted(outcome.duplicate, outcome.taskId),
+	};
+}
+
+export async function admitPlannedWebhook<S extends { phase: string }, R>(
+	deps: AdmissionDeps<S, R>,
+	input: PlannedWebhookInput,
+): Promise<WebhookResult> {
+	const now = Date.now();
+	const decision: AdmissionDecision = deps.filterAdmission
+		? deps.filterAdmission(input.admission)
+		: input.admission;
+	return finalizeWebhookDecision(deps, {
+		event: input.event,
+		deliveryId: input.deliveryId,
+		decision,
+		now,
+	});
+}
+
 export async function admitWebhook<S extends { phase: string }, R>(
 	deps: AdmissionDeps<S, R>,
 	input: WebhookInput,
@@ -219,39 +286,12 @@ export async function admitWebhook<S extends { phase: string }, R>(
 				? deps.filterAdmission(plan.admission)
 				: plan.admission;
 
-	if (isIgnoredDecision(decision)) {
-		deps.logger.info("Webhook admitted", {
-			event: input.event,
-			deliveryId: input.deliveryId,
-			taskId: null,
-			ignored: decision.reason,
-			duplicate: false,
-		});
-		return {
-			status: 202,
-			body: { ...accepted(false, null), ignored: decision.reason },
-		};
-	}
-
-	const outcome = await commitAdmission(deps, {
-		deliveryDocKey: deliveryKey(input.deliveryId),
-		admission: decision,
-		expiresAt: null,
-		now,
-	});
-
-	deps.logger.info("Webhook admitted", {
+	return finalizeWebhookDecision(deps, {
 		event: input.event,
 		deliveryId: input.deliveryId,
-		taskId: outcome.taskId,
-		ignored: null,
-		duplicate: outcome.duplicate,
+		decision,
+		now,
 	});
-
-	return {
-		status: 202,
-		body: accepted(outcome.duplicate, outcome.taskId),
-	};
 }
 
 export async function admitDispatch<S extends { phase: string }, R>(

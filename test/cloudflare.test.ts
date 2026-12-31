@@ -25,13 +25,18 @@ import {
 } from "../src/cloudflare/providers.ts";
 import { createDurableRunnerBridge } from "../src/cloudflare/runner-bridge.ts";
 import { handleRunner, handleRunnerComplete } from "../src/cloudflare/runner-complete.ts";
-import { handleWebhook, type WebhookEnv } from "../src/cloudflare/webhook.ts";
+import { handleRepoAdmit, handleWebhook, type WebhookEnv } from "../src/cloudflare/webhook.ts";
 import type { CloudflareEnv } from "../src/cloudflare/env.ts";
 import { nextAlarmForTasks } from "../src/durable/alarm.ts";
+import { createCloudflareRuntime } from "../src/durable/cloudflare-runtime.ts";
 import { ModelResolutionError, resolveModel } from "../src/durable/model-resolution.ts";
 import { RunnerCallQueueDoc } from "../src/durable/outbound-runner.ts";
 import { wrapModelsWithCacheRetention } from "../src/durable/prompt-cache.ts";
 import { extractRepository } from "../src/webhooks/extract.ts";
+import type { AppConfig } from "../src/config.ts";
+import type { GitHubClient, GitHubClients } from "../src/github/app.ts";
+import type { Logger } from "../src/logger.ts";
+import { planWebhook, type AdmissionPlan } from "../src/webhooks/plan.ts";
 import { verifyWebhookSignatureWebCrypto } from "../src/webhooks/verify-webcrypto.ts";
 import { createNoModels as noModels } from "./support/no-models.ts";
 
@@ -739,11 +744,284 @@ test("handleWebhook pre-filters ignored events without waking RepoDurableObject 
 	assert.equal(forwarded[0]?.repoId, "acme/app");
 	assert.equal(forwarded[0]?.url, "https://pig-do/admit");
 	assert.equal(forwarded[0]?.method, "POST");
-	assert.deepEqual(forwarded[0]?.body, {
+	const forwardedBody = forwarded[0]?.body as Record<string, unknown>;
+	assert.equal("payload" in forwardedBody, false, "must not re-serialize raw webhook payload");
+	assert.equal(forwardedBody.event, "issue_comment");
+	assert.equal(forwardedBody.deliveryId, "d-admit-1");
+	const forwardedAdmission = forwardedBody.admission as AdmissionPlan;
+	assert.equal(forwardedAdmission.installationId, 42);
+	assert.equal(forwardedAdmission.repo, "acme/app");
+	assert.equal(forwardedAdmission.jobKind, "work");
+	assert.equal(forwardedAdmission.chained, true);
+	assert.equal(forwardedAdmission.request.kind, "work");
+	assert.equal(forwardedAdmission.request.actor, "alice");
+	assert.equal(forwardedAdmission.request.instructions, "the parser");
+});
+
+test("handleRepoAdmit routes pre-planned admissions without calling runtime.admit, supports legacy payload fallback, and rejects malformed bodies", async () => {
+	const planned = planWebhook(
+		"issue_comment",
+		issueCommentPayload({ body: "@pig fix the parser", repo: "acme/app", actor: "alice" }),
+		"pig",
+		1_700_000_000_000,
+	);
+	assert.equal(planned.kind, "admit");
+
+	const admitCalls: unknown[] = [];
+	const admitPlannedCalls: unknown[] = [];
+	const stubRuntime = {
+		admit: async (input: unknown) => {
+			admitCalls.push(input);
+			return { status: 202, body: { ok: true, jobId: "legacy-1" } };
+		},
+		admitPlanned: async (input: unknown) => {
+			admitPlannedCalls.push(input);
+			return { status: 202, body: { ok: true, jobId: "planned-1" } };
+		},
+	};
+
+	// Pre-planned admission routes directly to admitPlanned and never invokes admit/planWebhook.
+	const plannedRes = await handleRepoAdmit(
+		new Request("https://pig-do/admit", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-planned-1",
+				admission: planned.admission,
+			}),
+		}),
+		stubRuntime,
+	);
+	assert.equal(plannedRes.status, 202);
+	assert.deepEqual(await plannedRes.json(), { ok: true, jobId: "planned-1" });
+	assert.equal(admitPlannedCalls.length, 1);
+	assert.equal(admitCalls.length, 0);
+	assert.deepEqual(admitPlannedCalls[0], {
 		event: "issue_comment",
-		deliveryId: "d-admit-1",
-		payload: mentionPayload,
+		deliveryId: "d-planned-1",
+		admission: planned.admission,
 	});
+
+	// Legacy rolling-deploy payload body falls back to runtime.admit.
+	const rawPayload = issueCommentPayload({ body: "@pig help" });
+	const legacyRes = await handleRepoAdmit(
+		new Request("https://pig-do/admit", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-legacy-1",
+				payload: rawPayload,
+			}),
+		}),
+		stubRuntime,
+	);
+	assert.equal(legacyRes.status, 202);
+	assert.deepEqual(await legacyRes.json(), { ok: true, jobId: "legacy-1" });
+	assert.equal(admitCalls.length, 1);
+	assert.deepEqual(admitCalls[0], {
+		event: "issue_comment",
+		deliveryId: "d-legacy-1",
+		payload: rawPayload,
+	});
+
+	// Malformed or missing fields return HTTP 400.
+	const badBodies: Array<{ name: string; raw: string }> = [
+		{ name: "invalid JSON", raw: "{not-json" },
+		{ name: "non-object JSON", raw: "[]" },
+		{ name: "missing event", raw: JSON.stringify({ deliveryId: "d-1", admission: planned.admission }) },
+		{ name: "missing deliveryId", raw: JSON.stringify({ event: "issue_comment", admission: planned.admission }) },
+		{ name: "missing admission and payload", raw: JSON.stringify({ event: "issue_comment", deliveryId: "d-1" }) },
+		{ name: "null admission", raw: JSON.stringify({ event: "issue_comment", deliveryId: "d-1", admission: null }) },
+		{
+			name: "missing repo in admission",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: { ...planned.admission, repo: "" },
+			}),
+		},
+		{
+			name: "mismatched request.kind",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: { ...planned.admission, jobKind: "control" },
+			}),
+		},
+		{
+			name: "missing request",
+			raw: JSON.stringify({
+				event: "issue_comment",
+				deliveryId: "d-1",
+				admission: { ...planned.admission, request: null },
+			}),
+		},
+	];
+	for (const tc of badBodies) {
+		const res = await handleRepoAdmit(
+			new Request("https://pig-do/admit", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: tc.raw,
+			}),
+			stubRuntime,
+		);
+		assert.equal(res.status, 400, `expected 400 for ${tc.name}`);
+	}
+	assert.equal(admitPlannedCalls.length, 1);
+	assert.equal(admitCalls.length, 1);
+});
+
+test("handleWebhook -> handleRepoAdmit enforces host constraints without a coding host and deduplicates deliveries", async () => {
+	const comments = new Map<number, string>();
+	let nextCommentId = 1;
+	const octokit = {
+		repos: {
+			get: async () => ({
+				data: { full_name: "acme/app", default_branch: "main", archived: false },
+			}),
+			getContent: async () => {
+				throw Object.assign(new Error("HTTP 404"), { status: 404 });
+			},
+			getCollaboratorPermissionLevel: async () => ({ data: { permission: "write" } }),
+		},
+		issues: {
+			createComment: async (params: { body: string }) => {
+				const id = nextCommentId++;
+				comments.set(id, params.body);
+				return { data: { id } };
+			},
+			updateComment: async (params: { comment_id: number; body: string }) => {
+				comments.set(params.comment_id, params.body);
+				return { data: { id: params.comment_id } };
+			},
+		},
+	} as unknown as GitHubClient;
+	const clients: GitHubClients = {
+		app: octokit,
+		installation: () => octokit,
+	};
+	const logger: Logger = {
+		debug: () => {},
+		info: () => {},
+		warn: () => {},
+		error: () => {},
+		child: () => logger,
+	};
+	const config: AppConfig = {
+		appId: 1,
+		privateKey: "unused",
+		webhookSecret: SECRET,
+		appSlug: "pig",
+		port: 0,
+		databasePath: ":memory:",
+		workspaceRoot: "/tmp/pig-test",
+		model: undefined,
+		thinking: undefined,
+		tablePrefix: "pig_",
+		jobTimeoutMs: 60_000,
+		logLevel: "error",
+		adminToken: undefined,
+		allowedActors: [],
+		servedRepos: [],
+		modelGateway: null,
+		decisionModel: undefined,
+	};
+	const runtime = await createCloudflareRuntime({
+		storage: new MemoryStorage(),
+		config,
+		clients,
+		logger,
+		models: noModels(),
+	});
+
+	let admitCalled = false;
+	const guardedRuntime = {
+		admit: async () => {
+			admitCalled = true;
+			throw new Error("runtime.admit must not be called for pre-planned admissions");
+		},
+		admitPlanned: runtime.admitPlanned,
+	};
+
+	const env: WebhookEnv<string> = {
+		PIG_WEBHOOK_SECRET: SECRET,
+		PIG_APP_SLUG: "pig",
+		REPOS: {
+			idFromName: (name) => name,
+			get: () => ({
+				fetch: (input, init) =>
+					handleRepoAdmit(
+						new Request(input, {
+							...(init?.method !== undefined ? { method: init.method } : {}),
+							...(init?.headers !== undefined ? { headers: init.headers } : {}),
+							...(init?.body !== undefined ? { body: init.body } : {}),
+						}),
+						guardedRuntime,
+					),
+			}),
+		},
+	};
+
+	try {
+		// Work command on orchestration-only host becomes a control notice via filterAdmission.
+		const workBody = JSON.stringify(issueCommentPayload({ body: "@pig fix the parser" }));
+		const first = await handleWebhook(
+			signedWebhookRequest({ event: "issue_comment", deliveryId: "d-e2e-1", body: workBody }),
+			env,
+		);
+		assert.equal(first.status, 202);
+		const firstJson = (await first.json()) as { ok: boolean; jobId: string };
+		assert.equal(firstJson.ok, true);
+		assert.ok(firstJson.jobId);
+		assert.equal(admitCalled, false);
+
+		// Replaying the same delivery returns duplicate: true and the same jobId.
+		const replay = await handleWebhook(
+			signedWebhookRequest({ event: "issue_comment", deliveryId: "d-e2e-1", body: workBody }),
+			env,
+		);
+		assert.equal(replay.status, 202);
+		assert.deepEqual(await replay.json(), { ok: true, jobId: firstJson.jobId, duplicate: true });
+
+		await runtime.harness.waitForTask(Number(firstJson.jobId) as never, BACKGROUND_CONTEXT);
+		const jobs = await runtime.listJobs("acme/app", 10);
+		assert.equal(jobs.length, 1);
+		assert.equal(jobs[0]?.kind, "control");
+
+		// Automatic PR review on orchestration-only host is ignored by filterAdmission.
+		const prPayload = {
+			action: "opened",
+			repository: { full_name: "acme/app" },
+			installation: { id: 42 },
+			pull_request: {
+				number: 11,
+				title: "Large PR",
+				draft: false,
+				user: { login: "alice", type: "User" },
+				head: { sha: "abc123" },
+			},
+		};
+		const autoReview = await handleWebhook(
+			signedWebhookRequest({
+				event: "pull_request",
+				deliveryId: "d-e2e-pr-1",
+				body: JSON.stringify(prPayload),
+			}),
+			env,
+		);
+		assert.equal(autoReview.status, 202);
+		assert.deepEqual(await autoReview.json(), {
+			ok: true,
+			jobId: null,
+			ignored: "coding jobs are not supported on this host",
+		});
+		assert.equal(admitCalled, false);
+	} finally {
+		await runtime.shutdown();
+	}
 });
 
 test("DoRuntimeHost manages startup, failure aborts, requireRuntime(), and alarm rescheduling", async () => {
