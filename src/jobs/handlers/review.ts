@@ -15,7 +15,12 @@ import {
 import { skippedOutcome, type CodingJobContext, type JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
 import type { ReviewJobRequest } from "../types.ts";
-import { assertBriefCompleted, briefIdFor, type ReviewPreparation } from "../brief.ts";
+import {
+	assertBriefCompleted,
+	buildBriefBase,
+	fetchPullRequestDiff,
+	type ReviewPreparation,
+} from "../brief.ts";
 import { asRecord } from "../../json.ts";
 
 const MAX_FILES = 300;
@@ -628,24 +633,13 @@ async function executeReview(
 	const diffSummary = `${changedFiles.length} file${changedFiles.length === 1 ? "" : "s"}, +${totalAdditions}/-${totalDeletions}`;
 
 	const budget = reviewTurnBudget(changedFiles.length);
-	// Keyed by the admitted repository string (`job.repo`), the same one the
-	// cancellation path uses: `repoInfo.fullName` is GitHub's casing, which need
-	// not match what admission stored.
-	const briefId = briefIdFor(context.job.repo, context.job.id, context.job.attempts);
 	const reviewBrief: ReviewBriefRequest = {
 		kind: "review",
-		briefId,
-		jobId: context.job.id,
-		repo: context.repoInfo.fullName,
-		attempt: context.job.attempts,
-		remoteUrl: brief.remoteUrl,
-		gitToken,
+		...buildBriefBase(context, gitToken),
 		...pr,
 		changedFiles,
 		maxFindings: context.config.review.maxFindings,
 		maxTurns: budget,
-		timeoutMs: context.settings.timeoutMs,
-		model: brief.model,
 		instructions: brief.reviewInstructions,
 		diffIndexFormat: "ranges",
 		prompt: buildReviewPrompt({
@@ -686,19 +680,9 @@ async function fetchDiffIndex(
 	context: CodingJobContext,
 	pullNumber: number,
 ): Promise<DiffIndex> {
-	const response = await context.octokit.request(
-		"GET /repos/{owner}/{repo}/pulls/{pull_number}",
-		{
-			owner: context.repoInfo.owner,
-			repo: context.repoInfo.name,
-			pull_number: pullNumber,
-			headers: { accept: "application/vnd.github.diff" },
-		},
-	);
-	const diffText = typeof response.data === "string" ? response.data : "";
-	if (!diffText) {
-		throw new TransientJobError("GitHub returned an empty diff for this pull request.");
-	}
+	const diffText = await fetchPullRequestDiff(context.octokit, context.repoInfo, pullNumber, {
+		onEmpty: (message) => new TransientJobError(message),
+	});
 	return parseDiff(diffText);
 }
 

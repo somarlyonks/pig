@@ -1,5 +1,5 @@
 import type { WorkBriefRequest, WorkBriefResult } from "../../durable/runner-brief.ts";
-import { assertBriefCompleted, briefIdFor } from "../brief.ts";
+import { assertBriefCompleted, buildBriefBase } from "../brief.ts";
 import { branchSlug } from "../../git-text.ts";
 import type { CodingJobContext, JobOutcome } from "../context.ts";
 import { PermanentJobError, TransientJobError } from "../errors.ts";
@@ -669,18 +669,9 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 
 	const prompt = buildWorkPrompt({ context, request, source, target });
 
-	// Keyed by the admitted repository string (`job.repo`), the same one the
-	// cancellation path uses: `repoInfo.fullName` is GitHub's casing, which need
-	// not match what admission stored.
-	const briefId = briefIdFor(context.job.repo, context.job.id, context.job.attempts);
 	const workBrief: WorkBriefRequest = {
 		kind: "work",
-		briefId,
-		jobId: context.job.id,
-		repo: context.repoInfo.fullName,
-		attempt: context.job.attempts,
-		remoteUrl: brief.remoteUrl,
-		gitToken,
+		...buildBriefBase(context, gitToken),
 		checkoutRef,
 		localBranch: branch,
 		defaultBranch: context.repoInfo.defaultBranch,
@@ -690,8 +681,6 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 		fallbackCommitTitle: source.title,
 		fallbackPrTitle: source.title,
 		maxTurns: 120,
-		timeoutMs: context.settings.timeoutMs,
-		model: brief.model,
 		instructions: brief.workInstructions,
 		prompt,
 	};
@@ -723,20 +712,22 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 		`PiG changes for #${anchor.number}`;
 	const body = (result?.body ?? briefResult.finalText).trim().slice(0, 40_000);
 	const summary = truncateText(result?.summary ?? briefResult.finalText, 2000);
-	const prBase = target === "patch" ? source.headRef : context.repoInfo.defaultBranch;
+	const baseCheckpoint = {
+		target,
+		branch,
+		anchorNumber: anchor.number,
+		baseRef: source.baseRef,
+		baseSha: briefResult.baseSha,
+		prBase: target === "patch" ? source.headRef : context.repoInfo.defaultBranch,
+		revertedWorkflows: briefResult.revertedWorkflows,
+	};
 
 	if (!briefResult.commitSha || !briefResult.pushed) {
 		const noChangeSummary = summary || "No changes were needed.";
 		await context.setCheckpoint({
 			status: "no_changes",
-			target,
-			branch,
-			anchorNumber: anchor.number,
-			baseRef: source.baseRef,
-			baseSha: briefResult.baseSha,
-			prBase,
+			...baseCheckpoint,
 			summary: noChangeSummary,
-			revertedWorkflows: briefResult.revertedWorkflows,
 		} satisfies WorkCheckpoint);
 		return noChangesOutcome(request, branch, noChangeSummary, briefResult.revertedWorkflows);
 	}
@@ -747,17 +738,11 @@ export async function runWorkJob(context: CodingJobContext): Promise<JobOutcome>
 	});
 	const pushed: WorkCheckpoint = {
 		status: "pushed",
-		target,
-		branch,
-		anchorNumber: anchor.number,
-		baseRef: source.baseRef,
-		baseSha: briefResult.baseSha,
-		prBase,
+		...baseCheckpoint,
 		commitSha: briefResult.commitSha,
 		title,
 		body,
 		summary,
-		revertedWorkflows: briefResult.revertedWorkflows,
 	};
 	await context.setCheckpoint(pushed);
 	return finalizePushedWork(context, pushed);
