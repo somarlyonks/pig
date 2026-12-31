@@ -1,0 +1,257 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+	DEFAULT_MAX_BATCH_MESSAGES,
+	DEFAULT_MAX_BATCH_TEXT_CHARS,
+	DEFAULT_MEDIA_COALESCE_MS,
+	MAX_BATCH_MEDIA,
+	canAppendToBatch,
+	computeCoalesceUntil,
+	formatTurnText,
+	isAllowedPeer,
+	isMediaOnlyMessage,
+	normalizeCoalescePolicy,
+} from "../src/ilink/coalesce.ts";
+import type { IlinkTurnMessage } from "../src/ilink/docs.ts";
+import type { IlinkMediaRef } from "../src/ilink/messages.ts";
+
+function makeTurnMessage(
+	overrides: Partial<IlinkTurnMessage> = {},
+): IlinkTurnMessage {
+	return {
+		messageId: overrides.messageId ?? "m1",
+		text: overrides.text ?? "hello",
+		receivedAt: overrides.receivedAt ?? 1_000,
+		...(overrides.media ? { media: overrides.media } : {}),
+		...(overrides.mediaOnly ? { mediaOnly: true } : {}),
+	};
+}
+
+function makeMediaRef(overrides: Partial<IlinkMediaRef> = {}): IlinkMediaRef {
+	return {
+		kind: overrides.kind ?? "image",
+		key: overrides.key ?? "media/img-1.png",
+		contentType: overrides.contentType ?? "image/png",
+		size: overrides.size ?? 1234,
+		fileName: overrides.fileName ?? null,
+	};
+}
+
+test("normalizeCoalescePolicy applies defaults and clamps bounds", () => {
+	assert.deepEqual(normalizeCoalescePolicy({}), {
+		coalesceMs: 0,
+		maxCoalesceMs: 0,
+		mediaCoalesceMs: 0,
+		maxMediaCoalesceMs: 0,
+		maxBatchMessages: DEFAULT_MAX_BATCH_MESSAGES,
+		maxBatchTextChars: DEFAULT_MAX_BATCH_TEXT_CHARS,
+	});
+
+	assert.deepEqual(
+		normalizeCoalescePolicy({
+			coalesceMs: -50,
+			maxBatchMessages: 0,
+			maxBatchTextChars: -10,
+		}),
+		{
+			coalesceMs: 0,
+			maxCoalesceMs: 0,
+			mediaCoalesceMs: 0,
+			maxMediaCoalesceMs: 0,
+			maxBatchMessages: 1,
+			maxBatchTextChars: 1,
+		},
+	);
+
+	// Positive coalesceMs derives maxCoalesceMs, mediaCoalesceMs, and maxMediaCoalesceMs.
+	assert.deepEqual(normalizeCoalescePolicy({ coalesceMs: 1_500 }), {
+		coalesceMs: 1_500,
+		maxCoalesceMs: 6_000,
+		mediaCoalesceMs: DEFAULT_MEDIA_COALESCE_MS,
+		maxMediaCoalesceMs: 20_000,
+		maxBatchMessages: DEFAULT_MAX_BATCH_MESSAGES,
+		maxBatchTextChars: DEFAULT_MAX_BATCH_TEXT_CHARS,
+	});
+
+	// Large coalesceMs caps default maxCoalesceMs at 15_000 (or coalesceMs if higher).
+	assert.deepEqual(normalizeCoalescePolicy({ coalesceMs: 5_000 }), {
+		coalesceMs: 5_000,
+		maxCoalesceMs: 15_000,
+		mediaCoalesceMs: DEFAULT_MEDIA_COALESCE_MS,
+		maxMediaCoalesceMs: 20_000,
+		maxBatchMessages: DEFAULT_MAX_BATCH_MESSAGES,
+		maxBatchTextChars: DEFAULT_MAX_BATCH_TEXT_CHARS,
+	});
+
+	// Explicit overrides are respected and clamped to at least their base windows.
+	assert.deepEqual(
+		normalizeCoalescePolicy({
+			coalesceMs: 2_000,
+			maxCoalesceMs: 1_000,
+			mediaCoalesceMs: 12_000,
+			maxMediaCoalesceMs: 5_000,
+			maxBatchMessages: 5,
+			maxBatchTextChars: 4_000,
+		}),
+		{
+			coalesceMs: 2_000,
+			maxCoalesceMs: 2_000,
+			mediaCoalesceMs: 12_000,
+			maxMediaCoalesceMs: 12_000,
+			maxBatchMessages: 5,
+			maxBatchTextChars: 4_000,
+		},
+	);
+
+	// Explicit mediaCoalesceMs=0 disables media-only delay while preserving maxCoalesceMs fallback.
+	assert.deepEqual(
+		normalizeCoalescePolicy({
+			coalesceMs: 1_000,
+			mediaCoalesceMs: 0,
+		}),
+		{
+			coalesceMs: 1_000,
+			maxCoalesceMs: 4_000,
+			mediaCoalesceMs: 0,
+			maxMediaCoalesceMs: 4_000,
+			maxBatchMessages: DEFAULT_MAX_BATCH_MESSAGES,
+			maxBatchTextChars: DEFAULT_MAX_BATCH_TEXT_CHARS,
+		},
+	);
+
+	// Explicit mediaCoalesceMs > 0 works even when coalesceMs is 0.
+	assert.deepEqual(normalizeCoalescePolicy({ mediaCoalesceMs: 18_000 }), {
+		coalesceMs: 0,
+		maxCoalesceMs: 0,
+		mediaCoalesceMs: 18_000,
+		maxMediaCoalesceMs: 30_000,
+		maxBatchMessages: DEFAULT_MAX_BATCH_MESSAGES,
+		maxBatchTextChars: DEFAULT_MAX_BATCH_TEXT_CHARS,
+	});
+});
+
+test("isAllowedPeer checks wildcard, explicit list, and owner fallback", () => {
+	assert.equal(isAllowedPeer("anyone@im.wechat", "*", null), true);
+	assert.equal(isAllowedPeer("alice@im.wechat", ["alice@im.wechat"], null), true);
+	assert.equal(isAllowedPeer("bob@im.wechat", ["alice@im.wechat"], "bob@im.wechat"), false);
+	assert.equal(isAllowedPeer("owner@im.wechat", null, "owner@im.wechat"), true);
+	assert.equal(isAllowedPeer("stranger@im.wechat", null, "owner@im.wechat"), false);
+	assert.equal(isAllowedPeer("owner@im.wechat", [], "owner@im.wechat"), true);
+	assert.equal(isAllowedPeer("stranger@im.wechat", null, null), false);
+});
+
+test("isMediaOnlyMessage detects bare image, file, and video messages", () => {
+	assert.equal(isMediaOnlyMessage({ kinds: ["image"] }), true);
+	assert.equal(isMediaOnlyMessage({ kinds: ["file"] }), true);
+	assert.equal(isMediaOnlyMessage({ kinds: ["video"] }), true);
+	assert.equal(isMediaOnlyMessage({ kinds: ["image", "file", "video"] }), true);
+
+	assert.equal(isMediaOnlyMessage({ kinds: [] }), false);
+	assert.equal(isMediaOnlyMessage({ kinds: ["text"] }), false);
+	assert.equal(isMediaOnlyMessage({ kinds: ["voice"] }), false);
+	assert.equal(isMediaOnlyMessage({ kinds: ["image", "text"] }), false);
+	assert.equal(isMediaOnlyMessage({ kinds: ["video", "voice"] }), false);
+});
+
+test("canAppendToBatch enforces message count, text length, and media caps", () => {
+	const m1 = makeTurnMessage({ text: "abcd" });
+	const m2 = makeTurnMessage({ messageId: "m2", text: "efgh" });
+
+	// Message count limit.
+	assert.equal(canAppendToBatch([m1], m2, 2, 100), true);
+	assert.equal(canAppendToBatch([m1, m2], makeTurnMessage({ messageId: "m3", text: "x" }), 2, 100), false);
+
+	// Text length limit accounts for "+ 2" separator per existing message.
+	// m1.text (4) + 2 + m2.text (4) = 10.
+	assert.equal(canAppendToBatch([m1], m2, 10, 10), true);
+	assert.equal(canAppendToBatch([m1], m2, 10, 9), false);
+
+	// Media cap enforces MAX_BATCH_MEDIA across existing and next messages.
+	const fullMedia = Array.from({ length: MAX_BATCH_MEDIA }, (_, i) =>
+		makeMediaRef({ key: `media/${i}.png` }),
+	);
+	const oneMedia = [makeMediaRef({ key: "media/extra.png" })];
+	assert.equal(
+		canAppendToBatch(
+			[makeTurnMessage({ text: "a", media: fullMedia.slice(0, MAX_BATCH_MEDIA - 1) })],
+			makeTurnMessage({ messageId: "m2", text: "b", media: oneMedia }),
+			10,
+			100,
+		),
+		true,
+	);
+	assert.equal(
+		canAppendToBatch(
+			[makeTurnMessage({ text: "a", media: fullMedia })],
+			makeTurnMessage({ messageId: "m2", text: "b", media: oneMedia }),
+			10,
+			100,
+		),
+		false,
+	);
+});
+
+test("computeCoalesceUntil computes text, media-only, mixed, and capped deadlines", () => {
+	const policy = normalizeCoalescePolicy({
+		coalesceMs: 1_500,
+		maxCoalesceMs: 4_000,
+		mediaCoalesceMs: 8_000,
+		maxMediaCoalesceMs: 15_000,
+	});
+	const textMsg = makeTurnMessage({ text: "hello" });
+	const mediaMsg = makeTurnMessage({ messageId: "m2", text: "[图片]", mediaOnly: true });
+
+	// Disabled policy returns null.
+	const disabled = normalizeCoalescePolicy({});
+	assert.equal(computeCoalesceUntil(disabled, [textMsg], 1_000, 1_000), null);
+	assert.equal(computeCoalesceUntil(disabled, [mediaMsg], 1_000, 1_000), null);
+
+	// Text-only uses coalesceMs and caps at firstAt + maxCoalesceMs.
+	assert.equal(computeCoalesceUntil(policy, [textMsg], 1_000, 1_000), 2_500);
+	assert.equal(computeCoalesceUntil(policy, [textMsg], 1_000, 4_000), 5_000);
+
+	// All media-only uses mediaCoalesceMs and caps at firstAt + maxMediaCoalesceMs.
+	assert.equal(computeCoalesceUntil(policy, [mediaMsg], 1_000, 1_000), 9_000);
+	assert.equal(computeCoalesceUntil(policy, [mediaMsg, mediaMsg], 1_000, 10_000), 16_000);
+
+	// Batch started with media-only then received text: shortens to coalesceMs window
+	// while still allowing the maxMediaCoalesceMs cap.
+	assert.equal(computeCoalesceUntil(policy, [mediaMsg, textMsg], 1_000, 7_000), 8_500);
+	assert.equal(computeCoalesceUntil(policy, [mediaMsg, textMsg], 1_000, 15_500), 16_000);
+
+	// Batch started with text then received media-only uses coalesceMs and maxCoalesceMs.
+	assert.equal(computeCoalesceUntil(policy, [textMsg, mediaMsg], 1_000, 4_000), 5_000);
+
+	// If coalesceMs=0 and mediaCoalesceMs>0, adding text seals immediately (null).
+	const mediaOnlyPolicy = normalizeCoalescePolicy({ mediaCoalesceMs: 8_000 });
+	assert.equal(computeCoalesceUntil(mediaOnlyPolicy, [mediaMsg], 1_000, 1_000), 9_000);
+	assert.equal(computeCoalesceUntil(mediaOnlyPolicy, [mediaMsg, textMsg], 1_000, 2_000), null);
+});
+
+test("formatTurnText appends formatted media lines with public URL or r2_key fallback", () => {
+	assert.equal(formatTurnText("plain", undefined, "https://cdn.example.com"), "plain");
+	assert.equal(formatTurnText("plain", [], "https://cdn.example.com"), "plain");
+
+	const media: IlinkMediaRef[] = [
+		makeMediaRef({ kind: "image", key: "/a/b.png", size: 512 }),
+		makeMediaRef({ kind: "file", key: "docs/report.pdf", size: 2048, fileName: "report.pdf" }),
+	];
+
+	assert.equal(
+		formatTurnText("check this", media, "https://cdn.example.com///"),
+		[
+			"check this",
+			"[附件 image: 512 bytes, https://cdn.example.com/a/b.png]",
+			"[附件 file: report.pdf, 2048 bytes, https://cdn.example.com/docs/report.pdf]",
+		].join("\n"),
+	);
+
+	assert.equal(
+		formatTurnText("check this", media, null),
+		[
+			"check this",
+			"[附件 image: 512 bytes, r2_key=/a/b.png]",
+			"[附件 file: report.pdf, 2048 bytes, r2_key=docs/report.pdf]",
+		].join("\n"),
+	);
+});
