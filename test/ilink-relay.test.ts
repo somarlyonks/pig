@@ -5,7 +5,6 @@ import test from "node:test";
 import type { IlinkRelayState } from "../src/ilink/contracts.ts";
 import type { IlinkInboundMessage } from "../src/ilink/messages.ts";
 import { IlinkItemType, type IlinkRawMessage } from "../src/ilink/protocol.ts";
-import { nextExponentialBackoffMs } from "../src/ilink/relay/backoff.ts";
 import {
 	MAX_RELAY_HTTP_BODY_BYTES,
 	RelayHttpError,
@@ -19,11 +18,13 @@ import {
 } from "../src/ilink/relay/media-bridge.ts";
 import { encryptIlinkMedia } from "../src/ilink/relay/media-crypto.ts";
 import { OutboxSignal } from "../src/ilink/relay/outbox-signal.ts";
+import { nextExponentialBackoffMs, startRelay } from "../src/ilink/relay/relay.ts";
 import {
 	RelayDeliveryError,
 	RelaySessionState,
 	type RelayStatus,
 } from "../src/ilink/relay/session-state.ts";
+import type { IlinkWorkerClient } from "../src/ilink/relay/worker-client.ts";
 import type { IlinkOutboxItem } from "../src/ilink/sender.ts";
 import {
 	ILINK_SIGNATURE_HEADER,
@@ -314,6 +315,7 @@ test("RelaySessionState coalesces refreshes, tracks cursors, and throws typed Re
 	const stateGate = deferred<IlinkRelayState>();
 	const reportedStatuses: Array<{ status: string; reason: string | null }> = [];
 	const activities: Array<{ activeTurns: number | undefined; nextWakeAt: number | null | undefined }> = [];
+	let expiredNotifications = 0;
 	const { logger } = captureLogger();
 
 	let ilinkFetchHandler: (url: string, init?: RequestInit) => Promise<Response> = async () =>
@@ -335,6 +337,9 @@ test("RelaySessionState coalesces refreshes, tracks cursors, and throws typed Re
 		fetch: (input, init) => ilinkFetchHandler(String(input), init),
 		onActivity: (activeTurns, nextWakeAt) => {
 			activities.push({ activeTurns, nextWakeAt });
+		},
+		onSessionExpired: () => {
+			expiredNotifications += 1;
 		},
 	});
 
@@ -452,8 +457,83 @@ test("RelaySessionState coalesces refreshes, tracks cursors, and throws typed Re
 	);
 	assert.equal(session.statusSnapshot().status, "expired");
 	assert.equal(session.activeCredentials(), null);
+	assert.equal(expiredNotifications, 1);
 	assert.equal(reportedStatuses.length, 1);
 	assert.equal(reportedStatuses[0]?.status, "expired");
+});
+
+test("startRelay applies server-advertised longPollMs even when worker.postUpdates throws", async (t) => {
+	const observedTimeouts: number[] = [];
+	const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+	t.mock.method(AbortSignal, "timeout", (ms: number) => {
+		observedTimeouts.push(ms);
+		return originalTimeout(ms);
+	});
+
+	let getUpdatesCalls = 0;
+	const secondPollSeen = deferred<void>();
+	const { logger } = captureLogger();
+
+	const fakeFetch: typeof fetch = async (input) => {
+		const url = String(input);
+		if (url.endsWith("/ilink/bot/getupdates")) {
+			getUpdatesCalls += 1;
+			if (getUpdatesCalls === 1) {
+				return new Response(
+					JSON.stringify({
+						ret: 0,
+						get_updates_buf: "cur-2",
+						longpolling_timeout_ms: 12_000,
+						msgs: [
+							{
+								message_id: 1,
+								from_user_id: "owner@im.wechat",
+								message_type: 1,
+								item_list: [{ type: IlinkItemType.text, text_item: { text: "hello" } }],
+							},
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			secondPollSeen.resolve();
+			return new Response(
+				JSON.stringify({ ret: 0, get_updates_buf: "cur-2", longpolling_timeout_ms: 12_000, msgs: [] }),
+				{ status: 200 },
+			);
+		}
+		return new Response(JSON.stringify({ ret: 0 }), { status: 200 });
+	};
+
+	const relay = await startRelay({
+		port: null,
+		secret: "relay-secret",
+		logger,
+		fetch: fakeFetch,
+		maxBackoffMs: 1,
+		minEmptyPollMs: 0,
+		worker: {
+			state: async () => sampleState({ mediaEnabled: false }),
+			postUpdates: async () => {
+				throw new Error("worker temporarily unreachable");
+			},
+			postStatus: async () => ({ ok: true }),
+			putMedia: async () => ({ ok: true, key: "k", size: 0 }),
+			pollOutbox: async () => ({ item: null, activeTurns: 0, nextWakeAt: null }),
+			ackOutbox: async () => ({ ok: true, activeTurns: 0, nextWakeAt: null }),
+		} as unknown as IlinkWorkerClient,
+	});
+
+	try {
+		await secondPollSeen.promise;
+	} finally {
+		await relay.close();
+	}
+
+	// First getUpdates used DEFAULT_LONG_POLL_MS (35_000) + LONG_POLL_GRACE_MS (10_000) = 45_000;
+	// second getUpdates must use the clamped 12_000 + 10_000 = 22_000 even though postUpdates threw.
+	const pollTimeouts = observedTimeouts.filter((ms) => ms === 45_000 || ms === 22_000);
+	assert.deepEqual(pollTimeouts.slice(0, 2), [45_000, 22_000]);
 });
 
 // ---------------------------------------------------------------------------

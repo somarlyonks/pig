@@ -40,6 +40,7 @@ export interface RelaySessionStateOptions {
 		fallbackActive?: number,
 		options?: { bumpEpoch?: boolean },
 	) => void;
+	onSessionExpired?: () => void;
 }
 
 /**
@@ -54,6 +55,7 @@ export class RelaySessionState {
 	private readonly fetchImpl: typeof fetch | undefined;
 	private readonly channelVersion: string | undefined;
 	private readonly onActivity: RelaySessionStateOptions["onActivity"];
+	private readonly onSessionExpired: RelaySessionStateOptions["onSessionExpired"];
 	private readonly typingTickets = new Map<string, { ticket: string; at: number }>();
 	private readonly latestContextTokens = new Map<string, string>();
 	private announcedToken: string | null = null;
@@ -78,6 +80,7 @@ export class RelaySessionState {
 		this.fetchImpl = options.fetch;
 		this.channelVersion = options.channelVersion;
 		this.onActivity = options.onActivity;
+		this.onSessionExpired = options.onSessionExpired;
 	}
 
 	currentState(): IlinkRelayState | null {
@@ -172,6 +175,7 @@ export class RelaySessionState {
 	async markExpired(reason: string): Promise<void> {
 		if (this.state) this.state = { ...this.state, status: "expired" };
 		this.status.status = "expired";
+		this.onSessionExpired?.();
 		this.onActivity?.(0, null);
 		this.logger.warn("iLink session expired; run the login command again", { reason });
 		try {

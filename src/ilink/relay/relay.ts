@@ -4,7 +4,6 @@ import { sleep } from "../../sleep.ts";
 import { isAllowedPeer, type IlinkCredentialsInput, type IlinkRelayState } from "../contracts.ts";
 import { normalizeInbound } from "../messages.ts";
 import { IlinkApiError } from "../protocol.ts";
-import { nextExponentialBackoffMs } from "./backoff.ts";
 import { startRelayHttpServer } from "./http-server.ts";
 import {
 	bridgeInboundMedia,
@@ -22,6 +21,7 @@ const MAX_LONG_POLL_MS = 120_000;
 const DEFAULT_LONG_POLL_MS = 35_000;
 const DEFAULT_MAX_IDLE_REFRESH_MS = 10 * 60_000;
 const DEFAULT_MIN_EMPTY_POLL_MS = 1_000;
+export const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
 
 export interface RelayOptions {
 	/** Set to `null` in zero-port outbound mode to skip opening an HTTP listener. */
@@ -63,6 +63,20 @@ function clampLongPollMs(value: number): number {
 }
 
 /**
+ * Computes the next exponential backoff delay in milliseconds, starting from
+ * `initialMs` and doubling up to `maxBackoffMs`.
+ */
+export function nextExponentialBackoffMs(
+	currentBackoffMs: number,
+	maxBackoffMs: number,
+	initialMs = DEFAULT_INITIAL_BACKOFF_MS,
+): number {
+	const safeMax = Math.max(0, maxBackoffMs);
+	const next = currentBackoffMs <= 0 ? initialMs : currentBackoffMs * 2;
+	return Math.min(safeMax, next);
+}
+
+/**
  * The stateless iLink relay: holds the single `getupdates` long poll, turns
  * each batch into a signed push to the durable host, optionally decrypts
  * inbound media to R2, and delivers outbound messages either via inbound HTTP
@@ -88,6 +102,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 
 	const stop = new AbortController();
 	const outboxSignal = new OutboxSignal({ signal: stop.signal, now });
+	let idleDelayMs = idleRefreshMs;
 	const session = new RelaySessionState({
 		worker,
 		logger,
@@ -97,18 +112,22 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		onActivity: (activeTurns, nextWakeAt, fallbackActive, syncOptions) => {
 			outboxSignal.sync(activeTurns, nextWakeAt, fallbackActive, syncOptions);
 		},
+		onSessionExpired: () => {
+			idleDelayMs = idleRefreshMs;
+		},
 	});
 
 	async function pollOnce(
 		credentials: IlinkCredentialsInput,
 		current: IlinkRelayState,
 		longPollMs: number,
-	): Promise<number> {
+		onLongPollMs: (ms: number) => void,
+	): Promise<void> {
 		const startedAt = now();
 		const updates = await session
 			.clientFor(credentials)
 			.getUpdates(session.currentPollCursor(), stop.signal, longPollMs);
-		const nextLongPollMs = clampLongPollMs(updates.longPollMs);
+		onLongPollMs(clampLongPollMs(updates.longPollMs));
 		session.recordPoll();
 
 		const normalizedEntries: InboundMediaEntry[] = [];
@@ -142,7 +161,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 					...(options.cdnBaseUrl ? { cdnBaseUrl: options.cdnBaseUrl } : {}),
 					...(options.fetch ? { fetch: options.fetch } : {}),
 				});
-				if (stop.signal.aborted) return nextLongPollMs;
+				if (stop.signal.aborted) return;
 			}
 		}
 
@@ -155,7 +174,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 			if (minEmptyPollMs > 0 && elapsed < minEmptyPollMs) {
 				await sleep(minEmptyPollMs - elapsed, stop.signal);
 			}
-			return nextLongPollMs;
+			return;
 		}
 
 		const ack = await worker.postUpdates({
@@ -167,13 +186,11 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 		outboxSignal.sync(ack.activeTurns, ack.nextWakeAt, ack.admitted > 0 ? 1 : 0, {
 			bumpEpoch: true,
 		});
-		return nextLongPollMs;
 	}
 
 	async function pollLoop(): Promise<void> {
 		let backoffMs = 0;
 		let longPollMs = DEFAULT_LONG_POLL_MS;
-		let idleDelayMs = idleRefreshMs;
 		while (!stop.signal.aborted) {
 			try {
 				const current = await session.ensureState(stateRefreshMs);
@@ -187,7 +204,9 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 				idleDelayMs = idleRefreshMs;
 				const announced = await session.ensureAnnounced(credentials, stop.signal);
 				if (!announced) continue;
-				longPollMs = await pollOnce(credentials, current, longPollMs);
+				await pollOnce(credentials, current, longPollMs, (nextLongPollMs) => {
+					longPollMs = nextLongPollMs;
+				});
 				backoffMs = 0;
 				session.setLastError(null);
 			} catch (error) {
