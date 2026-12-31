@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { access, lstat, readFile, readdir, realpath } from "node:fs/promises";
-import { delimiter, join, relative, resolve, sep } from "node:path";
+import { delimiter, join, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
+import { isWithinRoot } from "./checkout-path.ts";
 import { isSafeRepositoryPath } from "./diff.ts";
 import { errorMessage } from "./error-text.ts";
 import { buildShellEnvironment } from "./shell-env.ts";
@@ -107,14 +108,14 @@ async function resolveSearchRoot(
 		throw new Error(`Unsafe search path: ${subpath}`);
 	}
 	const joined = resolve(rootReal, subpath);
-	if (joined !== rootReal && !joined.startsWith(rootReal + sep)) {
+	if (!isWithinRoot(rootReal, joined, "inclusive")) {
 		throw new Error(`Search path escapes repository: ${subpath}`);
 	}
 	if (!(await pathExists(joined))) {
 		throw new Error(`Search path not found: ${subpath}`);
 	}
 	const targetReal = await realpath(joined);
-	if (targetReal !== rootReal && !targetReal.startsWith(rootReal + sep)) {
+	if (!isWithinRoot(rootReal, targetReal, "inclusive")) {
 		throw new Error(`Search path escapes repository via symlink: ${subpath}`);
 	}
 	return { rootReal, target: targetReal };
