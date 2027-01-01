@@ -21,14 +21,14 @@ function fakeClients(repositoriesByInstallation: Record<number, unknown[]>) {
 	const asked: string[] = [];
 	const clients = {
 		app: {
-			rest: { apps: { listInstallations: "apps.listInstallations" } },
+			apps: { listInstallations: "apps.listInstallations" },
 			paginate: async (endpoint: unknown) => {
 				asked.push(String(endpoint));
 				return installations;
 			},
 		},
 		installation: (id: number) => ({
-			rest: { apps: { listReposAccessibleToInstallation: "apps.listRepos" } },
+			apps: { listReposAccessibleToInstallation: "apps.listRepos" },
 			paginate: async (endpoint: unknown) => {
 				asked.push(`${String(endpoint)}#${id}`);
 				return repositoriesByInstallation[id] ?? [];
@@ -109,11 +109,11 @@ function clientsFor(repositories: Record<number, unknown[]>): GitHubClients {
 	const installations = Object.keys(repositories).map((id) => ({ id: Number(id) }));
 	return {
 		app: {
-			rest: { apps: { listInstallations: "apps.listInstallations" } },
+			apps: { listInstallations: "apps.listInstallations" },
 			paginate: async () => installations,
 		},
 		installation: (id: number) => ({
-			rest: { apps: { listReposAccessibleToInstallation: "apps.listRepos" } },
+			apps: { listReposAccessibleToInstallation: "apps.listRepos" },
 			paginate: async () => repositories[id] ?? [],
 		}),
 	} as unknown as GitHubClients;
@@ -251,7 +251,7 @@ test("a claimed repository list is served without enumerating installations", as
 test("one broken installation does not decide the answer for the others", async () => {
 	const clients = {
 		app: {
-			rest: { apps: { listInstallations: "apps.listInstallations" } },
+			apps: { listInstallations: "apps.listInstallations" },
 			paginate: async () => [
 				{ id: 1, suspended_at: "2026-01-01T00:00:00Z" },
 				{ id: 2, suspended_at: null },
@@ -259,7 +259,7 @@ test("one broken installation does not decide the answer for the others", async 
 			],
 		},
 		installation: (id: number) => ({
-			rest: { apps: { listReposAccessibleToInstallation: "apps.listRepos" } },
+			apps: { listReposAccessibleToInstallation: "apps.listRepos" },
 			paginate: async () => {
 				if (id === 3) throw new Error("installation was deleted mid-listing");
 				return [{ full_name: "acme/app" }];
@@ -279,11 +279,11 @@ test("one broken installation does not decide the answer for the others", async 
 test("an enumeration where every installation fails is an error", async () => {
 	const clients = {
 		app: {
-			rest: { apps: { listInstallations: "apps.listInstallations" } },
+			apps: { listInstallations: "apps.listInstallations" },
 			paginate: async () => [{ id: 1, suspended_at: null }],
 		},
 		installation: () => ({
-			rest: { apps: { listReposAccessibleToInstallation: "apps.listRepos" } },
+			apps: { listReposAccessibleToInstallation: "apps.listRepos" },
 			paginate: async () => {
 				throw new Error("token creation failed");
 			},
@@ -338,14 +338,14 @@ test("resolveServedRepos fetches installations concurrently up to the cap and pr
 
 	const clients = {
 		app: {
-			rest: { apps: { listInstallations: "apps.listInstallations" } },
+			apps: { listInstallations: "apps.listInstallations" },
 			paginate: async () => [
 				{ id: 999, suspended_at: "2026-01-01T00:00:00Z" },
 				...installationIds.map((id) => ({ id, suspended_at: null })),
 			],
 		},
 		installation: (id: number) => ({
-			rest: { apps: { listReposAccessibleToInstallation: "apps.listRepos" } },
+			apps: { listReposAccessibleToInstallation: "apps.listRepos" },
 			paginate: async () => {
 				inFlight += 1;
 				maxInFlight = Math.max(maxInFlight, inFlight);

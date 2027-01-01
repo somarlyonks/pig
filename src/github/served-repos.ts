@@ -1,7 +1,11 @@
 import type { Logger } from "../logger.ts";
 import { repoKey } from "../repositories.ts";
 import type { GitHubClients } from "./app.ts";
-import { createConcurrencyLimiter, normalizeConcurrency } from "./client.ts";
+import {
+	createConcurrencyLimiter,
+	normalizeConcurrency,
+	runWithConcurrency,
+} from "./concurrency.ts";
 import { errorMessage } from "../error-text.ts";
 
 /**
@@ -42,7 +46,7 @@ export async function resolveServedRepos(options: {
 	);
 	const limiter = createConcurrencyLimiter(maxConcurrency);
 	const installations = await options.clients.app.paginate(
-		options.clients.app.rest.apps.listInstallations,
+		options.clients.app.apps.listInstallations,
 		{ per_page: 100 },
 		{ limiter },
 	);
@@ -60,39 +64,34 @@ export async function resolveServedRepos(options: {
 	});
 	options.clients.pruneInstallations?.(new Set(usable.map((installation) => installation.id)));
 
-	const workerCount = Math.min(usable.length, maxConcurrency);
-	let nextIndex = 0;
-
-	const worker = async (): Promise<void> => {
-		while (nextIndex < usable.length) {
-			const installation = usable[nextIndex];
-			nextIndex += 1;
-			if (!installation) continue;
-			try {
-				const client = options.clients.installation(installation.id);
-				const repositories = await client.paginate(
-					client.rest.apps.listReposAccessibleToInstallation,
-					{ per_page: 100 },
-					{ limiter },
-				);
-				for (const repository of repositories) {
-					// Archived repositories stay in the set: admission accepts them too, and
-					// a job there ends as a permanent "this repository is archived" error
-					// rather than as work that no runner ever picks up.
-					keys.add(repoKey(repository.full_name));
-				}
-			} catch (error) {
+	await runWithConcurrency(
+		usable,
+		async (installation) => {
+			const client = options.clients.installation(installation.id);
+			const repositories = await client.paginate(
+				client.apps.listReposAccessibleToInstallation,
+				{ per_page: 100 },
+				{ limiter },
+			);
+			for (const repository of repositories) {
+				// Archived repositories stay in the set: admission accepts them too, and
+				// a job there ends as a permanent "this repository is archived" error
+				// rather than as work that no runner ever picks up.
+				keys.add(repoKey(repository.full_name));
+			}
+		},
+		{
+			concurrency: maxConcurrency,
+			onError: (error, installation) => {
 				failures += 1;
 				firstFailure ??= error;
 				options.logger?.warn("Could not list an installation's repositories", {
 					installationId: installation.id,
 					error: errorMessage(error),
 				});
-			}
-		}
-	};
-
-	await Promise.all(Array.from({ length: workerCount }, () => worker()));
+			},
+		},
+	);
 
 	if (usable.length > 0 && failures === usable.length) {
 		throw firstFailure instanceof Error
