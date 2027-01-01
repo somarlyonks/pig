@@ -9,6 +9,7 @@ import {
 import type { Models } from "@earendil-works/pi-ai/models";
 import type { AppConfig } from "../config.ts";
 import type { GitHubClients } from "../github/app.ts";
+import { RepoMetadataLoader } from "../github/repo.ts";
 import { RepoConfigLoader } from "../github/repo-config.ts";
 import type { Logger } from "../logger.ts";
 import type { AdmissionPlan } from "../webhooks/plan.ts";
@@ -47,6 +48,7 @@ export interface PigRuntimeOptions {
 	/** Model registry supplied by the host runtime (Node full catalog or Cloudflare lean registry). */
 	models: Models;
 	configLoader?: RepoConfigLoader;
+	repoMetadataLoader?: RepoMetadataLoader;
 	decisionFetch?: typeof globalThis.fetch;
 	now?: () => number;
 	onWake?: (wake: Wake) => void;
@@ -99,11 +101,15 @@ export async function createPigRuntime(
 
 	const root = await harness.root(BACKGROUND_CONTEXT);
 	const configLoader = options.configLoader ?? new RepoConfigLoader(30, logger);
+	const repoMetadataLoader =
+		options.repoMetadataLoader ??
+		new RepoMetadataLoader(options.now ? { now: options.now } : {});
 	const task = createJobTask({
 		config,
 		logger,
 		clients: options.clients,
 		configLoader,
+		repoMetadataLoader,
 		models,
 		harness,
 		coding: codingHost,

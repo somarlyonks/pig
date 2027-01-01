@@ -12,7 +12,7 @@ import {
 	type TaskRuntime,
 } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../config.ts";
-import { fetchRepository, splitRepository, type RepositoryInfo } from "../github/repo.ts";
+import { RepoMetadataLoader, splitRepository, type RepositoryInfo } from "../github/repo.ts";
 import type { RepoConfigLoader } from "../github/repo-config.ts";
 import type { GitHubClient, GitHubClients } from "../github/app.ts";
 import {
@@ -106,6 +106,7 @@ export interface JobTaskDeps {
 	logger: Logger;
 	clients: GitHubClients;
 	configLoader: RepoConfigLoader;
+	repoMetadataLoader?: RepoMetadataLoader;
 	models: Models;
 	harness: Harness;
 	cancelRepoJobs(
@@ -320,8 +321,12 @@ async function deliverOutcome(
 	}
 }
 
+type ResolvedJobTaskDeps = JobTaskDeps & {
+	repoMetadataLoader: RepoMetadataLoader;
+};
+
 async function authorizeRepository(
-	deps: JobTaskDeps,
+	deps: ResolvedJobTaskDeps,
 	task: JobTask,
 ): Promise<AuthorizedJob> {
 	const input = task.input;
@@ -330,7 +335,7 @@ async function authorizeRepository(
 	const permissionLookup = requiresAuth
 		? lookupCollaboratorPermission(octokit, splitRepository(input.repo), input.request.actor)
 		: undefined;
-	const repoInfo = await fetchRepository(octokit, input.repo);
+	const repoInfo = await deps.repoMetadataLoader.get(octokit, input.repo);
 	if (repoInfo.archived) {
 		throw new PermanentJobError("This repository is archived.");
 	}
@@ -1013,7 +1018,7 @@ async function openCodingSession(
 }
 
 async function runPhase(
-	deps: JobTaskDeps,
+	deps: ResolvedJobTaskDeps,
 	host: CodingHostAdapter,
 	getGitToken: InstallationTokenLookup,
 	task: JobTask,
@@ -1115,10 +1120,14 @@ async function abortPhase(
 }
 
 export function createJobTask(deps: JobTaskDeps): JobTaskDefinition {
-	const getGitToken = createInstallationTokenLookup(deps.clients);
-	const host = createCodingHostAdapter(deps.coding);
+	const resolvedDeps: ResolvedJobTaskDeps = {
+		...deps,
+		repoMetadataLoader: deps.repoMetadataLoader ?? new RepoMetadataLoader(),
+	};
+	const getGitToken = createInstallationTokenLookup(resolvedDeps.clients);
+	const host = createCodingHostAdapter(resolvedDeps.coding);
 	return defineTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>({
-		name: jobTaskNameFor(deps.coding),
+		name: jobTaskNameFor(resolvedDeps.coding),
 		version: 1,
 		initial: (input) => ({
 			phase: "run",
@@ -1128,9 +1137,9 @@ export function createJobTask(deps: JobTaskDeps): JobTaskDefinition {
 		}),
 		phases: {
 			run: (task, runtime, context) =>
-				runPhase(deps, host, getGitToken, task, runtime, context),
+				runPhase(resolvedDeps, host, getGitToken, task, runtime, context),
 		},
 		abort: (task, runtime, context) =>
-			abortPhase(deps, host, getGitToken, task, runtime, context),
+			abortPhase(resolvedDeps, host, getGitToken, task, runtime, context),
 	});
 }
