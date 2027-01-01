@@ -14,6 +14,7 @@ import {
 	CommandDoc,
 	JobDoc,
 	MAX_JOB_INDEX_ENTRIES,
+	PoolSlotSignal,
 	RepoJobIndexDoc,
 	type RepoJobIndexEntry,
 } from "./docs.ts";
@@ -51,8 +52,16 @@ function statusFromRecord(record: TaskRecord<unknown, unknown, unknown>): JobSum
 			return "running";
 		case "waiting":
 			return "waiting";
-		case "sleeping":
+		case "sleeping": {
+			if (record.state.signals?.some((signal) => signal.signal === PoolSlotSignal.name)) {
+				return "waiting";
+			}
+			const checkpoint = record.state.checkpoint as Partial<JobTaskCheckpoint> | undefined;
+			if (typeof checkpoint?.poolWaitKey === "string") {
+				return "waiting";
+			}
 			return "sleeping";
+		}
 		case "pending":
 		default:
 			return "queued";

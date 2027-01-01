@@ -1,8 +1,15 @@
 import type { JsonValue } from "@earendil-works/chord/json";
-import { defineDocFamily } from "@earendil-works/pi-durable";
+import { defineDocFamily, defineSignal } from "@earendil-works/pi-durable";
 import type { JobSummaryStatus } from "../jobs/read-model.ts";
 import type { JobKind, JobOrigin } from "../jobs/types.ts";
 import type { PromptCacheMetrics } from "./prompt-cache.ts";
+
+/** Wakes a task parked in a concurrency pool waiter queue when a slot is transferred to it. */
+export const PoolSlotSignal = defineSignal({
+	name: "pig.pool.slot",
+	version: 1,
+	schema: { type: "boolean" as const },
+});
 
 export type DurableJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -67,6 +74,8 @@ export interface RepoDocValue {
 	lanes: Record<string, number>;
 	/** Active task IDs holding a concurrency slot, keyed by pool name (e.g. `review`, `work`). */
 	activeSlots: Record<string, number[]>;
+	/** FIFO queue of task IDs waiting for a concurrency slot, keyed by pool name. */
+	poolWaiters?: Record<string, number[]>;
 }
 
 /** The state of a job that has not started yet; also the shape a missing doc reads as. */
@@ -122,7 +131,7 @@ export const RepoDoc = defineDocFamily<RepoDocValue, null>({
 	version: 1,
 	scope: "session",
 	family: true,
-	initial: () => ({ tailTaskId: null, lanes: {}, activeSlots: {} }),
+	initial: () => ({ tailTaskId: null, lanes: {}, activeSlots: {}, poolWaiters: {} }),
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= CHECKPOINT_EVERY,
 });
 

@@ -44,9 +44,11 @@ import { ModelResolutionError, resolveModel } from "./model-resolution.ts";
 import { resolveIntentForJob } from "./intent-step.ts";
 import {
 	JobDoc,
+	PoolSlotSignal,
 	RepoDoc,
 	appendEvent,
 	type JobDocValue,
+	type RepoDocValue,
 	type RepoJobIndexEntry,
 } from "./docs.ts";
 import {
@@ -73,13 +75,19 @@ import {
 } from "./job-docs.ts";
 import { ProgressComment } from "./progress.ts";
 import {
+	POOL_WAIT_BACKSTOP_MS,
+	enqueuePoolWaiter,
 	getPoolSlots,
+	getPoolWaiters,
 	jobScheduleForRequest,
 	poolLimitFor,
 	releaseTaskScheduling,
+	removePoolWaiter,
 	setPoolSlots,
+	setPoolWaiters,
 	type ConcurrencyPool,
 	type JobSchedule,
+	type JobSchedulePolicy,
 } from "./schedule.ts";
 import {
 	CODING_NEEDS_HOST_MESSAGE,
@@ -99,6 +107,7 @@ export type JobTaskDefinition = Task<
 
 type JobTask = RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>;
 type JobRuntime = TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>;
+type JobTx = Parameters<Parameters<JobRuntime["commit"]>[0]>[0];
 type JobTransition = Awaited<ReturnType<Parameters<JobRuntime["commit"]>[0]>>;
 
 export interface JobTaskDeps {
@@ -264,6 +273,7 @@ async function commitJobUpdate(
 		doc?: (doc: JobDocValue) => void;
 		index: RepoJobIndexPatch | ((doc: JobDocValue) => RepoJobIndexPatch);
 		transition?: (current: JobTask) => JobTransition;
+		policy?: JobSchedulePolicy;
 	},
 ): Promise<void> {
 	await runtime.commit(async (tx, current) => {
@@ -279,7 +289,18 @@ async function commitJobUpdate(
 		const transition = update.transition ? update.transition(current) : undefined;
 		if (transition?.status === "terminal") {
 			const repoDoc = await tx.doc(RepoDoc, repoKey(task.input.repo), null);
-			releaseTaskScheduling(repoDoc, Number(task.id));
+			const selfId = Number(task.id);
+			const releasedPools = releaseTaskScheduling(repoDoc, selfId);
+			if (releasedPools.length > 0) {
+				await transferFreedPoolSlots(
+					tx,
+					repoDoc,
+					releasedPools,
+					selfId,
+					update.policy,
+					runtime.now(),
+				);
+			}
 		}
 		return transition;
 	}, context);
@@ -576,6 +597,9 @@ async function handleFailure(
 					previousTaskId: null,
 					attempt: nextAttempt,
 					...(current.state.checkpoint.chained ? { chained: true } : {}),
+					...(current.state.checkpoint.poolWaitSeq !== undefined
+						? { poolWaitSeq: current.state.checkpoint.poolWaitSeq }
+						: {}),
 				},
 			}),
 		});
@@ -592,6 +616,7 @@ async function handleFailure(
 			doc.error = message;
 		},
 		index: { status: "failed", error: message },
+		policy: deps.config,
 		transition: () => ({
 			status: "terminal",
 			outcome: { status: "failed", error: { message } },
@@ -615,8 +640,8 @@ async function persistResolvedIntent(
 }
 
 async function collectLivePoolHolders(
-	tx: Parameters<Parameters<JobRuntime["commit"]>[0]>[0],
-	repoDoc: Parameters<typeof getPoolSlots>[0],
+	tx: JobTx,
+	repoDoc: RepoDocValue,
 	pool: ConcurrencyPool,
 	selfId: number,
 ): Promise<number[]> {
@@ -637,12 +662,85 @@ async function collectLivePoolHolders(
 	return liveHolders;
 }
 
+/**
+ * Pops live, non-aborting waiters in FIFO order up to available pool capacity,
+ * reserves their slots in `RepoDoc.activeSlots`, and dispatches all wake signals
+ * concurrently before any table write so `tx.signal` never triggers `ReadAfterWrite`.
+ */
+async function transferFreedPoolSlots(
+	tx: JobTx,
+	repoDoc: RepoDocValue,
+	pools: readonly ConcurrencyPool[],
+	selfId: number,
+	policy: JobSchedulePolicy | undefined,
+	now: number,
+): Promise<void> {
+	const signalsToSend: Array<{ taskId: TaskId; key: string }> = [];
+	for (const pool of pools) {
+		const limit = poolLimitFor(pool, policy);
+		const active = getPoolSlots(repoDoc, pool);
+		let available = limit - active.length;
+		if (available <= 0) continue;
+
+		const waiters = getPoolWaiters(repoDoc, pool);
+		if (waiters.length === 0) continue;
+
+		const nextActive = [...active];
+		const remainingWaiters: number[] = [];
+		const seenWaiters = new Set<number>();
+
+		for (const waiterId of waiters) {
+			if (waiterId === selfId || seenWaiters.has(waiterId) || nextActive.includes(waiterId)) {
+				continue;
+			}
+			seenWaiters.add(waiterId);
+			if (available <= 0) {
+				remainingWaiters.push(waiterId);
+				continue;
+			}
+			const record = await tx.task(waiterId as TaskId);
+			if (
+				!record ||
+				record.state.status === "terminal" ||
+				record.state.status === "completing" ||
+				record.abortRequested
+			) {
+				continue;
+			}
+			nextActive.push(waiterId);
+			available -= 1;
+			if (record.state.status === "sleeping") {
+				const checkpoint = record.state.checkpoint as Partial<JobTaskCheckpoint> | undefined;
+				const until = record.state.until;
+				if (typeof checkpoint?.poolWaitKey === "string" && (until === undefined || until > now)) {
+					signalsToSend.push({
+						taskId: waiterId as TaskId,
+						key: checkpoint.poolWaitKey,
+					});
+				}
+			}
+		}
+
+		setPoolWaiters(repoDoc, pool, remainingWaiters);
+		if (nextActive.length !== active.length) {
+			setPoolSlots(repoDoc, pool, nextActive);
+		}
+	}
+
+	if (signalsToSend.length > 0) {
+		await Promise.all(
+			signalsToSend.map(({ taskId, key }) => tx.signal(taskId, PoolSlotSignal, key, true)),
+		);
+	}
+}
+
 function clearPredecessors(checkpoint: JobTaskCheckpoint): JobTaskCheckpoint {
 	return {
 		phase: checkpoint.phase,
 		previousTaskId: null,
 		attempt: checkpoint.attempt,
 		...(checkpoint.chained ? { chained: true } : {}),
+		...(checkpoint.poolWaitSeq !== undefined ? { poolWaitSeq: checkpoint.poolWaitSeq } : {}),
 	};
 }
 
@@ -651,6 +749,87 @@ function pendingPredecessors(checkpoint: JobTaskCheckpoint): number[] {
 		return checkpoint.previousTaskIds;
 	}
 	return checkpoint.previousTaskId !== null ? [checkpoint.previousTaskId] : [];
+}
+
+async function acquireOrParkInPool(params: {
+	tx: JobTx;
+	runtime: JobRuntime;
+	task: JobTask;
+	repoDoc: RepoDocValue;
+	doc: JobDocValue;
+	pool: ConcurrencyPool;
+	policy: JobSchedulePolicy;
+	baseCheckpoint: JobTaskCheckpoint;
+	markRunning: boolean;
+}): Promise<{ acquired: boolean; transition: JobTransition }> {
+	const { tx, runtime, task, repoDoc, doc, pool, policy, baseCheckpoint, markRunning } = params;
+	const limit = poolLimitFor(pool, policy);
+	const selfId = Number(task.id);
+	const now = runtime.now();
+	const liveHolders = await collectLivePoolHolders(tx, repoDoc, pool, selfId);
+	const alreadyHeld = liveHolders.includes(selfId);
+
+	if (alreadyHeld || liveHolders.length < limit) {
+		const nextHolders = alreadyHeld ? liveHolders : [...liveHolders, selfId];
+		setPoolSlots(repoDoc, pool, nextHolders);
+		removePoolWaiter(repoDoc, pool, selfId);
+		if (nextHolders.length < limit && getPoolWaiters(repoDoc, pool).length > 0) {
+			await transferFreedPoolSlots(tx, repoDoc, [pool], selfId, policy, now);
+		}
+		if (markRunning) {
+			doc.status = "running";
+			doc.attempt = baseCheckpoint.attempt;
+		}
+		doc.updatedAt = now;
+		await patchRepoJobIndex(
+			tx,
+			task.input.repo,
+			task.id,
+			{
+				kind: resolvedJobKind(task.input, doc.resolvedIntent),
+				...(markRunning ? { status: "running", attempts: baseCheckpoint.attempt } : {}),
+			},
+			() => fallbackIndexEntry(task, doc),
+		);
+		return {
+			acquired: true,
+			transition: {
+				status: "running",
+				checkpoint: baseCheckpoint,
+			},
+		};
+	}
+
+	setPoolSlots(repoDoc, pool, liveHolders);
+	enqueuePoolWaiter(repoDoc, pool, selfId);
+	const nextSeq = (baseCheckpoint.poolWaitSeq ?? 0) + 1;
+	const waitKey = `${pool}:${nextSeq}`;
+	const parkedCheckpoint: JobTaskCheckpoint = {
+		...baseCheckpoint,
+		poolWaitSeq: nextSeq,
+		poolWaitKey: waitKey,
+	};
+	doc.status = "queued";
+	doc.updatedAt = now;
+	await patchRepoJobIndex(
+		tx,
+		task.input.repo,
+		task.id,
+		{
+			kind: resolvedJobKind(task.input, doc.resolvedIntent),
+			status: "waiting",
+		},
+		() => fallbackIndexEntry(task, doc),
+	);
+	return {
+		acquired: false,
+		transition: {
+			status: "sleeping",
+			until: now + POOL_WAIT_BACKSTOP_MS,
+			signals: [PoolSlotSignal.key(waitKey)],
+			checkpoint: parkedCheckpoint,
+		},
+	};
 }
 
 async function acquireConcurrencySlot(
@@ -664,65 +843,26 @@ async function acquireConcurrencySlot(
 		resolvedIntent?: JsonValue | null;
 	},
 ): Promise<boolean> {
-	const limit = poolLimitFor(pool, deps.config);
 	let acquired = false;
 	await runtime.commit(async (tx, current) => {
 		const repoDoc = await tx.doc(RepoDoc, repoKey(task.input.repo), null);
-		const selfId = Number(task.id);
-		const liveHolders = await collectLivePoolHolders(tx, repoDoc, pool, selfId);
-
 		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
 		if (options?.resolvedIntent !== undefined && options.resolvedIntent !== null) {
 			doc.resolvedIntent = options.resolvedIntent;
 		}
-		const alreadyHeld = liveHolders.includes(selfId);
-		const nextCheckpoint = clearPredecessors(current.state.checkpoint);
-
-		if (alreadyHeld || liveHolders.length < limit) {
-			acquired = true;
-			setPoolSlots(repoDoc, pool, alreadyHeld ? liveHolders : [...liveHolders, selfId]);
-			if (options?.markRunning) {
-				doc.status = "running";
-				doc.attempt = nextCheckpoint.attempt;
-			}
-			doc.updatedAt = runtime.now();
-			await patchRepoJobIndex(
-				tx,
-				task.input.repo,
-				task.id,
-				{
-					kind: resolvedJobKind(task.input, doc.resolvedIntent),
-					...(options?.markRunning
-						? { status: "running", attempts: nextCheckpoint.attempt }
-						: {}),
-				},
-				() => fallbackIndexEntry(task, doc),
-			);
-			return {
-				status: "running",
-				checkpoint: nextCheckpoint,
-			};
-		}
-
-		setPoolSlots(repoDoc, pool, liveHolders);
-		doc.status = "queued";
-		doc.updatedAt = runtime.now();
-		await patchRepoJobIndex(
+		const outcome = await acquireOrParkInPool({
 			tx,
-			task.input.repo,
-			task.id,
-			{
-				kind: resolvedJobKind(task.input, doc.resolvedIntent),
-				status: "waiting",
-			},
-			() => fallbackIndexEntry(task, doc),
-		);
-		return {
-			status: "waiting",
-			on: liveHolders as TaskId[],
-			policy: "any",
-			checkpoint: nextCheckpoint,
-		};
+			runtime,
+			task,
+			repoDoc,
+			doc,
+			pool,
+			policy: deps.config,
+			baseCheckpoint: clearPredecessors(current.state.checkpoint),
+			markRunning: options?.markRunning ?? false,
+		});
+		acquired = outcome.acquired;
+		return outcome.transition;
 	}, context);
 	return acquired;
 }
@@ -798,7 +938,6 @@ async function attachIntentToRepoChain(
 	resolvedNow: JsonValue | null,
 ): Promise<boolean> {
 	let waited = false;
-	const limit = schedule.pool ? poolLimitFor(schedule.pool, deps.config) : 0;
 	await runtime.commit(async (tx, current) => {
 		// The chain tail is keyed by the repository, so an intent recorded
 		// under an older spelling of the name has to attach to the same lane
@@ -806,7 +945,6 @@ async function attachIntentToRepoChain(
 		const attachment = await attachRepoChain(tx, task.input.repo, schedule.lanes, task.id, {
 			checkPredecessor: true,
 		});
-		const selfId = Number(task.id);
 		const doc = await tx.doc(JobDoc, jobKey(task.id), null);
 		if (resolvedNow !== null) {
 			doc.resolvedIntent = resolvedNow;
@@ -839,39 +977,19 @@ async function attachIntentToRepoChain(
 		}
 
 		if (schedule.pool) {
-			const liveHolders = await collectLivePoolHolders(
+			const outcome = await acquireOrParkInPool({
 				tx,
-				attachment.repoDoc,
-				schedule.pool,
-				selfId,
-			);
-			const alreadyHeld = liveHolders.includes(selfId);
-			if (!alreadyHeld && liveHolders.length >= limit) {
-				waited = true;
-				setPoolSlots(attachment.repoDoc, schedule.pool, liveHolders);
-				doc.status = "queued";
-				await patchRepoJobIndex(
-					tx,
-					task.input.repo,
-					task.id,
-					{
-						kind: resolvedJobKind(task.input, doc.resolvedIntent),
-						status: "waiting",
-					},
-					() => fallbackIndexEntry(task, doc),
-				);
-				return {
-					status: "waiting",
-					on: liveHolders as TaskId[],
-					policy: "any",
-					checkpoint: nextCheckpoint,
-				};
-			}
-			setPoolSlots(
-				attachment.repoDoc,
-				schedule.pool,
-				alreadyHeld ? liveHolders : [...liveHolders, selfId],
-			);
+				runtime,
+				task,
+				repoDoc: attachment.repoDoc,
+				doc,
+				pool: schedule.pool,
+				policy: deps.config,
+				baseCheckpoint: nextCheckpoint,
+				markRunning: false,
+			});
+			waited = !outcome.acquired;
+			return outcome.transition;
 		}
 
 		await patchRepoJobIndex(
@@ -980,6 +1098,7 @@ async function finalizeJobSuccess(
 			doc.error = null;
 		},
 		index: { status: "succeeded", summary: outcome.summary, error: null },
+		policy: deps.config,
 		transition: () => ({
 			status: "terminal",
 			outcome: { status: "completed", result },
@@ -1106,6 +1225,7 @@ async function abortPhase(
 			doc.error = "Cancelled by request";
 		},
 		index: { status: "cancelled", error: "Cancelled by request" },
+		policy: deps.config,
 		transition: () => ({
 			status: "terminal",
 			outcome: { status: "aborted", reason: "cancelled" },

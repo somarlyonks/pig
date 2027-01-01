@@ -4,6 +4,8 @@ import type { RepoDocValue } from "./docs.ts";
 export const DEFAULT_MAX_CONCURRENT_REVIEWS = 5;
 export const DEFAULT_MAX_CONCURRENT_WORK = 1;
 export const WORK_SERIAL_LANE = "work";
+/** Bounded crash-recovery deadline so a waiter wakes and prunes orphaned/faulted holders. */
+export const POOL_WAIT_BACKSTOP_MS = 60_000;
 
 export type ConcurrencyPool = "review" | "work";
 
@@ -88,6 +90,17 @@ function ensureActiveSlots(doc: RepoDocValue): Record<string, number[]> {
 	return doc.activeSlots;
 }
 
+function ensurePoolWaiters(doc: RepoDocValue): Record<string, number[]> {
+	if (!doc.poolWaiters || typeof doc.poolWaiters !== "object") {
+		doc.poolWaiters = {};
+	}
+	return doc.poolWaiters;
+}
+
+function isConcurrencyPool(pool: string): pool is ConcurrencyPool {
+	return pool === "review" || pool === "work";
+}
+
 export function getLaneTail(doc: RepoDocValue, lane: string): number | null {
 	if (lane === WORK_SERIAL_LANE) {
 		return doc.tailTaskId ?? null;
@@ -149,7 +162,55 @@ export function setPoolSlots(
 	}
 }
 
-export function releaseTaskScheduling(doc: RepoDocValue, taskId: number): void {
+export function getPoolWaiters(doc: RepoDocValue, pool: ConcurrencyPool): number[] {
+	const waiters = (doc.poolWaiters as Record<string, number[]> | undefined)?.[pool];
+	return Array.isArray(waiters) ? waiters.filter((id) => typeof id === "number") : [];
+}
+
+export function setPoolWaiters(
+	doc: RepoDocValue,
+	pool: ConcurrencyPool,
+	taskIds: number[],
+): void {
+	const poolWaiters = ensurePoolWaiters(doc);
+	if (taskIds.length === 0) {
+		delete poolWaiters[pool];
+	} else {
+		poolWaiters[pool] = taskIds;
+	}
+}
+
+export function enqueuePoolWaiter(
+	doc: RepoDocValue,
+	pool: ConcurrencyPool,
+	taskId: number,
+): void {
+	const current = getPoolWaiters(doc, pool);
+	const deduped: number[] = [];
+	for (const id of current) {
+		if (!deduped.includes(id)) deduped.push(id);
+	}
+	if (!deduped.includes(taskId)) {
+		deduped.push(taskId);
+	}
+	setPoolWaiters(doc, pool, deduped);
+}
+
+export function removePoolWaiter(
+	doc: RepoDocValue,
+	pool: ConcurrencyPool,
+	taskId: number,
+): void {
+	const current = getPoolWaiters(doc, pool);
+	if (current.length === 0) return;
+	const next = current.filter((id) => id !== taskId);
+	if (next.length !== current.length) {
+		setPoolWaiters(doc, pool, next);
+	}
+}
+
+export function releaseTaskScheduling(doc: RepoDocValue, taskId: number): ConcurrencyPool[] {
+	const releasedPools: ConcurrencyPool[] = [];
 	const activeSlots = doc.activeSlots as Record<string, number[]> | undefined;
 	if (activeSlots && typeof activeSlots === "object") {
 		for (const pool of Object.keys(activeSlots)) {
@@ -157,8 +218,23 @@ export function releaseTaskScheduling(doc: RepoDocValue, taskId: number): void {
 			if (!Array.isArray(current)) continue;
 			const next = current.filter((id) => id !== taskId);
 			if (next.length !== current.length) {
+				if (isConcurrencyPool(pool)) {
+					releasedPools.push(pool);
+				}
 				if (next.length === 0) delete activeSlots[pool];
 				else activeSlots[pool] = next;
+			}
+		}
+	}
+	const poolWaiters = doc.poolWaiters as Record<string, number[]> | undefined;
+	if (poolWaiters && typeof poolWaiters === "object") {
+		for (const pool of Object.keys(poolWaiters)) {
+			const current = poolWaiters[pool];
+			if (!Array.isArray(current)) continue;
+			const next = current.filter((id) => id !== taskId);
+			if (next.length !== current.length) {
+				if (next.length === 0) delete poolWaiters[pool];
+				else poolWaiters[pool] = next;
 			}
 		}
 	}
@@ -170,4 +246,5 @@ export function releaseTaskScheduling(doc: RepoDocValue, taskId: number): void {
 			}
 		}
 	}
+	return releasedPools;
 }
