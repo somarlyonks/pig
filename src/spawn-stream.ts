@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 
 export interface SpawnStreamOptions {
 	command: string;
@@ -165,3 +166,82 @@ export function runSpawnStream(options: SpawnStreamOptions): Promise<SpawnStream
 		child.on("close", (code, signal) => finish(code, signal, null));
 	});
 }
+
+export interface SpawnDelimitedStreamOptions extends Omit<SpawnStreamOptions, "onStdoutChunk"> {
+	delimiter: string;
+	trimCarriageReturn?: boolean | undefined;
+	onRecord: (record: string, stop: () => void) => void;
+}
+
+export function isCleanStreamExit(res: SpawnStreamResult): boolean {
+	return (
+		!res.stoppedEarly &&
+		!res.spawnError &&
+		!res.timedOut &&
+		!res.aborted &&
+		!res.hasCallbackError &&
+		res.code === 0
+	);
+}
+
+/**
+ * Wraps `runSpawnStream` with UTF-8 `StringDecoder` framing over a configurable
+ * record delimiter (`\n`, `\0`, etc.), optional trailing `\r` trimming, early
+ * stop support, and trailing-record flush on clean process exit.
+ */
+export async function runSpawnDelimitedStream(
+	options: SpawnDelimitedStreamOptions,
+): Promise<SpawnStreamResult> {
+	if (options.delimiter === "") {
+		throw new Error("delimiter must be non-empty");
+	}
+	const decoder = new StringDecoder("utf8");
+	let pending = "";
+	let stopped = false;
+
+	const emitRecord = (raw: string, stop: () => void): void => {
+		const record =
+			options.trimCarriageReturn && raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+		options.onRecord(record, () => {
+			stopped = true;
+			stop();
+		});
+	};
+
+	const res = await runSpawnStream({
+		command: options.command,
+		args: options.args,
+		cwd: options.cwd,
+		env: options.env,
+		signal: options.signal,
+		timeoutMs: options.timeoutMs,
+		maxStderrBytes: options.maxStderrBytes,
+		sigkillGraceMs: options.sigkillGraceMs,
+		onStdoutChunk: (chunk, stop) => {
+			pending += decoder.write(chunk);
+			let start = 0;
+			while (!stopped) {
+				const idx = pending.indexOf(options.delimiter, start);
+				if (idx === -1) break;
+				const raw = pending.slice(start, idx);
+				start = idx + options.delimiter.length;
+				emitRecord(raw, stop);
+			}
+			pending = stopped ? "" : pending.slice(start);
+		},
+	});
+
+	if (isCleanStreamExit(res)) {
+		pending += decoder.end();
+		if (pending !== "") {
+			try {
+				emitRecord(pending, () => {});
+			} catch (error) {
+				return { ...res, hasCallbackError: true, callbackError: error };
+			}
+		}
+	}
+
+	return res;
+}
+
