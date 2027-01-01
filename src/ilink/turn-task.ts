@@ -325,13 +325,7 @@ const MAX_INLINE_IMAGES = 4;
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
 
 function bytesToBase64(buffer: ArrayBuffer): string {
-	const bytes = new Uint8Array(buffer);
-	let binary = "";
-	const chunkSize = 0x8000;
-	for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-		binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
-	}
-	return btoa(binary);
+	return Buffer.from(buffer).toString("base64");
 }
 
 async function readInlineImageBody(object: IlinkMediaObject): Promise<ArrayBuffer | null> {
@@ -360,7 +354,11 @@ export async function buildUserInput(
 		return batch.text;
 	}
 	const mediaStore = deps.media;
-	const imageRefs = batch.media.filter((ref) => ref.kind === "image");
+	const imageRefs = batch.media.filter(
+		(ref) =>
+			ref.kind === "image" &&
+			!(typeof ref.size === "number" && ref.size > MAX_INLINE_IMAGE_BYTES),
+	);
 	if (imageRefs.length === 0) {
 		return batch.text;
 	}

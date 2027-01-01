@@ -2915,6 +2915,147 @@ test("buildUserInput fetches up to 4 R2 images concurrently, preserves order, an
 	);
 });
 
+test("buildUserInput pre-filters oversized refs, backfills valid images, guards zero/under-reported sizes, and encodes binary base64", async () => {
+	const maxBytes = 4 * 1024 * 1024;
+	const toArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
+		const copy = new Uint8Array(bytes.byteLength);
+		copy.set(bytes);
+		return copy.buffer;
+	};
+
+	// All oversized -> zero mediaStore.get calls, falls back to plain text.
+	const requestedAllOversized: string[] = [];
+	const allOversizedStore: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			requestedAllOversized.push(key);
+			return { body: new ArrayBuffer(1), contentType: "image/png" };
+		},
+	};
+	const allOversizedResult = await buildUserInput(
+		{ media: allOversizedStore, logger: silentLogger() },
+		{
+			text: "全是超大图",
+			media: [
+				{ key: "big-1", kind: "image", fileName: null, contentType: "image/png", size: maxBytes + 1 },
+				{ key: "big-2", kind: "image", fileName: null, contentType: "image/jpeg", size: 20 * 1024 * 1024 },
+			],
+		},
+		true,
+	);
+	assert.equal(allOversizedResult, "全是超大图");
+	assert.deepEqual(requestedAllOversized, []);
+
+	// Mixed oversized and valid refs (including exact 4 MiB boundary and >32 KiB binary bytes):
+	// skips oversized refs before slicing so 4 valid images are fetched without touching oversized keys.
+	const binaryBytes = new Uint8Array(40 * 1024);
+	for (let i = 0; i < binaryBytes.length; i += 1) {
+		binaryBytes[i] = i & 0xff;
+	}
+	const exactBoundaryBytes = new Uint8Array(maxBytes);
+	exactBoundaryBytes[0] = 0x89;
+	exactBoundaryBytes[maxBytes - 1] = 0x42;
+
+	const requestedMixed: string[] = [];
+	let inFlightMixed = 0;
+	let maxInFlightMixed = 0;
+	let releaseMixedGate!: () => void;
+	const mixedGate = new Promise<void>((resolve) => {
+		releaseMixedGate = resolve;
+	});
+	const mixedStore: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			requestedMixed.push(key);
+			inFlightMixed += 1;
+			maxInFlightMixed = Math.max(maxInFlightMixed, inFlightMixed);
+			if (requestedMixed.length === 4) {
+				releaseMixedGate();
+			}
+			try {
+				await mixedGate;
+				if (key === "valid-binary") {
+					return { body: toArrayBuffer(binaryBytes), contentType: "image/png" };
+				}
+				if (key === "valid-boundary") {
+					return { body: toArrayBuffer(exactBoundaryBytes), contentType: "image/png" };
+				}
+				return { body: toArrayBuffer(Buffer.from(key)), contentType: "image/png" };
+			} finally {
+				inFlightMixed -= 1;
+			}
+		},
+	};
+	const mixedResult = await buildUserInput(
+		{ media: mixedStore, logger: silentLogger() },
+		{
+			text: "混合图片",
+			media: [
+				{ key: "oversized-1", kind: "image", fileName: null, contentType: "image/png", size: 20 * 1024 * 1024 },
+				{ key: "valid-binary", kind: "image", fileName: null, contentType: "image/png", size: binaryBytes.byteLength },
+				{ key: "oversized-2", kind: "image", fileName: null, contentType: "image/png", size: maxBytes + 1 },
+				{ key: "valid-boundary", kind: "image", fileName: null, contentType: "image/png", size: maxBytes },
+				{ key: "valid-3", kind: "image", fileName: null, contentType: "image/png", size: 7 },
+				{ key: "valid-4", kind: "image", fileName: null, contentType: "image/png", size: 7 },
+				{ key: "valid-5", kind: "image", fileName: null, contentType: "image/png", size: 7 },
+			],
+		},
+		true,
+	);
+	assert.equal(maxInFlightMixed, 4);
+	assert.deepEqual(requestedMixed, ["valid-binary", "valid-boundary", "valid-3", "valid-4"]);
+	assert(Array.isArray(mixedResult));
+	const mixedImages = mixedResult.filter(
+		(part): part is { type: "image"; data: string; mimeType: string } => part.type === "image",
+	);
+	assert.equal(mixedImages.length, 4);
+	assert.equal(mixedImages[0]!.data, Buffer.from(binaryBytes).toString("base64"));
+	assert.equal(mixedImages[1]!.data, Buffer.from(exactBoundaryBytes).toString("base64"));
+	assert.equal(Buffer.from(mixedImages[2]!.data, "base64").toString("utf8"), "valid-3");
+	assert.equal(Buffer.from(mixedImages[3]!.data, "base64").toString("utf8"), "valid-4");
+
+	// Zero or under-reported ref.size falls through to mediaStore.get and remains guarded post-fetch.
+	const requestedFallback: string[] = [];
+	const fallbackStore: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			requestedFallback.push(key);
+			if (key === "zero-empty") return { body: new ArrayBuffer(0), contentType: "image/png" };
+			if (key === "zero-oversized") return { body: new ArrayBuffer(maxBytes + 1), contentType: "image/png" };
+			if (key === "underreported-oversized") {
+				return { body: new ArrayBuffer(maxBytes + 1), contentType: "image/png" };
+			}
+			return { body: toArrayBuffer(Buffer.from(key)), contentType: "image/png" };
+		},
+	};
+	const fallbackResult = await buildUserInput(
+		{ media: fallbackStore, logger: silentLogger() },
+		{
+			text: "元数据回退",
+			media: [
+				{ key: "zero-empty", kind: "image", fileName: null, contentType: "image/png", size: 0 },
+				{ key: "zero-oversized", kind: "image", fileName: null, contentType: "image/png", size: 0 },
+				{ key: "underreported-oversized", kind: "image", fileName: null, contentType: "image/png", size: 128 },
+				{ key: "zero-valid", kind: "image", fileName: null, contentType: "image/png", size: 0 },
+			],
+		},
+		true,
+	);
+	assert.deepEqual(requestedFallback, [
+		"zero-empty",
+		"zero-oversized",
+		"underreported-oversized",
+		"zero-valid",
+	]);
+	assert(Array.isArray(fallbackResult));
+	assert.deepEqual(
+		fallbackResult
+			.filter((part): part is { type: "image"; data: string; mimeType: string } => part.type === "image")
+			.map((part) => Buffer.from(part.data, "base64").toString("utf8")),
+		["zero-valid"],
+	);
+});
+
 test("produceAnswer overlaps setTyping(true) with modelAnswer and settles typing(true) before deliverPhase setTyping(false)", async () => {
 	let typingTrueResolvedAt: number | null = null;
 	let typingFalseStartedAt: number | null = null;
@@ -3713,8 +3854,8 @@ test("buildUserInput skips oversized streaming images before reading bytes and c
 		{
 			text: "check streaming images",
 			media: [
-				{ key: "too-big-known.png", kind: "image", fileName: null, contentType: "image/png", size: 5_000_000 },
-				{ key: "too-big-unknown.png", kind: "image", fileName: null, contentType: "image/png", size: 5_000_000 },
+				{ key: "too-big-known.png", kind: "image", fileName: null, contentType: "image/png", size: 0 },
+				{ key: "too-big-unknown.png", kind: "image", fileName: null, contentType: "image/png", size: 0 },
 				{ key: "small.png", kind: "image", fileName: null, contentType: "image/png", size: 18 },
 			],
 		},
