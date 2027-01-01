@@ -644,6 +644,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		refs: string[],
 		control: ActiveBriefControl,
 		run: (paths: { repoDir: string; mirrorDir: string; remoteUrl: string }) => Promise<T>,
+		expectedCommits?: Readonly<Record<string, string>>,
 	): Promise<T> {
 		const briefDir = this.briefDirFor(brief.briefId);
 		const repoDir = join(briefDir, "repo");
@@ -658,6 +659,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					remoteUrl,
 					refs,
 					auth: { token: brief.gitToken, askpassPath },
+					expectedCommits,
 					signal: control.controller.signal,
 				}),
 			);
@@ -808,6 +810,10 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 							: {}),
 						...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 					};
+				},
+				{
+					[brief.baseRef]: brief.baseSha,
+					[prHeadRef]: brief.headSha,
 				},
 			);
 		} catch (error) {
