@@ -169,7 +169,6 @@ export async function executeReviewBrief(
 				}
 
 				const { diffIndex, sandbox } = setup;
-				let recoveredReview: ReviewResult | null = null;
 
 				// When a review hits turn_limit before submitting its review, grant one
 				// short wrap-up pass on the same durable conversation so prior inspection
@@ -183,7 +182,6 @@ export async function executeReviewBrief(
 						(await deps.store.readSubmittedReview(ctx.conversation.id)) ??
 						(await readCheckoutReview(repoDir, sandbox));
 					if (existingReview) {
-						recoveredReview = existingReview;
 						const page = await readConversationText(ctx.conversation, BACKGROUND_CONTEXT);
 						return {
 							kind: "recovered",
@@ -247,10 +245,9 @@ export async function executeReviewBrief(
 				}
 
 				const submittedReview =
-					recoveredReview ??
-					(run.conversationId !== undefined
+					run.conversationId !== undefined
 						? await deps.store.readSubmittedReview(run.conversationId)
-						: null);
+						: null;
 				const review =
 					submittedReview ??
 					(await readCheckoutReview(repoDir, sandbox)) ??

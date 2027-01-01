@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { ConversationId, Harness } from "@earendil-works/pi-durable";
+import type { ConversationId, Harness, Tx } from "@earendil-works/pi-durable";
 import { parseReviewRecord, type ReviewResult } from "../agent/contract.ts";
 import type { RunnerBriefRequest, RunnerBriefResult } from "../durable/runner-brief.ts";
 import { asRecord } from "../json.ts";
@@ -12,9 +12,7 @@ import {
 
 export const BRIEF_RETENTION_MS = 24 * 60 * 60_000;
 
-export type BriefStoreTransaction = Parameters<
-	NonNullable<Parameters<Harness["createConversation"]>[0]["init"]>
->[0];
+export type BriefStoreTransaction = Tx;
 
 export function cloneJson<T>(value: unknown): T {
 	return JSON.parse(JSON.stringify(value)) as T;
