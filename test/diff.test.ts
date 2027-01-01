@@ -215,6 +215,25 @@ test("preserves --- and +++ header fallthrough in hunks while keeping bare --- /
 	assert.equal(fallthroughIndex.files.has("first.txt"), false);
 	assert.equal(isValidReviewLocation(fallthroughIndex, "second.txt", 5, "LEFT"), true);
 	assert.equal(isValidReviewLocation(fallthroughIndex, "second.txt", 5, "RIGHT"), true);
+
+	const plusFallthroughDiff = [
+		"diff --git a/fallback.txt b/fallback.txt",
+		"@@ -1,3 +1,3 @@",
+		" keep",
+		"+++ b/resolved.txt",
+		"@@ -2,1 +2,1 @@",
+		"-old",
+		"+new",
+	].join("\n");
+	const plusFallthroughIndex = parseDiff(plusFallthroughDiff);
+	assert.equal(plusFallthroughIndex.files.has("fallback.txt"), false);
+	assert.equal(plusFallthroughIndex.files.has("resolved.txt"), true);
+	assert.equal(isValidReviewLocation(plusFallthroughIndex, "resolved.txt", 2, "LEFT"), true);
+	assert.equal(isValidReviewLocation(plusFallthroughIndex, "resolved.txt", 2, "RIGHT"), true);
+	assert.equal(isValidReviewLocation(plusFallthroughIndex, "resolved.txt", 1, "RIGHT"), false);
+	assert.deepEqual(extractChangedFiles(plusFallthroughIndex), [
+		{ filename: "resolved.txt", status: "modified", additions: 1, deletions: 1 },
+	]);
 });
 
 test("handles \\ No newline markers, empty context lines, and early hunk exit", () => {
