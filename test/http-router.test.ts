@@ -217,4 +217,13 @@ test("handleRepoDoRequest dispatches all internal routes and handles 404 and 500
 	});
 	assert.equal(failure.status, 500);
 	assert.deepEqual(await failure.json(), { error: "storage offline" });
+
+	const uninitialized = await handleRepoDoRequest(new Request("https://pig-do/health"), {
+		...deps,
+		runtime: () => {
+			throw new Error("PiG runtime is not initialized");
+		},
+	});
+	assert.equal(uninitialized.status, 500);
+	assert.deepEqual(await uninitialized.json(), { error: "PiG runtime is not initialized" });
 });

@@ -10,12 +10,15 @@ export type RepoDoRuntime = Pick<
 >;
 
 export interface RepoDoDeps {
-	runtime: RepoDoRuntime;
+	runtime: RepoDoRuntime | (() => RepoDoRuntime);
 	onRunnerConnect: (request: Request) => Promise<Response> | Response;
 	onRunnerComplete: (request: Request) => Promise<Response> | Response;
 }
 
-interface RepoDoContext extends RepoDoDeps {
+interface RepoDoContext {
+	runtime: RepoDoRuntime;
+	onRunnerConnect: (request: Request) => Promise<Response> | Response;
+	onRunnerComplete: (request: Request) => Promise<Response> | Response;
 	request: Request;
 	url: URL;
 }
@@ -82,7 +85,8 @@ export async function handleRepoDoRequest(
 		return json({ error: "not found" }, 404);
 	}
 	try {
-		return await handler({ ...deps, request, url });
+		const runtime = typeof deps.runtime === "function" ? deps.runtime() : deps.runtime;
+		return await handler({ ...deps, runtime, request, url });
 	} catch (error) {
 		return json({ error: errorMessage(error) }, 500);
 	}

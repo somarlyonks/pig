@@ -213,7 +213,7 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 
 	override fetch(request: Request): Promise<Response> {
 		return handleRepoDoRequest(request, {
-			runtime: this.#host.requireRuntime(),
+			runtime: () => this.#host.requireRuntime(),
 			onRunnerConnect: () => this.#handleRunnerConnect(request),
 			onRunnerComplete: () => handleRunnerComplete(request, this.#runnerBridge),
 		});

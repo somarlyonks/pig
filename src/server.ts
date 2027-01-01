@@ -50,35 +50,38 @@ function incomingBodyStream(request: IncomingMessage): ReadableStream<Uint8Array
 		if (onError) request.off("error", onError);
 		onData = onEnd = onError = null;
 	};
-	return new ReadableStream<Uint8Array>({
-		start(controller) {
-			request.pause();
-			onData = (chunk) => {
+	return new ReadableStream<Uint8Array>(
+		{
+			start(controller) {
+				onData = (chunk) => {
+					request.pause();
+					const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+					controller.enqueue(new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength));
+				};
+				onEnd = () => {
+					cleanup();
+					controller.close();
+				};
+				onError = (error) => {
+					cleanup();
+					controller.error(error);
+				};
+				request.on("data", onData);
 				request.pause();
-				const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-				controller.enqueue(new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength));
-			};
-			onEnd = () => {
+				request.once("end", onEnd);
+				request.once("error", onError);
+			},
+			pull() {
+				request.resume();
+			},
+			cancel() {
 				cleanup();
-				controller.close();
-			};
-			onError = (error) => {
-				cleanup();
-				controller.error(error);
-			};
-			request.on("data", onData);
-			request.once("end", onEnd);
-			request.once("error", onError);
+				// Drain unread bytes so Node can finish writing a 401/413 response and return the socket to idle.
+				request.resume();
+			},
 		},
-		pull() {
-			request.resume();
-		},
-		cancel() {
-			cleanup();
-			// Drain unread bytes so Node can finish writing a 401/413 response and return the socket to idle.
-			request.resume();
-		},
-	});
+		{ highWaterMark: 0 },
+	);
 }
 
 function incomingMessageToRequest(request: IncomingMessage): Request {
@@ -157,7 +160,16 @@ export function startHttpServer(options: HttpServerOptions): Promise<RunningServ
 	const routeRequest = createSharedApiRouter(createNodeApiHost(options, startedAt));
 
 	async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
-		const fetchResponse = await routeRequest(incomingMessageToRequest(request));
+		const fetchRequest = incomingMessageToRequest(request);
+		let fetchResponse: Response;
+		try {
+			fetchResponse = await routeRequest(fetchRequest);
+		} finally {
+			// Release any unread body so Node resumes the socket and drains it for keep-alive reuse.
+			if (fetchRequest.body && !fetchRequest.body.locked) {
+				void fetchRequest.body.cancel().catch(() => {});
+			}
+		}
 		await writeFetchResponse(response, fetchResponse);
 	}
 

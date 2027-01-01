@@ -29,8 +29,7 @@ Events:
 
 Webhook:
 - Verify `X-Hub-Signature-256` from the **raw body** before JSON parse.
-- Node uses `src/webhooks/verify.ts` (`node:crypto`).
-- Worker uses `src/webhooks/verify-webcrypto.ts` (`crypto.subtle`).
+- Both Node and Worker use `src/webhooks/verify-webcrypto.ts` (`crypto.subtle`).
 - `X-GitHub-Event`, `X-GitHub-Delivery` required.
 
 ## Planning and authorization
