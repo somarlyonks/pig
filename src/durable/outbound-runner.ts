@@ -54,6 +54,33 @@ export const RunnerCallQueueDoc = defineDoc<RunnerCallQueueDocValue>({
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 50,
 });
 
+function detachJsonValue(value: unknown): JsonValue {
+	if (value === null || typeof value !== "object") {
+		return value as JsonValue;
+	}
+	if (Array.isArray(value)) {
+		const copy: JsonValue[] = new Array(value.length);
+		for (let i = 0; i < value.length; i += 1) {
+			const entry = value[i];
+			copy[i] = entry === undefined ? null : detachJsonValue(entry);
+		}
+		return copy;
+	}
+	const copy: Record<string, JsonValue> = {};
+	for (const [key, entry] of Object.entries(value)) {
+		if (entry === undefined) continue;
+		copy[key] = detachJsonValue(entry);
+	}
+	return copy;
+}
+
+export function detachCallArgs(value: unknown): Record<string, unknown> {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		return {};
+	}
+	return detachJsonValue(value) as Record<string, unknown>;
+}
+
 export function takeNextCallForDispatch(
 	doc: RunnerCallQueueDocValue | null,
 ): RunnerCall | null {
@@ -69,7 +96,7 @@ export function takeNextCallForDispatch(
 	return {
 		id: oldest.callId,
 		operation: oldest.operation,
-		args: JSON.parse(JSON.stringify(oldest.args ?? {})) as Record<string, unknown>,
+		args: detachCallArgs(oldest.args),
 	};
 }
 
