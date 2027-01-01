@@ -5,7 +5,14 @@ export const DEFAULT_MAX_CONCURRENT_REVIEWS = 5;
 export const DEFAULT_MAX_CONCURRENT_WORK = 1;
 export const WORK_SERIAL_LANE = "work";
 /** Bounded crash-recovery deadline so a waiter wakes and prunes orphaned/faulted holders. */
-export const POOL_WAIT_BACKSTOP_MS = 60_000;
+export const POOL_WAIT_BACKSTOP_MS = 5 * 60_000;
+/** Upper bound on per-waiter staggered crash-recovery backstop delay. */
+export const MAX_POOL_WAIT_BACKSTOP_MS = 30 * 60_000;
+
+export function poolWaitBackstopMs(queueIndex: number): number {
+	const position = Math.max(0, Math.floor(queueIndex)) + 1;
+	return Math.min(position * POOL_WAIT_BACKSTOP_MS, MAX_POOL_WAIT_BACKSTOP_MS);
+}
 
 export type ConcurrencyPool = "review" | "work";
 
@@ -149,17 +156,29 @@ export function getPoolSlots(doc: RepoDocValue, pool: ConcurrencyPool): number[]
 	return Array.isArray(slots) ? slots.filter((id) => typeof id === "number") : [];
 }
 
+function arraysEqual(a: readonly unknown[], b: readonly number[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
 export function setPoolSlots(
 	doc: RepoDocValue,
 	pool: ConcurrencyPool,
 	taskIds: number[],
 ): void {
-	const activeSlots = ensureActiveSlots(doc);
+	const currentRaw = (doc.activeSlots as Record<string, number[]> | undefined)?.[pool];
 	if (taskIds.length === 0) {
-		delete activeSlots[pool];
-	} else {
-		activeSlots[pool] = taskIds;
+		if (currentRaw === undefined) return;
+		delete ensureActiveSlots(doc)[pool];
+		return;
 	}
+	if (Array.isArray(currentRaw) && arraysEqual(currentRaw, taskIds)) {
+		return;
+	}
+	ensureActiveSlots(doc)[pool] = taskIds;
 }
 
 export function getPoolWaiters(doc: RepoDocValue, pool: ConcurrencyPool): number[] {
@@ -172,12 +191,16 @@ export function setPoolWaiters(
 	pool: ConcurrencyPool,
 	taskIds: number[],
 ): void {
-	const poolWaiters = ensurePoolWaiters(doc);
+	const currentRaw = (doc.poolWaiters as Record<string, number[]> | undefined)?.[pool];
 	if (taskIds.length === 0) {
-		delete poolWaiters[pool];
-	} else {
-		poolWaiters[pool] = taskIds;
+		if (currentRaw === undefined) return;
+		delete ensurePoolWaiters(doc)[pool];
+		return;
 	}
+	if (Array.isArray(currentRaw) && arraysEqual(currentRaw, taskIds)) {
+		return;
+	}
+	ensurePoolWaiters(doc)[pool] = taskIds;
 }
 
 export function enqueuePoolWaiter(

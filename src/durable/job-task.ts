@@ -75,12 +75,12 @@ import {
 } from "./job-docs.ts";
 import { ProgressComment } from "./progress.ts";
 import {
-	POOL_WAIT_BACKSTOP_MS,
 	enqueuePoolWaiter,
 	getPoolSlots,
 	getPoolWaiters,
 	jobScheduleForRequest,
 	poolLimitFor,
+	poolWaitBackstopMs,
 	releaseTaskScheduling,
 	removePoolWaiter,
 	setPoolSlots,
@@ -273,7 +273,7 @@ async function commitJobUpdate(
 		doc?: (doc: JobDocValue) => void;
 		index: RepoJobIndexPatch | ((doc: JobDocValue) => RepoJobIndexPatch);
 		transition?: (current: JobTask) => JobTransition;
-		policy?: JobSchedulePolicy;
+		policy: JobSchedulePolicy;
 	},
 ): Promise<void> {
 	await runtime.commit(async (tx, current) => {
@@ -589,6 +589,7 @@ async function handleFailure(
 				doc.error = message;
 			},
 			index: { status: "sleeping", attempts: nextAttempt, error: message },
+			policy: deps.config,
 			transition: (current) => ({
 				status: "sleeping",
 				until,
@@ -630,12 +631,14 @@ async function persistResolvedIntent(
 	runtime: JobRuntime,
 	context: Context,
 	resolvedIntent: JsonValue,
+	policy: JobSchedulePolicy,
 ): Promise<void> {
 	await commitJobUpdate(task, runtime, context, {
 		doc: (doc) => {
 			doc.resolvedIntent = resolvedIntent;
 		},
 		index: (doc) => ({ kind: resolvedJobKind(task.input, doc.resolvedIntent) }),
+		policy,
 	});
 }
 
@@ -662,6 +665,32 @@ async function collectLivePoolHolders(
 	return liveHolders;
 }
 
+function isLivePoolWaiter(record: Awaited<ReturnType<JobTx["task"]>>): boolean {
+	return Boolean(
+		record &&
+			record.state.status !== "terminal" &&
+			record.state.status !== "completing" &&
+			!record.abortRequested,
+	);
+}
+
+function waiterSignalTarget(
+	record: Awaited<ReturnType<JobTx["task"]>>,
+	waiterId: number,
+	now: number,
+): { taskId: TaskId; key: string } | null {
+	if (!record || record.state.status !== "sleeping") return null;
+	const checkpoint = record.state.checkpoint as Partial<JobTaskCheckpoint> | undefined;
+	const until = record.state.until;
+	if (typeof checkpoint?.poolWaitKey === "string" && (until === undefined || until > now)) {
+		return {
+			taskId: waiterId as TaskId,
+			key: checkpoint.poolWaitKey,
+		};
+	}
+	return null;
+}
+
 /**
  * Pops live, non-aborting waiters in FIFO order up to available pool capacity,
  * reserves their slots in `RepoDoc.activeSlots`, and dispatches all wake signals
@@ -672,7 +701,7 @@ async function transferFreedPoolSlots(
 	repoDoc: RepoDocValue,
 	pools: readonly ConcurrencyPool[],
 	selfId: number,
-	policy: JobSchedulePolicy | undefined,
+	policy: JobSchedulePolicy,
 	now: number,
 ): Promise<void> {
 	const signalsToSend: Array<{ taskId: TaskId; key: string }> = [];
@@ -699,25 +728,14 @@ async function transferFreedPoolSlots(
 				continue;
 			}
 			const record = await tx.task(waiterId as TaskId);
-			if (
-				!record ||
-				record.state.status === "terminal" ||
-				record.state.status === "completing" ||
-				record.abortRequested
-			) {
+			if (!isLivePoolWaiter(record)) {
 				continue;
 			}
 			nextActive.push(waiterId);
 			available -= 1;
-			if (record.state.status === "sleeping") {
-				const checkpoint = record.state.checkpoint as Partial<JobTaskCheckpoint> | undefined;
-				const until = record.state.until;
-				if (typeof checkpoint?.poolWaitKey === "string" && (until === undefined || until > now)) {
-					signalsToSend.push({
-						taskId: waiterId as TaskId,
-						key: checkpoint.poolWaitKey,
-					});
-				}
+			const target = waiterSignalTarget(record, waiterId, now);
+			if (target) {
+				signalsToSend.push(target);
 			}
 		}
 
@@ -768,14 +786,79 @@ async function acquireOrParkInPool(params: {
 	const now = runtime.now();
 	const liveHolders = await collectLivePoolHolders(tx, repoDoc, pool, selfId);
 	const alreadyHeld = liveHolders.includes(selfId);
+	const waiters = getPoolWaiters(repoDoc, pool);
 
-	if (alreadyHeld || liveHolders.length < limit) {
-		const nextHolders = alreadyHeld ? liveHolders : [...liveHolders, selfId];
-		setPoolSlots(repoDoc, pool, nextHolders);
+	let acquired = false;
+	const signalsToSend: Array<{ taskId: TaskId; key: string }> = [];
+	let queueIndex = 0;
+
+	if (alreadyHeld) {
+		acquired = true;
+		setPoolSlots(repoDoc, pool, liveHolders);
 		removePoolWaiter(repoDoc, pool, selfId);
-		if (nextHolders.length < limit && getPoolWaiters(repoDoc, pool).length > 0) {
-			await transferFreedPoolSlots(tx, repoDoc, [pool], selfId, policy, now);
+	} else if (liveHolders.length < limit) {
+		if (waiters.length === 0) {
+			acquired = true;
+			setPoolSlots(repoDoc, pool, [...liveHolders, selfId]);
+		} else {
+			let available = limit - liveHolders.length;
+			const nextHolders = [...liveHolders];
+			const remainingWaiters: number[] = [];
+			const seenWaiters = new Set<number>();
+
+			for (const waiterId of waiters) {
+				if (seenWaiters.has(waiterId) || nextHolders.includes(waiterId)) {
+					continue;
+				}
+				seenWaiters.add(waiterId);
+				if (waiterId === selfId) {
+					if (available > 0) {
+						nextHolders.push(selfId);
+						available -= 1;
+						acquired = true;
+					} else {
+						remainingWaiters.push(selfId);
+					}
+					continue;
+				}
+				if (available <= 0) {
+					remainingWaiters.push(waiterId);
+					continue;
+				}
+				const record = await tx.task(waiterId as TaskId);
+				if (!isLivePoolWaiter(record)) {
+					continue;
+				}
+				nextHolders.push(waiterId);
+				available -= 1;
+				const target = waiterSignalTarget(record, waiterId, now);
+				if (target) {
+					signalsToSend.push(target);
+				}
+			}
+
+			if (!acquired && available > 0) {
+				nextHolders.push(selfId);
+				available -= 1;
+				acquired = true;
+			}
+			if (!acquired && !seenWaiters.has(selfId)) {
+				remainingWaiters.push(selfId);
+			}
+
+			setPoolSlots(repoDoc, pool, nextHolders);
+			setPoolWaiters(repoDoc, pool, remainingWaiters);
+			if (!acquired) {
+				queueIndex = remainingWaiters.indexOf(selfId);
+			}
 		}
+	} else {
+		setPoolSlots(repoDoc, pool, liveHolders);
+		enqueuePoolWaiter(repoDoc, pool, selfId);
+		queueIndex = getPoolWaiters(repoDoc, pool).indexOf(selfId);
+	}
+
+	if (acquired) {
 		if (markRunning) {
 			doc.status = "running";
 			doc.attempt = baseCheckpoint.attempt;
@@ -791,6 +874,13 @@ async function acquireOrParkInPool(params: {
 			},
 			() => fallbackIndexEntry(task, doc),
 		);
+		if (alreadyHeld && liveHolders.length < limit && getPoolWaiters(repoDoc, pool).length > 0) {
+			await transferFreedPoolSlots(tx, repoDoc, [pool], selfId, policy, now);
+		} else if (signalsToSend.length > 0) {
+			await Promise.all(
+				signalsToSend.map(({ taskId, key }) => tx.signal(taskId, PoolSlotSignal, key, true)),
+			);
+		}
 		return {
 			acquired: true,
 			transition: {
@@ -800,8 +890,6 @@ async function acquireOrParkInPool(params: {
 		};
 	}
 
-	setPoolSlots(repoDoc, pool, liveHolders);
-	enqueuePoolWaiter(repoDoc, pool, selfId);
 	const nextSeq = (baseCheckpoint.poolWaitSeq ?? 0) + 1;
 	const waitKey = `${pool}:${nextSeq}`;
 	const parkedCheckpoint: JobTaskCheckpoint = {
@@ -821,11 +909,16 @@ async function acquireOrParkInPool(params: {
 		},
 		() => fallbackIndexEntry(task, doc),
 	);
+	if (signalsToSend.length > 0) {
+		await Promise.all(
+			signalsToSend.map(({ taskId, key }) => tx.signal(taskId, PoolSlotSignal, key, true)),
+		);
+	}
 	return {
 		acquired: false,
 		transition: {
 			status: "sleeping",
-			until: now + POOL_WAIT_BACKSTOP_MS,
+			until: now + poolWaitBackstopMs(queueIndex),
 			signals: [PoolSlotSignal.key(waitKey)],
 			checkpoint: parkedCheckpoint,
 		},
@@ -871,6 +964,7 @@ async function waitForPredecessor(
 	task: JobTask,
 	runtime: JobRuntime,
 	context: Context,
+	policy: JobSchedulePolicy,
 ): Promise<boolean> {
 	const state = task.state.checkpoint;
 	const predecessors = pendingPredecessors(state);
@@ -885,6 +979,7 @@ async function waitForPredecessor(
 	if (livePredecessors.length === 0) return false;
 	await commitJobUpdate(task, runtime, context, {
 		index: { status: "waiting" },
+		policy,
 		transition: () => ({
 			status: "waiting",
 			on: livePredecessors,
@@ -925,6 +1020,7 @@ async function markJobRunning(
 			doc.attempt = attempt;
 		},
 		index: { status: "running", attempts: attempt },
+		policy: deps.config,
 	});
 	return true;
 }
@@ -1069,7 +1165,7 @@ async function resolveIntentAndChain(
 		}
 	}
 	if (resolvedNow !== null) {
-		await persistResolvedIntent(task, runtime, context, resolvedNow);
+		await persistResolvedIntent(task, runtime, context, resolvedNow, deps.config);
 	}
 	return { request, waited: false };
 }
@@ -1139,7 +1235,7 @@ async function runPhase(
 	runtime: JobRuntime,
 	context: Context,
 ): Promise<void> {
-	if (await waitForPredecessor(task, runtime, context)) return;
+	if (await waitForPredecessor(task, runtime, context, deps.config)) return;
 	if (!(await markJobRunning(deps, host, task, runtime, context))) return;
 
 	const jobDoc = await readJobDoc(deps.harness, task.id, context);
