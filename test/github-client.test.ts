@@ -12,7 +12,11 @@ import {
 	createGitHubClients,
 	GitHubRequestError,
 } from "../src/github/app.ts";
-import { createGitHubClient, MAX_PAGINATION_PAGES } from "../src/github/client.ts";
+import {
+	createGitHubClient,
+	MAX_PAGINATION_PAGES,
+	runWithConcurrency,
+} from "../src/github/client.ts";
 import type { Logger } from "../src/logger.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -348,7 +352,7 @@ test("paginates array and repositories-keyed responses using Link rel=next heade
 		},
 	});
 
-	const installations = await client.paginate(client.rest.apps.listInstallations, {
+	const installations = await client.paginate(client.apps.listInstallations, {
 		per_page: 100,
 	});
 	assert.deepEqual(
@@ -356,7 +360,7 @@ test("paginates array and repositories-keyed responses using Link rel=next heade
 		[1, 2, 3],
 	);
 
-	const repos = await client.paginate(client.rest.apps.listReposAccessibleToInstallation, {
+	const repos = await client.paginate(client.apps.listReposAccessibleToInstallation, {
 		per_page: 100,
 	});
 	assert.deepEqual(
@@ -375,7 +379,7 @@ test("paginates array and repositories-keyed responses using Link rel=next heade
 			}),
 	});
 	await assert.rejects(
-		() => maliciousClient.paginate(maliciousClient.rest.apps.listInstallations),
+		() => maliciousClient.paginate(maliciousClient.apps.listInstallations),
 		/cross-origin/i,
 	);
 });
@@ -399,7 +403,7 @@ test("paginate resolves relative Link targets, stops on repeated/cyclic links, a
 			});
 		},
 	});
-	const relativeItems = await relativeClient.paginate(relativeClient.rest.apps.listInstallations);
+	const relativeItems = await relativeClient.paginate(relativeClient.apps.listInstallations);
 	assert.deepEqual(
 		relativeItems.map((item) => item.id),
 		[1, 2],
@@ -420,7 +424,7 @@ test("paginate resolves relative Link targets, stops on repeated/cyclic links, a
 			}),
 	});
 	await assert.rejects(
-		() => protoRelClient.paginate(protoRelClient.rest.apps.listInstallations),
+		() => protoRelClient.paginate(protoRelClient.apps.listInstallations),
 		/cross-origin/i,
 	);
 
@@ -447,7 +451,7 @@ test("paginate resolves relative Link targets, stops on repeated/cyclic links, a
 			});
 		},
 	});
-	const cyclicItems = await cyclicClient.paginate(cyclicClient.rest.apps.listInstallations);
+	const cyclicItems = await cyclicClient.paginate(cyclicClient.apps.listInstallations);
 	assert.deepEqual(
 		cyclicItems.map((item) => item.id),
 		[1, 2],
@@ -467,7 +471,7 @@ test("paginate resolves relative Link targets, stops on repeated/cyclic links, a
 			});
 		},
 	});
-	const cappedItems = await cappedClient.paginate(cappedClient.rest.apps.listInstallations);
+	const cappedItems = await cappedClient.paginate(cappedClient.apps.listInstallations);
 	assert.equal(capFetches, MAX_PAGINATION_PAGES);
 	assert.equal(cappedItems.length, MAX_PAGINATION_PAGES);
 });
@@ -522,7 +526,7 @@ test("paginate fetches numeric pages 2..N in parallel with bounded concurrency, 
 	});
 
 	const repos = await client.paginate(
-		client.rest.apps.listReposAccessibleToInstallation,
+		client.apps.listReposAccessibleToInstallation,
 		{ per_page: 100 },
 		{ concurrency: 4 },
 	);
@@ -560,7 +564,7 @@ test("paginate fetches numeric pages 2..N in parallel with bounded concurrency, 
 		},
 	});
 	const cappedItems = await cappedClient.paginate(
-		cappedClient.rest.apps.listInstallations,
+		cappedClient.apps.listInstallations,
 		{ per_page: 100 },
 		{ concurrency: 5 },
 	);
@@ -590,7 +594,7 @@ test("paginate enforces same-origin on rel=last, falls back sequentially on miss
 			},
 		});
 		await assert.rejects(
-			() => client.paginate(client.rest.apps.listInstallations),
+			() => client.paginate(client.apps.listInstallations),
 			/cross-origin/i,
 		);
 		assert.equal(calls, 1);
@@ -629,7 +633,7 @@ test("paginate enforces same-origin on rel=last, falls back sequentially on miss
 				return Response.json([{ id: 3 }]);
 			},
 		});
-		const items = await client.paginate(client.rest.apps.listInstallations, undefined, {
+		const items = await client.paginate(client.apps.listInstallations, undefined, {
 			concurrency: 5,
 		});
 		assert.equal(maxInFlight, 1);
@@ -661,7 +665,7 @@ test("paginate enforces same-origin on rel=last, falls back sequentially on miss
 		},
 	});
 	await assert.rejects(
-		() => failingClient.paginate(failingClient.rest.apps.listInstallations, undefined, { concurrency: 2 }),
+		() => failingClient.paginate(failingClient.apps.listInstallations, undefined, { concurrency: 2 }),
 		(error: unknown) => error instanceof GitHubRequestError && error.status === 500 && /boom on page 3/.test(error.message),
 	);
 	assert.ok(
@@ -682,7 +686,7 @@ test("paginate enforces same-origin on rel=last, falls back sequentially on miss
 		},
 	});
 	const singlePageItems = await singlePageClient.paginate(
-		singlePageClient.rest.apps.listInstallations,
+		singlePageClient.apps.listInstallations,
 	);
 	assert.equal(singlePageCalls, 1);
 	assert.deepEqual(
@@ -715,7 +719,7 @@ test("paginate enforces same-origin on rel=last, falls back sequentially on miss
 			},
 		});
 		const items = await customLimiterClient.paginate(
-			customLimiterClient.rest.apps.listInstallations,
+			customLimiterClient.apps.listInstallations,
 			undefined,
 			{ limiter: customLimiter },
 		);
@@ -951,4 +955,85 @@ test("worker esbuild bundle contains zero @octokit/* modules and package.json ha
 	} finally {
 		rmSync(outDir, { recursive: true, force: true });
 	}
+});
+
+test("runWithConcurrency bounds concurrency, preserves order, and supports fail-fast and onError modes", async () => {
+	// 1. Fail-fast mode preserves order and bounds in-flight workers.
+	let inFlight = 0;
+	let maxInFlight = 0;
+	const gates = Array.from({ length: 5 }, () => {
+		let release!: () => void;
+		const ready = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		return { ready, release };
+	});
+	const orderedPromise = runWithConcurrency(
+		[10, 20, 30, 40, 50],
+		async (value, index) => {
+			inFlight += 1;
+			maxInFlight = Math.max(maxInFlight, inFlight);
+			await gates[index]!.ready;
+			inFlight -= 1;
+			return value * 2;
+		},
+		{ concurrency: 2 },
+	);
+	// Release out of order so later items complete before earlier ones.
+	gates[1]!.release();
+	gates[0]!.release();
+	gates[3]!.release();
+	gates[2]!.release();
+	gates[4]!.release();
+	assert.deepEqual(await orderedPromise, [20, 40, 60, 80, 100]);
+	assert.equal(maxInFlight, 2);
+
+	// 2. Fail-fast mode stops launching remaining items after the first error.
+	const started: number[] = [];
+	await assert.rejects(
+		() =>
+			runWithConcurrency(
+				[0, 1, 2, 3, 4],
+				async (item) => {
+					started.push(item);
+					if (item === 0) {
+						throw new Error("stop here");
+					}
+					return item;
+				},
+				{ concurrency: 1 },
+			),
+		/stop here/,
+	);
+	assert.deepEqual(started, [0]);
+
+	// 3. Per-item onError mode records errors and processes all remaining items.
+	const errors: { item: number; index: number; message: string }[] = [];
+	const partial = await runWithConcurrency(
+		[1, 2, 3, 4],
+		async (item) => {
+			if (item % 2 === 0) {
+				throw new Error(`bad-${item}`);
+			}
+			return item * 10;
+		},
+		{
+			concurrency: 2,
+			onError: (error, item, index) => {
+				errors.push({
+					item,
+					index,
+					message: error instanceof Error ? error.message : String(error),
+				});
+			},
+		},
+	);
+	assert.deepEqual(partial, [10, undefined, 30, undefined]);
+	assert.deepEqual(
+		errors.sort((a, b) => a.index - b.index),
+		[
+			{ item: 2, index: 1, message: "bad-2" },
+			{ item: 4, index: 3, message: "bad-4" },
+		],
+	);
 });
