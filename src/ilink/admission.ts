@@ -8,8 +8,8 @@ import type {
 } from "@earendil-works/pi-durable";
 import type { Logger } from "../logger.ts";
 import {
-	canAppendToBatch,
 	computeCoalesceUntil,
+	evaluateCoalesceTransition,
 	formatTurnText,
 	isAllowedPeer,
 	isMediaOnlyMessage,
@@ -33,6 +33,8 @@ import {
 	turnDocKey,
 	upsertIlinkTurnIndex,
 	type IlinkAccountValue,
+	type IlinkMessageValue,
+	type IlinkPeerValue,
 	type IlinkTurnMessage,
 } from "./docs.ts";
 import type { IlinkInboundMessage } from "./messages.ts";
@@ -43,8 +45,8 @@ import {
 	combineBatchMessages,
 	resolveBatchMessages,
 	type IlinkTurnInput,
-	type IlinkTurnTask,
-} from "./turn-task.ts";
+} from "./turn-helpers.ts";
+import type { IlinkTurnTask } from "./turn-task.ts";
 
 export interface IlinkAdmissionDeps {
 	harness: Harness;
@@ -72,6 +74,188 @@ interface BatchAdmissionPlan {
 	duplicates: number;
 	ignored: number;
 	ignoredSenders: string[];
+}
+
+type MessageAdmissionStatus =
+	| { kind: "duplicate" }
+	| { kind: "ignored" }
+	| { kind: "admitted"; record: IlinkMessageValue };
+
+function queueCoalesceSignal(
+	signalsToSend: Map<number, number>,
+	taskId: number,
+	existingTask: TaskRecord<unknown, unknown, unknown> | undefined,
+	seq: number | undefined,
+): void {
+	if (
+		!existingTask ||
+		existingTask.state.status !== "sleeping" ||
+		!seq ||
+		seq <= 0 ||
+		signalsToSend.has(taskId)
+	) {
+		return;
+	}
+	signalsToSend.set(taskId, seq);
+}
+
+async function admitMessageRecord(
+	tx: Tx,
+	message: IlinkInboundMessage,
+	allowedUsers: IlinkAllowedUsers,
+	ownerUserId: string | null,
+	at: number,
+): Promise<MessageAdmissionStatus> {
+	const record = await tx.doc(IlinkMessageDoc, messageDocKey(message.messageId), null);
+	if (record.processed) return { kind: "duplicate" };
+	record.processed = true;
+	record.at = at;
+	if (!isAllowedPeer(message.fromUserId, allowedUsers, ownerUserId)) {
+		record.ignored = "sender not allowed";
+		return { kind: "ignored" };
+	}
+	return { kind: "admitted", record };
+}
+
+async function updatePeerContext(tx: Tx, message: IlinkInboundMessage): Promise<IlinkPeerValue> {
+	const peer = await tx.doc(IlinkPeerDoc, message.fromUserId, null);
+	if (message.contextToken && message.createdAt >= peer.contextAt) {
+		peer.contextToken = message.contextToken;
+		peer.contextAt = message.createdAt;
+	}
+	peer.lastMessageAt = message.createdAt;
+	return peer;
+}
+
+function buildTurnMessageEntry(
+	message: IlinkInboundMessage,
+	mediaPublicUrl: string | null,
+): { entry: IlinkTurnMessage; isCommand: boolean } {
+	const formattedText = formatTurnText(message.text, message.media, mediaPublicUrl);
+	const mediaOnly = isMediaOnlyMessage(message);
+	const entry: IlinkTurnMessage = {
+		messageId: message.messageId,
+		text: formattedText,
+		receivedAt: message.createdAt,
+		...(message.media && message.media.length > 0 ? { media: message.media } : {}),
+		...(mediaOnly ? { mediaOnly: true } : {}),
+	};
+	return { entry, isCommand: chatCommand(formattedText) !== null };
+}
+
+function tryCoalesceIntoOpenPlanned(
+	openPlannedByPeer: Map<string, PlannedTurn>,
+	peerId: string,
+	entry: IlinkTurnMessage,
+	isCommand: boolean,
+	policy: IlinkCoalescePolicy,
+	at: number,
+): boolean {
+	const openPlanned = openPlannedByPeer.get(peerId);
+	if (!openPlanned) return false;
+	const transition = evaluateCoalesceTransition({
+		policy,
+		existingMessages: openPlanned.messages,
+		nextMessage: entry,
+		isCommand,
+		prevCoalesceUntil: openPlanned.coalesceUntil,
+		firstAdmittedAt: at,
+		nowMs: at,
+	});
+	if (transition.kind === "append") {
+		openPlanned.messages = transition.messages;
+		openPlanned.coalesceUntil = transition.coalesceUntil;
+		return true;
+	}
+	openPlanned.coalesceUntil = null;
+	openPlannedByPeer.delete(peerId);
+	return false;
+}
+
+async function tryCoalesceIntoPendingTurn(
+	tx: Tx,
+	peer: IlinkPeerValue,
+	record: IlinkMessageValue,
+	entry: IlinkTurnMessage,
+	isCommand: boolean,
+	existingPendingTasks: ReadonlyMap<number, TaskRecord<unknown, unknown, unknown> | undefined>,
+	signalsToSend: Map<number, number>,
+	policy: IlinkCoalescePolicy,
+	at: number,
+): Promise<boolean> {
+	const pendingId = peer.pendingTaskId;
+	if (pendingId === null || pendingId === undefined) return false;
+	const existingTask = existingPendingTasks.get(pendingId);
+	const pendingTurn = await tx.doc(IlinkTurnDoc, turnDocKey(pendingId), null);
+	const isOpen =
+		pendingTurn.status === "queued" &&
+		existingTask !== undefined &&
+		existingTask.state.status !== "terminal" &&
+		!existingTask.abortRequested;
+	if (!isOpen) {
+		peer.pendingTaskId = null;
+		return false;
+	}
+	const pendingInput = existingTask.input as IlinkTurnInput | undefined;
+	const firstAt = pendingTurn.firstAdmittedAt ?? at;
+	const transition = pendingInput
+		? evaluateCoalesceTransition({
+				policy,
+				existingMessages: resolveBatchMessages(pendingInput, pendingTurn),
+				nextMessage: entry,
+				isCommand,
+				prevCoalesceUntil: pendingTurn.coalesceUntil ?? null,
+				firstAdmittedAt: firstAt,
+				nowMs: at,
+			})
+		: {
+				kind: "seal" as const,
+				coalesceUntil: null,
+				shouldWake: (pendingTurn.coalesceUntil ?? null) !== null,
+			};
+	if (transition.kind === "append" && pendingInput) {
+		pendingTurn.messages = transition.messages;
+		if (transition.coalesceUntil !== null) {
+			pendingTurn.firstAdmittedAt = firstAt;
+		}
+		pendingTurn.coalesceUntil = transition.coalesceUntil;
+		if (transition.shouldWake) {
+			queueCoalesceSignal(signalsToSend, pendingId, existingTask, pendingTurn.coalesceSeq);
+		}
+		pendingTurn.updatedAt = at;
+		const combinedBatch = combineBatchMessages(transition.messages);
+		await patchIlinkTurnIndex(
+			tx,
+			pendingId,
+			{
+				messageCount: transition.messages.length,
+				text: combinedBatch.text.slice(0, 200),
+				updatedAt: at,
+			},
+			() => buildIlinkTurnIndexEntry(pendingId, pendingInput, pendingTurn),
+		);
+		record.taskId = pendingId;
+		return true;
+	}
+	pendingTurn.coalesceUntil = null;
+	pendingTurn.updatedAt = at;
+	await patchIlinkTurnIndex(tx, pendingId, { updatedAt: at });
+	if (transition.shouldWake) {
+		queueCoalesceSignal(signalsToSend, pendingId, existingTask, pendingTurn.coalesceSeq);
+	}
+	peer.pendingTaskId = null;
+	return false;
+}
+
+async function shouldInitializeTurnIndex(
+	tx: Tx,
+	plannedTurns: readonly PlannedTurn[],
+): Promise<boolean> {
+	if (plannedTurns.length === 0) return false;
+	const turnIndex = await tx.doc(IlinkTurnIndexDoc);
+	if (turnIndex.initialized) return false;
+	const existingTurns = await tx.scanTasks({ kind: ILINK_TURN_TASK_NAME, order: "descending" }, 1);
+	return existingTurns.items.length === 0;
 }
 
 /**
@@ -121,159 +305,57 @@ async function planBatchAdmission(
 	existingPendingTasks: ReadonlyMap<number, TaskRecord<unknown, unknown, unknown> | undefined>,
 	at: number,
 ): Promise<BatchAdmissionPlan> {
-	const { coalescePolicy } = deps;
 	const plannedTurns: PlannedTurn[] = [];
 	const openPlannedByPeer = new Map<string, PlannedTurn>();
 	const signalsToSend = new Map<number, number>();
+	const ignoredSenders = new Set<string>();
 	let admitted = 0;
 	let duplicates = 0;
 	let ignored = 0;
-	const ignoredSenders = new Set<string>();
-
-	const queueSignal = (
-		taskId: number,
-		existingTask: TaskRecord<unknown, unknown, unknown> | undefined,
-		seq: number | undefined,
-	) => {
-		if (
-			!existingTask ||
-			existingTask.state.status !== "sleeping" ||
-			!seq ||
-			seq <= 0 ||
-			signalsToSend.has(taskId)
-		) {
-			return;
-		}
-		signalsToSend.set(taskId, seq);
-	};
 
 	for (const message of messages) {
-		const record = await tx.doc(IlinkMessageDoc, messageDocKey(message.messageId), null);
-		if (record.processed) {
+		const status = await admitMessageRecord(tx, message, deps.allowedUsers, account.ownerUserId, at);
+		if (status.kind === "duplicate") {
 			duplicates += 1;
 			continue;
 		}
-		record.processed = true;
-		record.at = at;
-		if (!isAllowedPeer(message.fromUserId, deps.allowedUsers, account.ownerUserId)) {
-			record.ignored = "sender not allowed";
+		if (status.kind === "ignored") {
 			ignoredSenders.add(message.fromUserId);
 			ignored += 1;
 			continue;
 		}
-		const peer = await tx.doc(IlinkPeerDoc, message.fromUserId, null);
-		if (message.contextToken && message.createdAt >= peer.contextAt) {
-			peer.contextToken = message.contextToken;
-			peer.contextAt = message.createdAt;
-		}
-		peer.lastMessageAt = message.createdAt;
+		const peer = await updatePeerContext(tx, message);
+		const { entry, isCommand } = buildTurnMessageEntry(message, deps.mediaPublicUrl);
 
-		const formattedText = formatTurnText(message.text, message.media, deps.mediaPublicUrl);
-		const mediaOnly = isMediaOnlyMessage(message);
-		const entry: IlinkTurnMessage = {
-			messageId: message.messageId,
-			text: formattedText,
-			receivedAt: message.createdAt,
-			...(message.media && message.media.length > 0 ? { media: message.media } : {}),
-			...(mediaOnly ? { mediaOnly: true } : {}),
-		};
-		const isCommand = chatCommand(formattedText) !== null;
-
-		// First try to absorb into a turn already planned earlier in this same batch.
-		const openPlanned = openPlannedByPeer.get(message.fromUserId);
-		if (openPlanned) {
-			if (
-				!isCommand &&
-				canAppendToBatch(
-					openPlanned.messages,
-					entry,
-					coalescePolicy.maxBatchMessages,
-					coalescePolicy.maxBatchTextChars,
-				)
-			) {
-				openPlanned.messages.push(entry);
-				openPlanned.coalesceUntil = computeCoalesceUntil(
-					coalescePolicy,
-					openPlanned.messages,
-					at,
-					at,
-				);
-				admitted += 1;
-				continue;
-			}
-			openPlanned.coalesceUntil = null;
-			openPlannedByPeer.delete(message.fromUserId);
-		}
-
-		// Otherwise try to absorb into an existing open queued turn from storage.
-		const pendingId = peer.pendingTaskId;
-		if (pendingId !== null && pendingId !== undefined) {
-			const existingTask = existingPendingTasks.get(pendingId);
-			const pendingTurn = await tx.doc(IlinkTurnDoc, turnDocKey(pendingId), null);
-			const pendingInput = existingTask?.input as IlinkTurnInput | undefined;
-			const isOpen =
-				pendingTurn.status === "queued" &&
-				existingTask !== undefined &&
-				existingTask.state.status !== "terminal" &&
-				!existingTask.abortRequested;
-			if (isOpen && !isCommand && pendingInput) {
-				const existingMessages = resolveBatchMessages(pendingInput, pendingTurn);
-				if (
-					canAppendToBatch(
-						existingMessages,
-						entry,
-						coalescePolicy.maxBatchMessages,
-						coalescePolicy.maxBatchTextChars,
-					)
-				) {
-					const nextMessages = [...existingMessages, entry];
-					const prevUntil = pendingTurn.coalesceUntil ?? null;
-					pendingTurn.messages = nextMessages;
-					const firstAt = pendingTurn.firstAdmittedAt ?? at;
-					const nextUntil = computeCoalesceUntil(coalescePolicy, nextMessages, firstAt, at);
-					if (nextUntil !== null) {
-						pendingTurn.firstAdmittedAt = firstAt;
-						pendingTurn.coalesceUntil = nextUntil;
-						if (prevUntil !== null && nextUntil < prevUntil) {
-							queueSignal(pendingId, existingTask, pendingTurn.coalesceSeq);
-						}
-					} else if (prevUntil !== null) {
-						pendingTurn.coalesceUntil = null;
-						queueSignal(pendingId, existingTask, pendingTurn.coalesceSeq);
-					}
-					pendingTurn.updatedAt = at;
-					const combinedBatch = combineBatchMessages(nextMessages);
-					await patchIlinkTurnIndex(
-						tx,
-						pendingId,
-						{
-							messageCount: nextMessages.length,
-							text: combinedBatch.text.slice(0, 200),
-							updatedAt: at,
-						},
-						() => buildIlinkTurnIndexEntry(pendingId, pendingInput, pendingTurn),
-					);
-					record.taskId = pendingId;
-					admitted += 1;
-					continue;
-				}
-			}
-			if (isOpen) {
-				const prevUntil = pendingTurn.coalesceUntil ?? null;
-				pendingTurn.coalesceUntil = null;
-				pendingTurn.updatedAt = at;
-				await patchIlinkTurnIndex(tx, pendingId, { updatedAt: at });
-				if (prevUntil !== null) {
-					queueSignal(pendingId, existingTask, pendingTurn.coalesceSeq);
-				}
-			}
-			peer.pendingTaskId = null;
+		if (
+			tryCoalesceIntoOpenPlanned(
+				openPlannedByPeer,
+				message.fromUserId,
+				entry,
+				isCommand,
+				deps.coalescePolicy,
+				at,
+			) ||
+			(await tryCoalesceIntoPendingTurn(
+				tx,
+				peer,
+				status.record,
+				entry,
+				isCommand,
+				existingPendingTasks,
+				signalsToSend,
+				deps.coalescePolicy,
+				at,
+			))
+		) {
+			admitted += 1;
+			continue;
 		}
 
 		const planned: PlannedTurn = {
 			peerId: message.fromUserId,
 			messages: [entry],
-			coalesceUntil: isCommand ? null : computeCoalesceUntil(coalescePolicy, [entry], at, at),
+			coalesceUntil: isCommand ? null : computeCoalesceUntil(deps.coalescePolicy, [entry], at, at),
 		};
 		plannedTurns.push(planned);
 		if (!isCommand) {
@@ -282,23 +364,11 @@ async function planBatchAdmission(
 		admitted += 1;
 	}
 
-	let markTurnIndexInitialized = false;
-	if (plannedTurns.length > 0) {
-		const turnIndex = await tx.doc(IlinkTurnIndexDoc);
-		if (!turnIndex.initialized) {
-			const existingTurns = await tx.scanTasks(
-				{ kind: ILINK_TURN_TASK_NAME, order: "descending" },
-				1,
-			);
-			markTurnIndexInitialized = existingTurns.items.length === 0;
-		}
-	}
-
 	return {
 		plannedTurns,
 		openPlannedByPeer,
 		signalsToSend,
-		markTurnIndexInitialized,
+		markTurnIndexInitialized: await shouldInitializeTurnIndex(tx, plannedTurns),
 		admitted,
 		duplicates,
 		ignored,

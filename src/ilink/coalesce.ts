@@ -101,6 +101,62 @@ export function computeCoalesceUntil(
 	return Math.min(firstAt + capMs, nowMs + windowMs);
 }
 
+export interface CoalesceTransitionInput {
+	policy: IlinkCoalescePolicy;
+	existingMessages: readonly IlinkTurnMessage[];
+	nextMessage: IlinkTurnMessage;
+	isCommand: boolean;
+	prevCoalesceUntil: number | null;
+	firstAdmittedAt: number;
+	nowMs: number;
+}
+
+export type CoalesceTransition =
+	| {
+			kind: "append";
+			messages: IlinkTurnMessage[];
+			coalesceUntil: number | null;
+			shouldWake: boolean;
+	  }
+	| {
+			kind: "seal";
+			coalesceUntil: null;
+			shouldWake: boolean;
+	  };
+
+export function evaluateCoalesceTransition(input: CoalesceTransitionInput): CoalesceTransition {
+	const {
+		policy,
+		existingMessages,
+		nextMessage,
+		isCommand,
+		prevCoalesceUntil,
+		firstAdmittedAt,
+		nowMs,
+	} = input;
+	if (
+		!isCommand &&
+		canAppendToBatch(
+			existingMessages,
+			nextMessage,
+			policy.maxBatchMessages,
+			policy.maxBatchTextChars,
+		)
+	) {
+		const messages = [...existingMessages, nextMessage];
+		const coalesceUntil = computeCoalesceUntil(policy, messages, firstAdmittedAt, nowMs);
+		const shouldWake =
+			prevCoalesceUntil !== null &&
+			(coalesceUntil === null || coalesceUntil < prevCoalesceUntil);
+		return { kind: "append", messages, coalesceUntil, shouldWake };
+	}
+	return {
+		kind: "seal",
+		coalesceUntil: null,
+		shouldWake: prevCoalesceUntil !== null,
+	};
+}
+
 function mediaUrl(baseUrl: string | null | undefined, key: string): string | null {
 	if (!baseUrl) return null;
 	return `${baseUrl.replace(/\/+$/, "")}/${key.replace(/^\/+/, "")}`;

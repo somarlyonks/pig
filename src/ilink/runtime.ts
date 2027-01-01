@@ -43,8 +43,8 @@ import {
 	type IlinkTurnSummary,
 } from "./inspect.ts";
 import type { IlinkSender, OutboxBridge } from "./sender.ts";
+import { backoffForTurn } from "./turn-helpers.ts";
 import {
-	backoffForTurn,
 	createIlinkTurnTask,
 	type IlinkCrashHooks,
 	type IlinkTurnTask,
