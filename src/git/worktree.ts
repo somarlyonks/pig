@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { GitError, runGit, type GitAuth } from "./exec.ts";
 import { assertSafeGitRef } from "./safety.ts";
@@ -7,12 +7,22 @@ export function repositoryUrl(fullName: string): string {
 	return `https://github.com/${fullName}.git`;
 }
 
-export function addLocalExclude(repoDir: string): void {
+export async function addLocalExclude(repoDir: string): Promise<void> {
 	const excludePath = join(repoDir, ".git", "info", "exclude");
-	mkdirSync(dirname(excludePath), { recursive: true });
-	const current = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+	await mkdir(dirname(excludePath), { recursive: true });
+	let current = "";
+	try {
+		current = await readFile(excludePath, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			throw error;
+		}
+	}
 	if (!current.includes(".pig/")) {
-		appendFileSync(excludePath, `${current.endsWith("\n") || current === "" ? "" : "\n"}.pig/\n`);
+		await appendFile(
+			excludePath,
+			`${current.endsWith("\n") || current === "" ? "" : "\n"}.pig/\n`,
+		);
 	}
 }
 
@@ -45,7 +55,7 @@ export async function initRepoWithOrigin(
 	remoteUrl: string,
 	signal?: AbortSignal | undefined,
 ): Promise<void> {
-	mkdirSync(dir, { recursive: true });
+	await mkdir(dir, { recursive: true });
 	await runGit(["init", "-q"], { cwd: dir, signal });
 	await runGit(["remote", "add", "origin", remoteUrl], { cwd: dir, signal });
 }
@@ -60,7 +70,7 @@ export async function checkoutFetchHead(options: {
 		? ["checkout", "-q", "--detach", "FETCH_HEAD"]
 		: ["checkout", "-q", "-B", options.localBranch!, "FETCH_HEAD"];
 	await runGit(args, { cwd: options.dir, signal: options.signal });
-	addLocalExclude(options.dir);
+	await addLocalExclude(options.dir);
 }
 
 export async function prepareRepository(options: PrepareRepositoryOptions): Promise<void> {

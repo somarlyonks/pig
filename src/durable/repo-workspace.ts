@@ -99,6 +99,6 @@ export class RepoWorkspace implements WorkArtifactWorkspace {
 	}
 
 	async resetConfig(): Promise<void> {
-		resetLocalGitConfig(this.repoDir, this.fullName);
+		await resetLocalGitConfig(this.repoDir, this.fullName);
 	}
 }
