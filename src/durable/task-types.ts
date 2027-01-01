@@ -32,6 +32,10 @@ export interface JobTaskCheckpoint {
 	attempt: number;
 	/** Set once an unchained intent task has attached to its target lane(s). */
 	chained?: boolean;
+	/** Monotonic counter for unique PoolSlotSignal keys across sleep transitions. */
+	poolWaitSeq?: number;
+	/** Active PoolSlotSignal key while parked in a concurrency pool waiter queue. */
+	poolWaitKey?: string;
 }
 
 export interface JobTaskResult {
