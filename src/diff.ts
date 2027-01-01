@@ -77,65 +77,264 @@ function pathFromDiffGitHeader(line: string): string | null {
 	return null;
 }
 
+interface DiffParserState {
+	files: Map<string, DiffFile>;
+	current: DiffFile | null;
+	pendingOldPath: string | null;
+	fallbackPath: string | null;
+	pendingStatus: DiffFileStatus | null;
+	inHunk: boolean;
+	leftRemaining: number;
+	rightRemaining: number;
+	leftLine: number;
+	rightLine: number;
+	additions: number;
+	deletions: number;
+}
+
+function createParserState(): DiffParserState {
+	return {
+		files: new Map<string, DiffFile>(),
+		current: null,
+		pendingOldPath: null,
+		fallbackPath: null,
+		pendingStatus: null,
+		inHunk: false,
+		leftRemaining: 0,
+		rightRemaining: 0,
+		leftLine: 0,
+		rightLine: 0,
+		additions: 0,
+		deletions: 0,
+	};
+}
+
+function hasFileHeaderPrefix(
+	diff: string,
+	pos: number,
+	lineLen: number,
+	prefix: "--- " | "+++ ",
+): boolean {
+	return lineLen >= 4 && diff.startsWith(prefix, pos);
+}
+
+function ensureFile(
+	state: DiffParserState,
+	path: string,
+	status: DiffFileStatus | null = state.pendingStatus,
+): DiffFile {
+	let file = state.files.get(path);
+	if (!file) {
+		file = {
+			path,
+			leftLines: new Set(),
+			rightLines: new Set(),
+			status: status ?? "modified",
+			additions: 0,
+			deletions: 0,
+		};
+		state.files.set(path, file);
+	} else if (status && file.status === "modified") {
+		file.status = status;
+	}
+	return file;
+}
+
+function finishCurrent(state: DiffParserState): void {
+	if (!state.current && state.fallbackPath) {
+		state.current = ensureFile(state, state.fallbackPath, state.pendingStatus);
+	}
+	if (state.current && state.pendingStatus && state.current.status === "modified") {
+		state.current.status = state.pendingStatus;
+	}
+	state.current = null;
+	state.inHunk = false;
+	state.fallbackPath = null;
+	state.pendingOldPath = null;
+	state.pendingStatus = null;
+}
+
+function recordContextLine(state: DiffParserState, current: DiffFile): void {
+	if (state.leftLine > 0) current.leftLines.add(state.leftLine);
+	if (state.rightLine > 0) current.rightLines.add(state.rightLine);
+	state.leftLine += 1;
+	state.rightLine += 1;
+	state.leftRemaining -= 1;
+	state.rightRemaining -= 1;
+}
+
+function recordAddedLine(state: DiffParserState, current: DiffFile): void {
+	if (state.rightLine > 0) current.rightLines.add(state.rightLine);
+	state.rightLine += 1;
+	state.rightRemaining -= 1;
+	state.additions += 1;
+	current.additions = (current.additions ?? 0) + 1;
+}
+
+function recordDeletedLine(state: DiffParserState, current: DiffFile): void {
+	if (state.leftLine > 0) current.leftLines.add(state.leftLine);
+	state.leftLine += 1;
+	state.leftRemaining -= 1;
+	state.deletions += 1;
+	current.deletions = (current.deletions ?? 0) + 1;
+}
+
+function consumeHunkLine(
+	state: DiffParserState,
+	current: DiffFile,
+	diff: string,
+	pos: number,
+	lineLen: number,
+	firstChar: number,
+): boolean {
+	if (lineLen === 0 || firstChar === CHAR_SPACE) {
+		recordContextLine(state, current);
+	} else if (firstChar === CHAR_PLUS && !hasFileHeaderPrefix(diff, pos, lineLen, "+++ ")) {
+		recordAddedLine(state, current);
+	} else if (firstChar === CHAR_MINUS && !hasFileHeaderPrefix(diff, pos, lineLen, "--- ")) {
+		recordDeletedLine(state, current);
+	} else if (
+		firstChar === CHAR_BACKSLASH &&
+		lineLen >= 12 &&
+		diff.startsWith("\\ No newline", pos)
+	) {
+		// Marker line does not advance hunk counters.
+	} else {
+		return false;
+	}
+
+	if (state.leftRemaining <= 0 && state.rightRemaining <= 0) {
+		state.inHunk = false;
+		state.leftRemaining = 0;
+		state.rightRemaining = 0;
+	}
+	return true;
+}
+
+function handleDiffGitHeader(state: DiffParserState, line: string): void {
+	finishCurrent(state);
+	state.fallbackPath = pathFromDiffGitHeader(line);
+}
+
+function handleFileMetadataLine(
+	state: DiffParserState,
+	diff: string,
+	pos: number,
+	lineEnd: number,
+): boolean {
+	if (diff.startsWith("new file mode ", pos)) {
+		state.pendingStatus = "added";
+		return true;
+	}
+	if (diff.startsWith("deleted file mode ", pos)) {
+		state.pendingStatus = "removed";
+		return true;
+	}
+	if (diff.startsWith("rename from ", pos)) {
+		state.pendingStatus = "renamed";
+		return true;
+	}
+	if (diff.startsWith("rename to ", pos)) {
+		state.pendingStatus = "renamed";
+		state.fallbackPath = unquoteGitPath(diff.slice(pos + "rename to ".length, lineEnd));
+		return true;
+	}
+	if (diff.startsWith("copy from ", pos)) {
+		state.pendingStatus = "copied";
+		return true;
+	}
+	if (diff.startsWith("copy to ", pos)) {
+		state.pendingStatus = "copied";
+		state.fallbackPath = unquoteGitPath(diff.slice(pos + "copy to ".length, lineEnd));
+		return true;
+	}
+	return false;
+}
+
+function handleOldFileHeader(state: DiffParserState, line: string): void {
+	const path = pathFromHeader(line, "--- ");
+	state.pendingOldPath = path;
+	if (path === null && state.pendingStatus === null) {
+		state.pendingStatus = "added";
+	}
+	if (!line.includes("/dev/null")) {
+		state.inHunk = false;
+	}
+}
+
+function handleNewFileHeader(state: DiffParserState, line: string): void {
+	const newPath = pathFromHeader(line, "+++ ");
+	if (newPath === null && state.pendingStatus === null) {
+		state.pendingStatus = "removed";
+	}
+	const resolved = newPath ?? state.pendingOldPath ?? state.fallbackPath;
+	if (resolved) {
+		state.current = ensureFile(state, resolved, state.pendingStatus);
+		if (state.fallbackPath && state.fallbackPath !== resolved) {
+			state.files.delete(state.fallbackPath);
+			state.current.path = resolved;
+		}
+	}
+	state.pendingOldPath = null;
+	state.inHunk = false;
+}
+
+function handleHunkHeader(state: DiffParserState, line: string): void {
+	const hunk = HUNK_HEADER.exec(line);
+	if (!hunk) {
+		if (state.inHunk && state.current) {
+			state.inHunk = false;
+		}
+		return;
+	}
+	const oldStart = Number(hunk[1] ?? 0);
+	const oldCount = hunk[2] === undefined ? 1 : Number(hunk[2]);
+	const newStart = Number(hunk[3] ?? 0);
+	const newCount = hunk[4] === undefined ? 1 : Number(hunk[4]);
+	state.leftLine = oldStart;
+	state.rightLine = newStart;
+	state.leftRemaining = oldCount;
+	state.rightRemaining = newCount;
+	state.inHunk = state.leftRemaining > 0 || state.rightRemaining > 0;
+	if (!state.current && state.fallbackPath) {
+		state.current = ensureFile(state, state.fallbackPath, state.pendingStatus);
+	}
+}
+
+function dispatchHeaderLine(
+	state: DiffParserState,
+	diff: string,
+	pos: number,
+	lineEnd: number,
+	lineLen: number,
+	firstChar: number,
+): void {
+	if (firstChar === CHAR_LOWER_D && lineLen >= 11 && diff.startsWith("diff --git ", pos)) {
+		handleDiffGitHeader(state, diff.slice(pos, lineEnd));
+		return;
+	}
+	if (!state.inHunk && handleFileMetadataLine(state, diff, pos, lineEnd)) {
+		return;
+	}
+	if (firstChar === CHAR_MINUS && hasFileHeaderPrefix(diff, pos, lineLen, "--- ")) {
+		handleOldFileHeader(state, diff.slice(pos, lineEnd));
+		return;
+	}
+	if (firstChar === CHAR_PLUS && hasFileHeaderPrefix(diff, pos, lineLen, "+++ ")) {
+		handleNewFileHeader(state, diff.slice(pos, lineEnd));
+		return;
+	}
+	if (firstChar === CHAR_AT) {
+		handleHunkHeader(state, diff.slice(pos, lineEnd));
+		return;
+	}
+	if (state.inHunk && state.current) {
+		state.inHunk = false;
+	}
+}
+
 export function parseDiff(diff: string, truncated = false): DiffIndex {
-	const files = new Map<string, DiffFile>();
-	let current: DiffFile | null = null;
-	let pendingOldPath: string | null = null;
-	let fallbackPath: string | null = null;
-	let pendingStatus: DiffFileStatus | null = null;
-
-	let inHunk = false;
-	let leftRemaining = 0;
-	let rightRemaining = 0;
-	let leftLine = 0;
-	let rightLine = 0;
-
-	let additions = 0;
-	let deletions = 0;
-
-	const ensureFile = (path: string, status: DiffFileStatus | null = pendingStatus): DiffFile => {
-		let file = files.get(path);
-		if (!file) {
-			file = {
-				path,
-				leftLines: new Set(),
-				rightLines: new Set(),
-				status: status ?? "modified",
-				additions: 0,
-				deletions: 0,
-			};
-			files.set(path, file);
-		} else if (status && file.status === "modified") {
-			file.status = status;
-		}
-		return file;
-	};
-
-	const finishCurrent = () => {
-		if (!current && fallbackPath) {
-			current = ensureFile(fallbackPath, pendingStatus);
-		}
-		if (current) {
-			if (pendingStatus && current.status === "modified") {
-				current.status = pendingStatus;
-			}
-			if (current.path !== fallbackPath) {
-				const existing = files.get(fallbackPath ?? "");
-				if (existing && existing !== current) {
-					for (const line of existing.leftLines) current.leftLines.add(line);
-					for (const line of existing.rightLines) current.rightLines.add(line);
-					current.additions = (current.additions ?? 0) + (existing.additions ?? 0);
-					current.deletions = (current.deletions ?? 0) + (existing.deletions ?? 0);
-				}
-			}
-		}
-		current = null;
-		inHunk = false;
-		fallbackPath = null;
-		pendingOldPath = null;
-		pendingStatus = null;
-	};
-
+	const state = createParserState();
 	const len = diff.length;
 	let pos = 0;
 
@@ -146,134 +345,26 @@ export function parseDiff(diff: string, truncated = false): DiffIndex {
 		const lineLen = lineEnd - pos;
 		const firstChar = lineLen > 0 ? diff.charCodeAt(pos) : -1;
 
-		let handled = false;
-		if (inHunk && current) {
-			if (lineLen === 0 || firstChar === CHAR_SPACE) {
-				if (leftLine > 0) current.leftLines.add(leftLine);
-				if (rightLine > 0) current.rightLines.add(rightLine);
-				leftLine += 1;
-				rightLine += 1;
-				leftRemaining -= 1;
-				rightRemaining -= 1;
-				handled = true;
-			} else if (
-				firstChar === CHAR_PLUS &&
-				!(
-					lineLen >= 4 &&
-					diff.charCodeAt(pos + 1) === CHAR_PLUS &&
-					diff.charCodeAt(pos + 2) === CHAR_PLUS &&
-					diff.charCodeAt(pos + 3) === CHAR_SPACE
-				)
-			) {
-				if (rightLine > 0) current.rightLines.add(rightLine);
-				rightLine += 1;
-				rightRemaining -= 1;
-				additions += 1;
-				current.additions = (current.additions ?? 0) + 1;
-				handled = true;
-			} else if (
-				firstChar === CHAR_MINUS &&
-				!(
-					lineLen >= 4 &&
-					diff.charCodeAt(pos + 1) === CHAR_MINUS &&
-					diff.charCodeAt(pos + 2) === CHAR_MINUS &&
-					diff.charCodeAt(pos + 3) === CHAR_SPACE
-				)
-			) {
-				if (leftLine > 0) current.leftLines.add(leftLine);
-				leftLine += 1;
-				leftRemaining -= 1;
-				deletions += 1;
-				current.deletions = (current.deletions ?? 0) + 1;
-				handled = true;
-			} else if (
-				firstChar === CHAR_BACKSLASH &&
-				lineLen >= 12 &&
-				diff.startsWith("\\ No newline", pos)
-			) {
-				handled = true;
-			}
-
-			if (handled && leftRemaining <= 0 && rightRemaining <= 0) {
-				inHunk = false;
-				leftRemaining = 0;
-				rightRemaining = 0;
-			}
-		}
+		const handled =
+			state.inHunk &&
+			state.current !== null &&
+			consumeHunkLine(state, state.current, diff, pos, lineLen, firstChar);
 
 		if (!handled) {
-			if (firstChar === CHAR_LOWER_D && lineLen >= 11 && diff.startsWith("diff --git ", pos)) {
-				finishCurrent();
-				fallbackPath = pathFromDiffGitHeader(diff.slice(pos, lineEnd));
-			} else if (!inHunk && lineLen >= 14 && diff.startsWith("new file mode ", pos)) {
-				pendingStatus = "added";
-			} else if (!inHunk && lineLen >= 18 && diff.startsWith("deleted file mode ", pos)) {
-				pendingStatus = "removed";
-			} else if (!inHunk && lineLen >= 12 && diff.startsWith("rename from ", pos)) {
-				pendingStatus = "renamed";
-			} else if (!inHunk && lineLen >= 10 && diff.startsWith("rename to ", pos)) {
-				pendingStatus = "renamed";
-				fallbackPath = unquoteGitPath(diff.slice(pos + "rename to ".length, lineEnd));
-			} else if (!inHunk && lineLen >= 10 && diff.startsWith("copy from ", pos)) {
-				pendingStatus = "copied";
-			} else if (!inHunk && lineLen >= 8 && diff.startsWith("copy to ", pos)) {
-				pendingStatus = "copied";
-				fallbackPath = unquoteGitPath(diff.slice(pos + "copy to ".length, lineEnd));
-			} else if (firstChar === CHAR_MINUS && lineLen >= 4 && diff.startsWith("--- ", pos)) {
-				const line = diff.slice(pos, lineEnd);
-				const path = pathFromHeader(line, "--- ");
-				pendingOldPath = path;
-				if (path === null && pendingStatus === null) {
-					pendingStatus = "added";
-				}
-				if (!line.includes("/dev/null")) {
-					inHunk = false;
-				}
-			} else if (firstChar === CHAR_PLUS && lineLen >= 4 && diff.startsWith("+++ ", pos)) {
-				const line = diff.slice(pos, lineEnd);
-				const newPath = pathFromHeader(line, "+++ ");
-				if (newPath === null && pendingStatus === null) {
-					pendingStatus = "removed";
-				}
-				const resolved = newPath ?? pendingOldPath ?? fallbackPath;
-				if (resolved) {
-					current = ensureFile(resolved, pendingStatus);
-					if (fallbackPath && fallbackPath !== resolved) {
-						files.delete(fallbackPath);
-						current.path = resolved;
-					}
-				}
-				pendingOldPath = null;
-				inHunk = false;
-			} else if (firstChar === CHAR_AT) {
-				const hunk = HUNK_HEADER.exec(diff.slice(pos, lineEnd));
-				if (hunk) {
-					const oldStart = Number(hunk[1] ?? 0);
-					const oldCount = hunk[2] === undefined ? 1 : Number(hunk[2]);
-					const newStart = Number(hunk[3] ?? 0);
-					const newCount = hunk[4] === undefined ? 1 : Number(hunk[4]);
-					leftLine = oldStart;
-					rightLine = newStart;
-					leftRemaining = oldCount;
-					rightRemaining = newCount;
-					inHunk = leftRemaining > 0 || rightRemaining > 0;
-					if (!current && fallbackPath) {
-						current = ensureFile(fallbackPath, pendingStatus);
-					}
-				} else if (inHunk && current) {
-					inHunk = false;
-				}
-			} else if (inHunk && current) {
-				inHunk = false;
-			}
+			dispatchHeaderLine(state, diff, pos, lineEnd, lineLen, firstChar);
 		}
 
 		if (newlineIndex === -1) break;
 		pos = newlineIndex + 1;
 	}
 
-	finishCurrent();
-	return { files, additions, deletions, truncated };
+	finishCurrent(state);
+	return {
+		files: state.files,
+		additions: state.additions,
+		deletions: state.deletions,
+		truncated,
+	};
 }
 
 export function extractChangedFiles(index: DiffIndex, maxFiles?: number): DiffChangedFile[] {
