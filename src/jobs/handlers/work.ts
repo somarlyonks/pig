@@ -302,11 +302,40 @@ async function fetchPullRequestContext(
 	options: { allowFork: boolean },
 ): Promise<WorkSourceContext> {
 	const { owner, name: repo } = context.repoInfo;
-	const { data: pullRequest } = await context.octokit.pulls.get({
-		owner,
-		repo,
-		pull_number: number,
-	});
+	const [pullRequestResult, commentsResult, reviewsResult, reviewCommentsResult] =
+		await Promise.allSettled([
+			(async () =>
+				context.octokit.pulls.get({
+					owner,
+					repo,
+					pull_number: number,
+				}))(),
+			(async () =>
+				context.octokit.issues.listComments({
+					owner,
+					repo,
+					issue_number: number,
+					per_page: 50,
+				}))(),
+			(async () =>
+				context.octokit.pulls.listReviews({
+					owner,
+					repo,
+					pull_number: number,
+					per_page: 20,
+				}))(),
+			(async () =>
+				context.octokit.pulls.listReviewComments({
+					owner,
+					repo,
+					pull_number: number,
+					per_page: 50,
+				}))(),
+		]);
+	if (pullRequestResult.status === "rejected") {
+		throw pullRequestResult.reason;
+	}
+	const pullRequest = pullRequestResult.value.data;
 	if (pullRequest.state !== "open" || pullRequest.merged) {
 		throw new PermanentJobError("This pull request is closed or merged.");
 	}
@@ -320,27 +349,18 @@ async function fetchPullRequestContext(
 	if (pullRequest.head.ref === context.repoInfo.defaultBranch) {
 		throw new PermanentJobError("PiG will not commit to the default branch.");
 	}
-
-	const [{ data: comments }, { data: reviews }, { data: reviewComments }] = await Promise.all([
-		context.octokit.issues.listComments({
-			owner,
-			repo,
-			issue_number: number,
-			per_page: 50,
-		}),
-		context.octokit.pulls.listReviews({
-			owner,
-			repo,
-			pull_number: number,
-			per_page: 20,
-		}),
-		context.octokit.pulls.listReviewComments({
-			owner,
-			repo,
-			pull_number: number,
-			per_page: 50,
-		}),
-	]);
+	if (commentsResult.status === "rejected") {
+		throw commentsResult.reason;
+	}
+	if (reviewsResult.status === "rejected") {
+		throw reviewsResult.reason;
+	}
+	if (reviewCommentsResult.status === "rejected") {
+		throw reviewCommentsResult.reason;
+	}
+	const comments = commentsResult.value.data;
+	const reviews = reviewsResult.value.data;
+	const reviewComments = reviewCommentsResult.value.data;
 
 	const conversation = formatConversation(context, comments, 8);
 	const reviewThread = [

@@ -16,6 +16,7 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/provid
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { AppConfig } from "../src/config.ts";
 import type { GitHubClients } from "../src/github/app.ts";
+import { RepoMetadataLoader } from "../src/github/repo.ts";
 import { RepoConfigLoader } from "../src/github/repo-config.ts";
 import { defaultRepoConfig } from "../src/repo-config.ts";
 import { createJobTask, type JobTaskInput, type JobTaskResult } from "../src/durable/job-task.ts";
@@ -663,15 +664,14 @@ test("prepareJob overlaps acknowledgment comment with resolveSettings after auth
 	);
 });
 
-test("fetchPullRequestContext runs comments, reviews, and review comments concurrently after pulls.get and preserves formatting", async () => {
-	const barrier = createBarrier(3);
-	let pullsGetDone = false;
+test("fetchPullRequestContext runs pulls.get, comments, reviews, and review comments concurrently and preserves formatting", async () => {
+	const barrier = createBarrier(4);
 	let capturedPrompt = "";
 
 	const octokit = {
 		pulls: {
 			get: async () => {
-				pullsGetDone = true;
+				await barrier.arrive("pulls.get");
 				return {
 					data: {
 						number: 5,
@@ -686,7 +686,6 @@ test("fetchPullRequestContext runs comments, reviews, and review comments concur
 				};
 			},
 			listReviews: async (params: { per_page: number }) => {
-				assert.equal(pullsGetDone, true, "pulls.get must complete before listReviews");
 				assert.equal(params.per_page, 20);
 				await barrier.arrive("pulls.listReviews");
 				return {
@@ -700,7 +699,6 @@ test("fetchPullRequestContext runs comments, reviews, and review comments concur
 				};
 			},
 			listReviewComments: async (params: { per_page: number }) => {
-				assert.equal(pullsGetDone, true, "pulls.get must complete before listReviewComments");
 				assert.equal(params.per_page, 50);
 				await barrier.arrive("pulls.listReviewComments");
 				return {
@@ -718,7 +716,6 @@ test("fetchPullRequestContext runs comments, reviews, and review comments concur
 		},
 		issues: {
 			listComments: async (params: { per_page: number }) => {
-				assert.equal(pullsGetDone, true, "pulls.get must complete before listComments");
 				assert.equal(params.per_page, 50);
 				await barrier.arrive("issues.listComments");
 				return {
@@ -763,7 +760,7 @@ test("fetchPullRequestContext runs comments, reviews, and review comments concur
 	assert.equal((outcome.result as { noChanges?: boolean }).noChanges, true);
 	assert.deepEqual(
 		new Set(barrier.arrived),
-		new Set(["issues.listComments", "pulls.listReviews", "pulls.listReviewComments"]),
+		new Set(["pulls.get", "issues.listComments", "pulls.listReviews", "pulls.listReviewComments"]),
 	);
 	assert.match(capturedPrompt, /<conversation>\n@dave: Looks close!\n<\/conversation>/);
 	assert.doesNotMatch(capturedPrompt, /bot comment filtered/);
@@ -771,6 +768,153 @@ test("fetchPullRequestContext runs comments, reviews, and review comments concur
 		capturedPrompt,
 		/<review_comments>\nReview by @bob \(CHANGES_REQUESTED\): Please handle null input\.\nsrc\/app\.ts:42 — @carol: Guard against undefined here\.\n<\/review_comments>/,
 	);
+});
+
+test("fetchPullRequestContext prioritizes pulls.get rejection and PermanentJobError guards over parallel list rejections", async () => {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const scenarios: Array<{
+			name: string;
+			pullsGet: () => Promise<unknown>;
+			expectedError: RegExp;
+			expectPermanent: boolean;
+		}> = [
+			{
+				name: "pulls.get rejection",
+				pullsGet: async () => {
+					throw new Error("pulls.get 502 boom");
+				},
+				expectedError: /pulls\.get 502 boom/,
+				expectPermanent: false,
+			},
+			{
+				name: "closed PR",
+				pullsGet: async () => ({
+					data: {
+						number: 5,
+						title: "Closed",
+						body: "",
+						state: "closed",
+						merged: false,
+						user: { login: "alice" },
+						head: { sha: "head-sha", ref: "feature", repo: { full_name: "acme/app" } },
+						base: { ref: "main", sha: "base-sha" },
+					},
+				}),
+				expectedError: /^This pull request is closed or merged\.$/,
+				expectPermanent: true,
+			},
+			{
+				name: "merged PR",
+				pullsGet: async () => ({
+					data: {
+						number: 5,
+						title: "Merged",
+						body: "",
+						state: "open",
+						merged: true,
+						user: { login: "alice" },
+						head: { sha: "head-sha", ref: "feature", repo: { full_name: "acme/app" } },
+						base: { ref: "main", sha: "base-sha" },
+					},
+				}),
+				expectedError: /^This pull request is closed or merged\.$/,
+				expectPermanent: true,
+			},
+			{
+				name: "fork PR",
+				pullsGet: async () => ({
+					data: {
+						number: 5,
+						title: "Fork",
+						body: "",
+						state: "open",
+						merged: false,
+						user: { login: "alice" },
+						head: { sha: "head-sha", ref: "feature", repo: { full_name: "contributor/app" } },
+						base: { ref: "main", sha: "base-sha" },
+					},
+				}),
+				expectedError: /This pull request comes from a fork\./,
+				expectPermanent: true,
+			},
+			{
+				name: "default branch PR",
+				pullsGet: async () => ({
+					data: {
+						number: 5,
+						title: "Default branch",
+						body: "",
+						state: "open",
+						merged: false,
+						user: { login: "alice" },
+						head: { sha: "head-sha", ref: "main", repo: { full_name: "acme/app" } },
+						base: { ref: "main", sha: "base-sha" },
+					},
+				}),
+				expectedError: /^PiG will not commit to the default branch\.$/,
+				expectPermanent: true,
+			},
+		];
+
+		for (const scenario of scenarios) {
+			const octokit = {
+				pulls: {
+					get: scenario.pullsGet,
+					listReviews: async () => {
+						throw new Error("listReviews boom");
+					},
+					listReviewComments: async () => {
+						throw new Error("listReviewComments boom");
+					},
+				},
+				issues: {
+					listComments: async () => {
+						throw new Error("listComments boom");
+					},
+				},
+				users: {
+					getByUsername: async () => ({ data: { id: 12345 } }),
+				},
+			} as unknown as Octokit;
+
+			const brief: BriefRunner = {
+				remoteUrl: "https://github.com/acme/app.git",
+				model: TEST_MODEL_SPEC,
+				reviewInstructions: "review",
+				workInstructions: "work",
+				reviewDiff: "git-diff-tool",
+				getGitToken: async () => {
+					throw new Error("token boom");
+				},
+				runReviewBrief: async () => {
+					throw new Error("not used");
+				},
+				runWorkBrief: async () => {
+					throw new Error("runWorkBrief should not be called");
+				},
+			};
+
+			await assert.rejects(
+				() => runWorkJob(makeCodingContext({ octokit, request: prWorkRequest(), brief })),
+				(error: unknown) => {
+					if (!(error instanceof Error)) return false;
+					if (scenario.expectPermanent && !(error instanceof PermanentJobError)) return false;
+					return scenario.expectedError.test(error.message);
+				},
+				`Unexpected error for ${scenario.name}`,
+			);
+		}
+
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
 });
 
 test("runReviewJob overlaps auto-review reaction, fetchChangedFiles, and getGitToken in remote mode", async () => {
@@ -1382,8 +1526,8 @@ test("runWorkJob preserves PermanentJobError precedence on closed or PR issue ta
 	}
 });
 
-test("runWorkJob overlaps PR setup in 2 pre-brief waves and skips the redundant pre-brief pulls.get", async () => {
-	const wave1Barrier = createBarrier(3);
+test("runWorkJob overlaps PR setup in 1 pre-brief wave and skips the redundant pre-brief pulls.get", async () => {
+	const wave1Barrier = createBarrier(6);
 	const tracker = createWaveTracker(20);
 	let pullsGetCount = 0;
 	let pullsGetBeforeBrief = 0;
@@ -1410,11 +1554,23 @@ test("runWorkJob overlaps PR setup in 2 pre-brief waves and skips the redundant 
 						},
 					};
 				}),
-			listReviews: () => tracker.run("pulls.listReviews", () => ({ data: [] })),
-			listReviewComments: () => tracker.run("pulls.listReviewComments", () => ({ data: [] })),
+			listReviews: () =>
+				tracker.run("pulls.listReviews", async () => {
+					await wave1Barrier.arrive("pulls.listReviews");
+					return { data: [] };
+				}),
+			listReviewComments: () =>
+				tracker.run("pulls.listReviewComments", async () => {
+					await wave1Barrier.arrive("pulls.listReviewComments");
+					return { data: [] };
+				}),
 		},
 		issues: {
-			listComments: () => tracker.run("issues.listComments", () => ({ data: [] })),
+			listComments: () =>
+				tracker.run("issues.listComments", async () => {
+					await wave1Barrier.arrive("issues.listComments");
+					return { data: [] };
+				}),
 		},
 		users: {
 			getByUsername: () =>
@@ -1458,14 +1614,21 @@ test("runWorkJob overlaps PR setup in 2 pre-brief waves and skips the redundant 
 	assert.equal((outcome.result as { noChanges?: boolean }).noChanges, true);
 	assert.deepEqual(
 		new Set(wave1Barrier.arrived),
-		new Set(["pulls.get", "users.getByUsername", "brief.getGitToken"]),
+		new Set([
+			"pulls.get",
+			"issues.listComments",
+			"pulls.listReviews",
+			"pulls.listReviewComments",
+			"users.getByUsername",
+			"brief.getGitToken",
+		]),
 	);
 	assert.equal(pullsGetBeforeBrief, 1, "should only call pulls.get once before runWorkBrief");
-	assert.equal(preBriefWaves, 2, "pre-brief PR setup should complete in 2 waves");
+	assert.equal(preBriefWaves, 1, "pre-brief PR setup should complete in 1 wave");
 	assert.equal(pullsGetCount, 2, "should still run post-brief assertPullRequestStillAtHead");
 	assert.equal(tracker.totalCalls, 7);
-	assert.equal(tracker.serialWaves, 3);
-	assert.equal(tracker.maxConcurrent, 3);
+	assert.equal(tracker.serialWaves, 2);
+	assert.equal(tracker.maxConcurrent, 6);
 });
 
 test("runWorkJob preserves PermanentJobError on closed PR when brief.getGitToken rejects concurrently", async () => {
@@ -2325,4 +2488,305 @@ test("simulated waves: remote review setup uses 2 waves for 10-file and 150-file
 		`Expected 1 wave for LocalBriefRunner.prepareReview, got ${localTracker.serialWaves}`,
 	);
 	assert.equal(localTracker.maxConcurrent, 2);
+});
+
+test("authorizeRepository reuses cached RepositoryInfo across warm jobs and refreshes after expiry or failure", async () => {
+	const workspaceRoot = mkdtempSync(join(tmpdir(), "pig-repo-cache-"));
+	let now = 1_000_000;
+	let reposGetCalls = 0;
+	let failNextReposGet = false;
+	let currentDefaultBranch = "main";
+	const configLoaderSeenRepos: Array<{ fullName: string; defaultBranch: string }> = [];
+
+	const octokit = {
+		repos: {
+			get: async () => {
+				reposGetCalls += 1;
+				if (failNextReposGet) {
+					failNextReposGet = false;
+					throw httpError(502);
+				}
+				return {
+					data: {
+						full_name: "acme/app",
+						default_branch: currentDefaultBranch,
+						archived: false,
+					},
+				};
+			},
+			getContent: async () => {
+				throw httpError(404);
+			},
+			getCollaboratorPermissionLevel: async () => ({ data: { permission: "write" } }),
+		},
+		issues: {
+			createComment: async () => ({ data: { id: 1 } }),
+			updateComment: async () => ({ data: { id: 1 } }),
+		},
+	} as unknown as Octokit;
+
+	const logger = silentLogger();
+	const configLoader = new RepoConfigLoader(30, logger);
+	const originalConfigGet = configLoader.get.bind(configLoader);
+	configLoader.get = async (client, repo) => {
+		configLoaderSeenRepos.push({ fullName: repo.fullName, defaultBranch: repo.defaultBranch });
+		return originalConfigGet(client, repo, now);
+	};
+	const repoMetadataLoader = new RepoMetadataLoader({ ttlMs: 5 * 60 * 1000, now: () => now });
+
+	const registry = createRegistry();
+	registry.install(WorkTools);
+	registry.install(ReviewTools);
+	const models = createModels();
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	faux.setResponses([fauxAssistantMessage("No changes needed.")]);
+	models.setProvider(faux.provider);
+
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{
+			models,
+			registry,
+			settings: { extensions: [] },
+			env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workspaceRoot }),
+		},
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		const jobTask = createJobTask({
+			config: baseConfig(workspaceRoot),
+			logger,
+			clients: { app: octokit, installation: () => octokit },
+			configLoader,
+			repoMetadataLoader,
+			models,
+			harness,
+			cancelRepoJobs: async () => ({ cancelled: 0, running: 0 }),
+			coding: { kind: "none" },
+		});
+		registry.install({ name: "pig.jobs", tasks: [jobTask] });
+		harness.resume();
+
+		const runHelp = async () => {
+			const input: JobTaskInput = {
+				installationId: 42,
+				repo: "acme/app",
+				request: helpRequest(),
+				idempotencyKey: `cache-${Math.random()}`,
+				maxAttempts: 1,
+				previousTaskId: null,
+				createdAt: now,
+			};
+			const taskId = (await harness.commit(
+				(tx) =>
+					tx.createTask(jobTask, input, {
+						ownership: { kind: "conversation" },
+						conversationId: root.id,
+					}),
+				BACKGROUND_CONTEXT,
+			)) as TaskId<JobTaskResult>;
+			return harness.waitForTask(taskId, BACKGROUND_CONTEXT);
+		};
+
+		// 1. Cold job fetches repository metadata once.
+		const first = await runHelp();
+		assert.equal(first.state.outcome?.status, "completed");
+		assert.equal(reposGetCalls, 1);
+		assert.deepEqual(configLoaderSeenRepos[0], { fullName: "acme/app", defaultBranch: "main" });
+
+		// 2. Warm job within 5-minute TTL issues zero GET /repos calls and passes cached RepositoryInfo to configLoader.get.
+		now += 4 * 60 * 1000;
+		const second = await runHelp();
+		assert.equal(second.state.outcome?.status, "completed");
+		assert.equal(reposGetCalls, 1);
+		assert.deepEqual(configLoaderSeenRepos[1], { fullName: "acme/app", defaultBranch: "main" });
+
+		// 3. After TTL expires, a failed repos.get is not cached and the following job refreshes metadata.
+		now += 60 * 1000;
+		failNextReposGet = true;
+		currentDefaultBranch = "trunk";
+		const failed = await runHelp();
+		assert.equal(failed.state.outcome?.status, "failed");
+		assert.equal(reposGetCalls, 2);
+
+		const refreshed = await runHelp();
+		assert.equal(refreshed.state.outcome?.status, "completed");
+		assert.equal(reposGetCalls, 3);
+		assert.deepEqual(configLoaderSeenRepos[2], { fullName: "acme/app", defaultBranch: "trunk" });
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+		rmSync(workspaceRoot, { recursive: true, force: true });
+	}
+});
+
+test("simulated waves: warm auto-review uses 2 waves and 15 calls per 5-review burst; PR work uses 4 waves cold and 3 waves warm", async () => {
+	const workspaceRoot = mkdtempSync(join(tmpdir(), "pig-warm-waves-"));
+	const logger = silentLogger();
+	const registry = createRegistry();
+	registry.install(WorkTools);
+	registry.install(ReviewTools);
+	const models = createModels();
+	const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+	faux.setResponses([fauxAssistantMessage("No changes needed.")]);
+	models.setProvider(faux.provider);
+
+	let activeTracker = createWaveTracker(15);
+	let preBriefWaves = 0;
+	let preBriefCalls = 0;
+	let currentHeadSha = "head-sha-1234567890";
+
+	const octokit = {
+		request: () =>
+			activeTracker.run("app.getInstallationToken", () => ({
+				data: { token: "tok", expires_at: new Date(Date.now() + 60 * 60_000).toISOString() },
+			})),
+		repos: {
+			get: () =>
+				activeTracker.run("repos.get", () => ({
+					data: { full_name: "acme/app", default_branch: "main", archived: false },
+				})),
+			getContent: () =>
+				activeTracker.run("repos.getContent", () => {
+					throw httpError(404);
+				}),
+			getCollaboratorPermissionLevel: () =>
+				activeTracker.run("repos.getCollaboratorPermissionLevel", () => ({
+					data: { permission: "write" },
+				})),
+		},
+		issues: {
+			createComment: () => activeTracker.run("issues.createComment", () => ({ data: { id: 1 } })),
+			updateComment: async () => ({ data: { id: 1 } }),
+			listComments: () => activeTracker.run("issues.listComments", () => ({ data: [] })),
+		},
+		pulls: {
+			get: () =>
+				activeTracker.run("pulls.get", () => ({
+					data: {
+						number: 5,
+						title: "Add feature",
+						body: "Body",
+						state: "open",
+						merged: false,
+						draft: false,
+						changed_files: 1,
+						user: { login: "alice" },
+						head: { sha: currentHeadSha, ref: "feature", repo: { full_name: "acme/app" } },
+						base: { ref: "main", sha: "base-sha" },
+					},
+				})),
+			listReviews: () => activeTracker.run("pulls.listReviews", () => ({ data: [] })),
+			listReviewComments: () => activeTracker.run("pulls.listReviewComments", () => ({ data: [] })),
+			listFiles: () =>
+				activeTracker.run("pulls.listFiles", () => ({
+					data: [{ filename: "src/app.ts", status: "modified", additions: 1, deletions: 0 }],
+				})),
+			createReview: async () => ({
+				data: { html_url: "https://github.com/acme/app/pull/5#review" },
+			}),
+		},
+		reactions: {
+			createForIssue: async () => ({ data: { id: 55 } }),
+			deleteForIssue: async () => ({ data: {} }),
+		},
+		users: {
+			getByUsername: () => activeTracker.run("users.getByUsername", () => ({ data: { id: 12345 } })),
+		},
+	} as unknown as Octokit;
+
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{
+			models,
+			registry,
+			settings: { extensions: [] },
+			env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workspaceRoot }),
+		},
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		const jobTask = createJobTask({
+			config: baseConfig(workspaceRoot),
+			logger,
+			clients: { app: octokit, installation: () => octokit },
+			configLoader: new RepoConfigLoader(30, logger),
+			repoMetadataLoader: new RepoMetadataLoader(),
+			models,
+			harness,
+			cancelRepoJobs: async () => ({ cancelled: 0, running: 0 }),
+			coding: {
+				kind: "remote",
+				transport: {
+					runBrief: async (brief) => {
+						preBriefWaves = activeTracker.serialWaves;
+						preBriefCalls = activeTracker.totalCalls;
+						if (brief.kind === "review") {
+							return {
+								...reviewBriefResult(brief.briefId),
+								finalText: "LGTM",
+								review: { summary: "LGTM", verdict: "approve", findings: [] },
+								diffIndex: { files: [], additions: 0, deletions: 0, truncated: false },
+							};
+						}
+						return {
+							...workBriefResult(brief.briefId, "head-sha-1234567890"),
+							finalText: "No changes needed.",
+						};
+					},
+					cancelBrief: async () => undefined,
+				},
+			},
+		});
+		registry.install({ name: "pig.jobs", tasks: [jobTask] });
+		harness.resume();
+
+		const runJob = async (request: JobRequest) => {
+			activeTracker = createWaveTracker(15);
+			preBriefWaves = 0;
+			preBriefCalls = 0;
+			const input: JobTaskInput = {
+				installationId: 42,
+				repo: "acme/app",
+				request,
+				idempotencyKey: `waves-${Math.random()}`,
+				maxAttempts: 1,
+				previousTaskId: null,
+				createdAt: Date.now(),
+			};
+			const taskId = (await harness.commit(
+				(tx) =>
+					tx.createTask(jobTask, input, {
+						ownership: { kind: "conversation" },
+						conversationId: root.id,
+					}),
+				BACKGROUND_CONTEXT,
+			)) as TaskId<JobTaskResult>;
+			const record = await harness.waitForTask(taskId, BACKGROUND_CONTEXT);
+			assert.equal(record.state.outcome?.status, "completed");
+			return { preBriefWaves, preBriefCalls };
+		};
+
+		// 1. Cold PR work job: 4 pre-brief waves (repos.get+perm -> getContent -> ack -> pulls.get+3 lists+user+token).
+		const coldPrWork = await runJob(prWorkRequest());
+		assert.equal(coldPrWork.preBriefWaves, 4, "cold PR work job should complete setup in 4 waves");
+
+		// 2. Warm PR work job: 3 pre-brief waves (perm -> ack -> pulls.get+3 lists).
+		const warmPrWork = await runJob(prWorkRequest());
+		assert.equal(warmPrWork.preBriefWaves, 3, "warm PR work job should complete setup in 3 waves");
+
+		// 3. 5-review warm burst: 2 waves each, 3 pre-brief GitHub API calls each (15 total vs 20 uncached).
+		let burstCalls = 0;
+		for (let i = 0; i < 5; i += 1) {
+			currentHeadSha = `head-sha-${i}`;
+			const warmReview = await runJob(autoReviewRequest(currentHeadSha));
+			assert.equal(warmReview.preBriefWaves, 2, `warm auto-review #${i + 1} should complete setup in 2 waves`);
+			burstCalls += warmReview.preBriefCalls;
+		}
+		assert.equal(burstCalls, 15, "5-review warm burst should issue 15 pre-brief GitHub API calls");
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+		rmSync(workspaceRoot, { recursive: true, force: true });
+	}
 });
