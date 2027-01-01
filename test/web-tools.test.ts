@@ -447,3 +447,83 @@ test("web_search retries transient transport errors before succeeding without tr
 	]);
 	assert.deepEqual(delays, [500]);
 });
+
+test("web_search retries HTTP 408 request timeouts with backoff", async () => {
+	const sleeps: number[] = [];
+	let attempts = 0;
+	const [searchTool] = createWebTools({
+		apiKey: "sk-ds-test",
+		sleep: async (ms) => {
+			sleeps.push(ms);
+		},
+		fetch: async () => {
+			attempts += 1;
+			if (attempts === 1) {
+				return new Response("request timeout", { status: 408 });
+			}
+			return Response.json({
+				results: [{ title: "After 408", url: "https://example.com/408", summary: "ok" }],
+			});
+		},
+	});
+
+	const res = (await searchTool.execute(
+		{ query: "timeout retry" },
+		dummyApi,
+		BACKGROUND_CONTEXT,
+	)) as ToolExecutionResult;
+	assert.equal(res.isError, undefined);
+	assert.equal(attempts, 2);
+	assert.deepEqual(sleeps, [500]);
+	assert.match(textOf(res), /After 408/);
+});
+
+test("web_search and web_fetch reject non-JSON and non-object 200 responses", async () => {
+	const [searchTool, fetchTool] = createWebTools({
+		apiKey: "sk-ds-test",
+		sleep: async () => {},
+		fetch: async (input) => {
+			if (String(input).endsWith("/search")) {
+				return new Response("<html>not json</html>", { status: 200 });
+			}
+			return Response.json(["not", "an", "object"]);
+		},
+	});
+
+	const searchRes = (await searchTool.execute(
+		{ query: "non-json" },
+		dummyApi,
+		BACKGROUND_CONTEXT,
+	)) as ToolExecutionResult;
+	assert.equal(searchRes.isError, true);
+	assert.match(textOf(searchRes), /returned non-JSON/);
+
+	const fetchRes = (await fetchTool.execute(
+		{ url: "https://example.com/array" },
+		dummyApi,
+		BACKGROUND_CONTEXT,
+	)) as ToolExecutionResult;
+	assert.equal(fetchRes.isError, true);
+	assert.match(textOf(fetchRes), /returned unexpected JSON/);
+});
+
+test("Exa fetch falls back to error tag when status error omits message", async () => {
+	const [, fetchTool] = createWebTools({
+		exaApiKey: "exa-only-key",
+		sleep: async () => {},
+		fetch: async () =>
+			Response.json({
+				results: [],
+				statuses: [{ status: "error", error: { tag: "CRAWL_TIMEOUT" } }],
+			}),
+	});
+
+	const fetchRes = (await fetchTool.execute(
+		{ url: "https://example.org/tag-only" },
+		dummyApi,
+		BACKGROUND_CONTEXT,
+	)) as ToolExecutionResult;
+	assert.equal(fetchRes.isError, true);
+	assert.match(textOf(fetchRes), /Exa could not fetch the URL: CRAWL_TIMEOUT/);
+});
+
