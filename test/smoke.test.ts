@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { planWebhook } from "../src/webhooks/plan.ts";
-import { verifyWebhookSignature } from "../src/webhooks/verify.ts";
+import { verifyWebhookSignatureWebCrypto } from "../src/webhooks/verify-webcrypto.ts";
 import { buildIssueCommentPayload, smokeCommand } from "../src/smoke.ts";
 import { signWebhookPayload } from "../src/webhooks/sign.ts";
 import type { ControlJobRequest, WorkJobRequest } from "../src/jobs/types.ts";
@@ -85,12 +85,17 @@ test("a synthetic review delivery plans a manual review on a pull request", () =
 	assert.equal(request.kind === "review" ? request.auto : null, false);
 });
 
-test("the smoke delivery carries a signature GitHub would accept", () => {
+test("the smoke delivery carries a signature GitHub would accept", async () => {
 	const body = JSON.stringify(payload());
 	const signature = signWebhookPayload("secret", body);
+	const encoded = new TextEncoder().encode(body);
+	const rawBody = encoded.buffer.slice(
+		encoded.byteOffset,
+		encoded.byteOffset + encoded.byteLength,
+	) as ArrayBuffer;
 	assert.equal(signature.startsWith("sha256="), true);
-	assert.equal(verifyWebhookSignature("secret", Buffer.from(body, "utf8"), signature), true);
-	assert.equal(verifyWebhookSignature("other", Buffer.from(body, "utf8"), signature), false);
+	assert.equal(await verifyWebhookSignatureWebCrypto("secret", rawBody, signature), true);
+	assert.equal(await verifyWebhookSignatureWebCrypto("other", rawBody, signature), false);
 });
 
 test("the smoke command follows the configured app slug", () => {

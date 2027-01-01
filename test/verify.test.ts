@@ -1,25 +1,41 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { verifyWebhookSignature } from "../src/webhooks/verify.ts";
+import { verifyWebhookSignatureWebCrypto } from "../src/webhooks/verify-webcrypto.ts";
 
 const SECRET = "top-secret";
-const BODY = Buffer.from('{"action":"opened","number":42}', "utf8");
 
-function sign(body: Buffer, secret = SECRET): string {
-	return `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+function toArrayBuffer(text: string): ArrayBuffer {
+	const bytes = new TextEncoder().encode(text);
+	return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
-test("verifies a valid GitHub signature", () => {
-	assert.equal(verifyWebhookSignature(SECRET, BODY, sign(BODY)), true);
-	assert.equal(verifyWebhookSignature(SECRET, BODY.toString("utf8"), sign(BODY)), true);
+const BODY_TEXT = '{"action":"opened","number":42}';
+const BODY = toArrayBuffer(BODY_TEXT);
+
+function sign(body: string, secret = SECRET): string {
+	return `sha256=${createHmac("sha256", secret).update(body, "utf8").digest("hex")}`;
+}
+
+test("verifies a valid GitHub signature", async () => {
+	assert.equal(await verifyWebhookSignatureWebCrypto(SECRET, BODY, sign(BODY_TEXT)), true);
 });
 
-test("rejects missing, malformed, and incorrect signatures", () => {
-	assert.equal(verifyWebhookSignature(SECRET, BODY, undefined), false);
-	assert.equal(verifyWebhookSignature(SECRET, BODY, ""), false);
-	assert.equal(verifyWebhookSignature(SECRET, BODY, "sha1=abc"), false);
-	assert.equal(verifyWebhookSignature(SECRET, BODY, sign(BODY, "other-secret")), false);
-	assert.equal(verifyWebhookSignature(SECRET, Buffer.from("tampered"), sign(BODY)), false);
-	assert.equal(verifyWebhookSignature(SECRET, BODY, sign(BODY).toUpperCase()), false);
+test("rejects missing, malformed, and incorrect signatures", async () => {
+	assert.equal(await verifyWebhookSignatureWebCrypto(SECRET, BODY, undefined), false);
+	assert.equal(await verifyWebhookSignatureWebCrypto(SECRET, BODY, null), false);
+	assert.equal(await verifyWebhookSignatureWebCrypto(SECRET, BODY, ""), false);
+	assert.equal(await verifyWebhookSignatureWebCrypto(SECRET, BODY, "sha1=abc"), false);
+	assert.equal(
+		await verifyWebhookSignatureWebCrypto(SECRET, BODY, sign(BODY_TEXT, "other-secret")),
+		false,
+	);
+	assert.equal(
+		await verifyWebhookSignatureWebCrypto(SECRET, toArrayBuffer("tampered"), sign(BODY_TEXT)),
+		false,
+	);
+	assert.equal(
+		await verifyWebhookSignatureWebCrypto(SECRET, BODY, sign(BODY_TEXT).toUpperCase()),
+		false,
+	);
 });

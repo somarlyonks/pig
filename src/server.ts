@@ -1,12 +1,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AppConfig } from "./config.ts";
-import { PIG_CAPABILITIES } from "./dispatch/capabilities.ts";
-import { parseDispatchEnvelope } from "./dispatch/input.ts";
-import { dispatchIdempotencyKey, isValidDispatchKey } from "./dispatch/plan.ts";
+import { dispatchIdempotencyKey } from "./dispatch/plan.ts";
 import type { PigApp } from "./durable/runtime-types.ts";
-import { checkAdminBearer, MAX_JSON_BODY_BYTES, parsePageLimit } from "./http-api.ts";
+import { json } from "./http-api.ts";
+import { createSharedApiRouter, type SharedApiHost } from "./http-router.ts";
 import type { Logger } from "./logger.ts";
-import { verifyWebhookSignature } from "./webhooks/verify.ts";
 
 export interface HttpServerOptions {
 	config: AppConfig;
@@ -20,7 +18,7 @@ export interface RunningServer {
 	close(): Promise<void>;
 }
 
-function sendJson(response: ServerResponse, status: number, body: unknown): void {
+function sendJsonError(response: ServerResponse, status: number, body: unknown): void {
 	const text = JSON.stringify(body);
 	response.writeHead(status, {
 		"content-type": "application/json; charset=utf-8",
@@ -30,29 +28,138 @@ function sendJson(response: ServerResponse, status: number, body: unknown): void
 	response.end(text);
 }
 
-async function readRawBody(request: IncomingMessage, limit: number): Promise<Buffer | null> {
-	const chunks: Buffer[] = [];
-	let size = 0;
-	for await (const chunk of request) {
-		const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-		size += buffer.length;
-		if (size > limit) {
-			request.resume();
-			return null;
+function incomingHeaders(request: IncomingMessage): Headers {
+	const headers = new Headers();
+	for (const [key, value] of Object.entries(request.headers)) {
+		if (Array.isArray(value)) {
+			for (const entry of value) headers.append(key, entry);
+		} else if (value !== undefined) {
+			headers.set(key, value);
 		}
-		chunks.push(buffer);
 	}
-	return Buffer.concat(chunks);
+	return headers;
 }
 
-function headerValue(request: IncomingMessage, name: string): string | undefined {
-	const value = request.headers[name];
-	return Array.isArray(value) ? value[0] : value;
+function incomingBodyStream(request: IncomingMessage): ReadableStream<Uint8Array> {
+	let onData: ((chunk: Buffer | string) => void) | null = null;
+	let onEnd: (() => void) | null = null;
+	let onError: ((error: Error) => void) | null = null;
+	const cleanup = () => {
+		if (onData) request.off("data", onData);
+		if (onEnd) request.off("end", onEnd);
+		if (onError) request.off("error", onError);
+		onData = onEnd = onError = null;
+	};
+	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			request.pause();
+			onData = (chunk) => {
+				request.pause();
+				const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+				controller.enqueue(new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength));
+			};
+			onEnd = () => {
+				cleanup();
+				controller.close();
+			};
+			onError = (error) => {
+				cleanup();
+				controller.error(error);
+			};
+			request.on("data", onData);
+			request.once("end", onEnd);
+			request.once("error", onError);
+		},
+		pull() {
+			request.resume();
+		},
+		cancel() {
+			cleanup();
+			// Drain unread bytes so Node can finish writing a 401/413 response and return the socket to idle.
+			request.resume();
+		},
+	});
+}
+
+function incomingMessageToRequest(request: IncomingMessage): Request {
+	const method = request.method ?? "GET";
+	const url = new URL(request.url ?? "/", "http://localhost");
+	const headers = incomingHeaders(request);
+	if (method === "GET" || method === "HEAD") {
+		return new Request(url, { method, headers });
+	}
+	return new Request(url, {
+		method,
+		headers,
+		body: incomingBodyStream(request),
+		duplex: "half",
+	} as RequestInit);
+}
+
+async function writeFetchResponse(
+	response: ServerResponse,
+	fetchResponse: Response,
+): Promise<void> {
+	const body = Buffer.from(await fetchResponse.arrayBuffer());
+	const headers: Record<string, string> = {};
+	fetchResponse.headers.forEach((value, key) => {
+		headers[key] = value;
+	});
+	headers["cache-control"] = headers["cache-control"] ?? "no-store";
+	headers["content-length"] = String(body.byteLength);
+	response.writeHead(fetchResponse.status, headers);
+	response.end(body);
+}
+
+function createNodeApiHost(options: HttpServerOptions, startedAt: number): SharedApiHost {
+	return {
+		adminToken: options.config.adminToken,
+		webhookSecret: options.config.webhookSecret,
+		workerVersion: options.version,
+		health: async () => ({
+			ok: true,
+			uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+			activeJobs: await options.app.activeJobs(),
+		}),
+		root: () => ({
+			name: "PiG",
+			version: options.version,
+			description: "Pi-durable In GitHub",
+		}),
+		dispatch: async (input) => {
+			const result = await options.app.dispatch(input);
+			return json(result.body, result.status);
+		},
+		getJobByDispatchKey: async (dispatchKey) => {
+			const detail = await options.app.getJobByCommandKey(dispatchIdempotencyKey(dispatchKey));
+			return detail ? json(detail) : json({ error: "job not found" }, 404);
+		},
+		listJobs: async (repo, limit) => json({ jobs: await options.app.listJobs(repo, limit) }),
+		getJob: async (id) => {
+			const detail = await options.app.getJob(id);
+			return detail ? json(detail) : json({ error: "job not found" }, 404);
+		},
+		admitWebhook: async (webhook) => {
+			const result = await options.app.admit(webhook);
+			return json(result.body, result.status);
+		},
+		onInvalidWebhookSignature: (delivery) => {
+			options.logger.warn("Rejected webhook with an invalid signature", {
+				delivery: delivery ?? undefined,
+			});
+		},
+	};
 }
 
 export function startHttpServer(options: HttpServerOptions): Promise<RunningServer> {
 	const startedAt = Date.now();
 	const logger = options.logger;
+	const routeRequest = createSharedApiRouter(createNodeApiHost(options, startedAt));
+
+	async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
+		const fetchResponse = await routeRequest(incomingMessageToRequest(request));
+		await writeFetchResponse(response, fetchResponse);
+	}
 
 	const server = createServer((request, response) => {
 		const requestStarted = Date.now();
@@ -68,163 +175,12 @@ export function startHttpServer(options: HttpServerOptions): Promise<RunningServ
 		void handleRequest(request, response).catch((error) => {
 			logger.error("HTTP request failed", { method: request.method, url: request.url, error });
 			if (!response.headersSent) {
-				sendJson(response, 500, { error: "internal server error" });
+				sendJsonError(response, 500, { error: "internal server error" });
 			} else {
 				response.destroy();
 			}
 		});
 	});
-
-	async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
-		const url = new URL(request.url ?? "/", "http://localhost");
-
-		if (request.method === "GET" && url.pathname === "/healthz") {
-			const activeJobs = await options.app.activeJobs();
-			sendJson(response, 200, {
-				ok: true,
-				uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
-				activeJobs,
-			});
-			return;
-		}
-
-		if (request.method === "GET" && url.pathname === "/") {
-			sendJson(response, 200, {
-				name: "PiG",
-				version: options.version,
-				description: "Pi-durable In GitHub",
-			});
-			return;
-		}
-
-		const requireAdmin = async (): Promise<boolean> => {
-			const denied = await checkAdminBearer(
-				headerValue(request, "authorization"),
-				options.config.adminToken,
-			);
-			if (!denied) return true;
-			sendJson(response, denied.status, denied.body);
-			return false;
-		};
-
-		if (request.method === "GET" && url.pathname === "/api/capabilities") {
-			if (!(await requireAdmin())) return;
-			sendJson(response, 200, {
-				worker: { name: "PiG", version: options.version },
-				capabilities: PIG_CAPABILITIES,
-			});
-			return;
-		}
-
-		if (url.pathname === "/api/dispatch") {
-			if (request.method !== "POST") {
-				sendJson(response, 405, { error: "method not allowed" });
-				return;
-			}
-			if (!(await requireAdmin())) return;
-			const rawBody = await readRawBody(request, MAX_JSON_BODY_BYTES);
-			if (!rawBody) {
-				sendJson(response, 413, { error: "payload too large" });
-				return;
-			}
-			let payload: unknown;
-			try {
-				payload = JSON.parse(rawBody.toString("utf8"));
-			} catch {
-				sendJson(response, 400, { error: "invalid JSON body" });
-				return;
-			}
-			const parsed = parseDispatchEnvelope({ value: payload, now: Date.now() });
-			if (!parsed.ok) {
-				sendJson(response, 400, { error: parsed.error });
-				return;
-			}
-			const result = await options.app.dispatch(parsed.input);
-			sendJson(response, result.status, result.body);
-			return;
-		}
-
-		if (url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/")) {
-			if (request.method !== "GET") {
-				sendJson(response, 405, { error: "method not allowed" });
-				return;
-			}
-			if (!(await requireAdmin())) return;
-			if (url.pathname === "/api/jobs" && url.searchParams.get("dispatchKey") !== null) {
-				const dispatchKey = url.searchParams.get("dispatchKey");
-				if (!isValidDispatchKey(dispatchKey)) {
-					sendJson(response, 400, { error: "invalid dispatchKey" });
-					return;
-				}
-				const detail = await options.app.getJobByCommandKey(
-					dispatchIdempotencyKey(dispatchKey),
-				);
-				if (!detail) {
-					sendJson(response, 404, { error: "job not found" });
-					return;
-				}
-				sendJson(response, 200, detail);
-				return;
-			}
-			if (url.pathname === "/api/jobs") {
-				const repo = url.searchParams.get("repo");
-				if (!repo) {
-					sendJson(response, 400, { error: "repo query parameter is required" });
-					return;
-				}
-				const limit = parsePageLimit(url.searchParams.get("limit"));
-				const jobs = await options.app.listJobs(repo, limit);
-				sendJson(response, 200, { jobs });
-				return;
-			}
-			const jobId = url.pathname.slice("/api/jobs/".length);
-			const detail = await options.app.getJob(jobId);
-			if (!detail) {
-				sendJson(response, 404, { error: "job not found" });
-				return;
-			}
-			sendJson(response, 200, detail);
-			return;
-		}
-
-		if (url.pathname === "/api/github/webhooks") {
-			if (request.method !== "POST") {
-				sendJson(response, 405, { error: "method not allowed" });
-				return;
-			}
-			const rawBody = await readRawBody(request, MAX_JSON_BODY_BYTES);
-			if (!rawBody) {
-				sendJson(response, 413, { error: "payload too large" });
-				return;
-			}
-			const signature = headerValue(request, "x-hub-signature-256");
-			if (!verifyWebhookSignature(options.config.webhookSecret, rawBody, signature)) {
-				logger.warn("Rejected webhook with an invalid signature", {
-					delivery: headerValue(request, "x-github-delivery"),
-				});
-				sendJson(response, 401, { error: "invalid signature" });
-				return;
-			}
-			const event = headerValue(request, "x-github-event");
-			const deliveryId = headerValue(request, "x-github-delivery");
-			if (!event || !deliveryId) {
-				sendJson(response, 400, { error: "missing GitHub webhook headers" });
-				return;
-			}
-			let payload: unknown;
-			try {
-				payload = JSON.parse(rawBody.toString("utf8"));
-			} catch {
-				sendJson(response, 400, { error: "invalid JSON payload" });
-				return;
-			}
-			const result = await options.app.admit({ event, deliveryId, payload });
-			sendJson(response, result.status, result.body);
-			return;
-		}
-
-		sendJson(response, 404, { error: "not found" });
-	}
 
 	return new Promise((resolve, reject) => {
 		server.once("error", reject);

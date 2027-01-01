@@ -437,3 +437,34 @@ test("parsePageLimit clamps valid integers to 1..100 and falls back to 20", () =
 	assert.equal(parsePageLimit("100"), 100);
 	assert.equal(parsePageLimit("500"), 100);
 });
+
+test("preserves cache-control: no-store, enforces 405 on GET routes, and rejects oversized bodies", async () => {
+	const app = fakeApp();
+	const { running, baseUrl } = await startApp(app);
+	try {
+		const health = await fetch(`${baseUrl}/healthz`);
+		assert.equal(health.status, 200);
+		assert.equal(health.headers.get("cache-control"), "no-store");
+
+		for (const path of ["/healthz", "/", "/api/capabilities"]) {
+			const res = await fetch(`${baseUrl}${path}`, { method: "POST" });
+			assert.equal(res.status, 405);
+			assert.equal(res.headers.get("cache-control"), "no-store");
+			assert.deepEqual(await res.json(), { error: "method not allowed" });
+		}
+
+		const oversized = await fetch(`${baseUrl}/api/dispatch`, {
+			method: "POST",
+			headers: {
+				authorization: "Bearer admin-token",
+				"content-type": "application/json",
+			},
+			body: "x".repeat(10 * 1024 * 1024 + 1),
+		});
+		assert.equal(oversized.status, 413);
+		assert.equal(oversized.headers.get("cache-control"), "no-store");
+		assert.deepEqual(await oversized.json(), { error: "payload too large" });
+	} finally {
+		await running.close();
+	}
+});
