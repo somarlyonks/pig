@@ -138,6 +138,13 @@ test("SecretMasker preserves leftmost-longest semantics across overlapping, pref
 		"xxκλμν-secret-42yyκλμν-κλμν-secret-42zz",
 		`xx${SECRET_MASK}yyκλμν-${SECRET_MASK}zz`,
 	);
+
+	// Depth-1 ASCII prefix failing directly onto the starting char of another secret across chunk boundaries.
+	const depth1Fallback = new SecretMasker(["a1234567", "a9999999", "b9876543", "κλμν-secret-42"]);
+	streamAllSplits(depth1Fallback, "ab9876543", `a${SECRET_MASK}`);
+	streamAllSplits(depth1Fallback, "xxab9876543yy", `xxa${SECRET_MASK}yy`);
+	streamAllSplits(depth1Fallback, "aabb9876543aa1234567", `aab${SECRET_MASK}a${SECRET_MASK}`);
+	streamAllSplits(depth1Fallback, "xxaκλμν-secret-42yy", `xxa${SECRET_MASK}yy`);
 });
 
 function buildSynthetic4096BitPem(): string {
@@ -278,6 +285,50 @@ test("SecretMasker streaming stays O(chunk.length) with a 4096-bit PEM key and 1
 	assert.ok(
 		largeMs < Math.max(smallMs * 5, 100),
 		`expected O(chunk.length) streaming scaling, got small=${smallMs.toFixed(2)}ms vs large=${largeMs.toFixed(2)}ms`,
+	);
+});
+
+test("SecretMasker streaming scales across 50 secrets with diverse ASCII starting characters", () => {
+	const prefixes = "abcdefghijklmnopqrstuvwxyz";
+	const singleMasker = new SecretMasker(["~Z9_secret_000_tokenValueXYZ"]);
+	const diverseSecrets: string[] = [];
+	for (let i = 0; i < 50; i += 1) {
+		const prefix = prefixes[i % prefixes.length]!;
+		diverseSecrets.push(`${prefix}Z9_secret_${String(i).padStart(3, "0")}_tokenValueXYZ`);
+	}
+	const diverseMasker = new SecretMasker(diverseSecrets);
+
+	const line =
+		"2026-12-27T01:40:00Z [build] Compiling module src/durable/tools.ts -> dist/durable/tools.js (ok)\n";
+	const chunk = line.repeat(Math.ceil(4096 / line.length)).slice(0, 4096);
+	const chunkCount = 1000;
+
+	const measureMedianMs = (masker: SecretMasker): number => {
+		const warmup = masker.stream();
+		for (let i = 0; i < 100; i += 1) warmup.write(chunk);
+		warmup.flush();
+
+		const runs: number[] = [];
+		for (let r = 0; r < 3; r += 1) {
+			const stream = masker.stream();
+			const start = performance.now();
+			let total = 0;
+			for (let i = 0; i < chunkCount; i += 1) {
+				total += stream.write(chunk).length;
+			}
+			total += stream.flush().length;
+			runs.push(performance.now() - start);
+			assert.equal(total, chunk.length * chunkCount);
+		}
+		runs.sort((a, b) => a - b);
+		return runs[1]!;
+	};
+
+	const singleMs = measureMedianMs(singleMasker);
+	const diverseMs = measureMedianMs(diverseMasker);
+	assert.ok(
+		diverseMs < Math.max(singleMs * 3, 100),
+		`expected O(1) depth-1 ASCII transitions, got single=${singleMs.toFixed(2)}ms vs diverse=${diverseMs.toFixed(2)}ms`,
 	);
 });
 

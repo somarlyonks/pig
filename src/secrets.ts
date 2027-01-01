@@ -27,35 +27,38 @@ interface ScanCursor {
 
 /**
  * Single-pass Aho-Corasick prefix automaton with leftmost-longest match
- * semantics. Uses an ASCII jump table at the root and inline single-child
- * transitions so normal non-matching throughput is O(text.length) with no
- * per-position slicing or RegExp alternation overhead.
+ * semantics. Uses a flat ASCII jump table across root and depth-1 states plus
+ * inline single-child transitions so normal non-matching throughput is
+ * O(text.length) with no per-position slicing or RegExp alternation overhead.
  */
 class AhoCorasickAutomaton {
 	private readonly depth: Int32Array;
 	private readonly fail: Int32Array;
 	private readonly matchLen: Int32Array;
-	private readonly rootAscii: Int32Array;
 	private readonly singleChar: Int32Array;
 	private readonly singleNext: Int32Array;
 	private readonly edges: Array<Map<number, number> | null>;
+	private readonly hotAscii: Int32Array;
+	private readonly numHotStates: number;
 
 	private constructor(
 		depth: Int32Array,
 		fail: Int32Array,
 		matchLen: Int32Array,
-		rootAscii: Int32Array,
 		singleChar: Int32Array,
 		singleNext: Int32Array,
 		edges: Array<Map<number, number> | null>,
+		hotAscii: Int32Array,
+		numHotStates: number,
 	) {
 		this.depth = depth;
 		this.fail = fail;
 		this.matchLen = matchLen;
-		this.rootAscii = rootAscii;
 		this.singleChar = singleChar;
 		this.singleNext = singleNext;
 		this.edges = edges;
+		this.hotAscii = hotAscii;
+		this.numHotStates = numHotStates;
 	}
 
 	static build(secrets: Iterable<string>): AhoCorasickAutomaton | null {
@@ -102,6 +105,14 @@ class AhoCorasickAutomaton {
 			}
 			return next;
 		};
+
+		// Allocate all ASCII depth-1 states contiguously right after root (0) so
+		// hotAscii can serve both depth-0 and depth-1 transitions in one lookup.
+		for (const secret of list) {
+			const first = secret.charCodeAt(0);
+			if (first < 128) getOrCreateChild(0, first);
+		}
+		const depth1AsciiEnd = depth.length;
 
 		for (const secret of list) {
 			let state = 0;
@@ -168,14 +179,37 @@ class AhoCorasickAutomaton {
 			}
 		}
 
+		// Only states with matchLen === 0 may participate in the hotAscii fast loop.
+		let numHotStates = 1;
+		while (numHotStates < depth1AsciiEnd && matchLen[numHotStates] === 0) {
+			numHotStates += 1;
+		}
+		const hotAscii = new Int32Array(numHotStates * 128);
+		hotAscii.set(rootAscii, 0);
+		for (let s = 1; s < numHotStates; s += 1) {
+			const base = s << 7;
+			// Every depth-1 state has fail[s] === 0, so any non-matching ASCII char
+			// transitions directly to rootAscii[ch].
+			hotAscii.set(rootAscii, base);
+			const map = edges[s]!;
+			if (map !== null) {
+				for (const [ch, next] of map) {
+					if (ch < 128) hotAscii[base | ch] = next;
+				}
+			} else if (singleChar[s] !== -1 && singleChar[s]! < 128) {
+				hotAscii[base | singleChar[s]!] = singleNext[s]!;
+			}
+		}
+
 		return new AhoCorasickAutomaton(
 			Int32Array.from(depth),
 			fail,
 			Int32Array.from(matchLen),
-			rootAscii,
 			Int32Array.from(singleChar),
 			Int32Array.from(singleNext),
 			edges,
+			hotAscii,
+			numHotStates,
 		);
 	}
 
@@ -186,7 +220,7 @@ class AhoCorasickAutomaton {
 			if (next !== undefined) return next;
 			state = this.fail[state]!;
 		}
-		if (ch < 128) return this.rootAscii[ch]!;
+		if (ch < 128) return this.hotAscii[ch]!;
 		if (this.singleChar[0] === ch) return this.singleNext[0]!;
 		return this.edges[0]?.get(ch) ?? 0;
 	}
@@ -198,7 +232,8 @@ class AhoCorasickAutomaton {
 	 */
 	scan(text: string, startIndex: number, cursor: ScanCursor | null): string {
 		const len = text.length;
-		const rootAscii = this.rootAscii;
+		const hotAscii = this.hotAscii;
+		const numHotStates = this.numHotStates;
 		const singleChar = this.singleChar;
 		const singleNext = this.singleNext;
 		const edges = this.edges;
@@ -212,23 +247,44 @@ class AhoCorasickAutomaton {
 		let bestEnd = cursor === null ? -1 : cursor.bestEnd;
 		let i = startIndex;
 
-		const emitBestMatch = (): string[] => {
-			const out = parts ?? [];
-			if (bestStart > emitPos) out.push(text.slice(emitPos, bestStart));
-			out.push(SECRET_MASK);
-			emitPos = bestEnd;
-			i = bestEnd;
-			state = 0;
-			bestStart = -1;
-			bestEnd = -1;
-			return out;
-		};
-
 		while (true) {
 			while (i < len) {
+				if (bestStart === -1 && state < numHotStates) {
+					while (i < len) {
+						const ch = text.charCodeAt(i);
+						if (ch >= 128) break;
+						const next = hotAscii[(state << 7) | ch]!;
+						if (next >= numHotStates) {
+							state = next;
+							i += 1;
+							break;
+						}
+						state = next;
+						i += 1;
+					}
+					if (state >= numHotStates) {
+						const mLen = matchLen[state]!;
+						if (mLen > 0) {
+							bestStart = i - mLen;
+							bestEnd = i;
+							if (singleChar[state] === -1 && edges[state] === null) {
+								if (parts === null) parts = [];
+								if (bestStart > emitPos) parts.push(text.slice(emitPos, bestStart));
+								parts.push(SECRET_MASK);
+								emitPos = bestEnd;
+								state = 0;
+								bestStart = -1;
+								bestEnd = -1;
+							}
+						}
+						continue;
+					}
+					if (i >= len) break;
+				}
+
 				const ch = text.charCodeAt(i);
-				if (state === 0 && ch < 128) {
-					state = rootAscii[ch]!;
+				if (state < numHotStates && ch < 128) {
+					state = hotAscii[(state << 7) | ch]!;
 				} else if (singleChar[state] === ch) {
 					state = singleNext[state]!;
 				} else {
@@ -250,7 +306,14 @@ class AhoCorasickAutomaton {
 					(pos - depth[state]! > bestStart ||
 						(singleChar[state] === -1 && edges[state] === null))
 				) {
-					parts = emitBestMatch();
+					if (parts === null) parts = [];
+					if (bestStart > emitPos) parts.push(text.slice(emitPos, bestStart));
+					parts.push(SECRET_MASK);
+					emitPos = bestEnd;
+					i = bestEnd;
+					state = 0;
+					bestStart = -1;
+					bestEnd = -1;
 					continue;
 				}
 
@@ -283,7 +346,14 @@ class AhoCorasickAutomaton {
 			}
 
 			if (bestStart === -1) break;
-			parts = emitBestMatch();
+			if (parts === null) parts = [];
+			if (bestStart > emitPos) parts.push(text.slice(emitPos, bestStart));
+			parts.push(SECRET_MASK);
+			emitPos = bestEnd;
+			i = bestEnd;
+			state = 0;
+			bestStart = -1;
+			bestEnd = -1;
 			if (i >= len) break;
 		}
 
