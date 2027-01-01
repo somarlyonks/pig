@@ -147,25 +147,15 @@ async function backfillJobsForRepo(
 	);
 }
 
-export async function listJobsForRepo(
+type IndexRepair = {
+	taskId: TaskId;
+	patch: RepoJobIndexPatch;
+};
+
+async function loadLiveTaskRecords(
 	harness: Harness,
 	taskName: string,
-	repo: string,
-	limit: number,
-): Promise<JobSummary[]> {
-	if (limit <= 0) return [];
-	const key = repoKey(repo);
-	const index = await harness.snapshot(RepoJobIndexDoc, key, BACKGROUND_CONTEXT);
-	if (!index || !index.initialized) {
-		const entries = await backfillJobsForRepo(harness, taskName, key);
-		return entries.slice(0, limit).map(jobIndexEntryToSummary);
-	}
-	const slice = index.entries.slice(0, limit);
-	const hasLiveEntries = slice.some((entry) => !isTerminalJobStatus(entry.status));
-	if (!hasLiveEntries && index.entries.length >= limit) {
-		return slice.map(jobIndexEntryToSummary);
-	}
-
+): Promise<Map<string, TaskRecord<unknown, unknown, unknown>>> {
 	const inspection = await harness.inspect(BACKGROUND_CONTEXT);
 	const liveRecords = new Map<string, TaskRecord<unknown, unknown, unknown>>();
 	for (const item of inspection.tasks) {
@@ -173,15 +163,17 @@ export async function listJobsForRepo(
 			liveRecords.set(String(item.record.id), item.record);
 		}
 	}
+	return liveRecords;
+}
 
-	const repairs: Array<{
-		taskId: TaskId;
-		patch: RepoJobIndexPatch;
-	}> = [];
-	const seenIds = new Set(index.entries.map((entry) => entry.id));
-	const oldestSliceId =
-		slice.length >= limit && slice.length > 0 ? Number(slice[slice.length - 1]!.id) : null;
+async function reconcileIndexedEntries(
+	harness: Harness,
+	taskName: string,
+	slice: readonly RepoJobIndexEntry[],
+	liveRecords: ReadonlyMap<string, TaskRecord<unknown, unknown, unknown>>,
+): Promise<{ jobs: JobSummary[]; repairs: IndexRepair[] }> {
 	const jobs: JobSummary[] = [];
+	const repairs: IndexRepair[] = [];
 	for (const entry of slice) {
 		if (isTerminalJobStatus(entry.status)) {
 			jobs.push(jobIndexEntryToSummary(entry));
@@ -212,32 +204,86 @@ export async function listJobsForRepo(
 			});
 		}
 	}
+	return { jobs, repairs };
+}
 
-	let addedUnindexedLive = false;
+async function mergeUnindexedLiveJobs(
+	harness: Harness,
+	key: string,
+	liveRecords: ReadonlyMap<string, TaskRecord<unknown, unknown, unknown>>,
+	seenIds: ReadonlySet<string>,
+	oldestSliceId: number | null,
+	limit: number,
+	jobs: JobSummary[],
+): Promise<JobSummary[]> {
+	const unindexed: JobSummary[] = [];
 	for (const [id, record] of liveRecords) {
 		if (seenIds.has(id)) continue;
 		if (oldestSliceId !== null && Number(id) < oldestSliceId) continue;
 		const input = taskInput(record);
 		if (!repoMatches(input.repo, key)) continue;
 		const doc = await readJobDoc(harness, record.id, BACKGROUND_CONTEXT);
-		jobs.push(toSummary(record, doc));
-		addedUnindexedLive = true;
+		unindexed.push(toSummary(record, doc));
 	}
-	if (addedUnindexedLive) {
-		jobs.sort((a, b) => Number(b.id) - Number(a.id));
-		if (jobs.length > limit) {
-			jobs.length = limit;
+	if (unindexed.length === 0) return jobs;
+	return [...jobs, ...unindexed]
+		.sort((a, b) => Number(b.id) - Number(a.id))
+		.slice(0, limit);
+}
+
+async function commitIndexRepairs(
+	harness: Harness,
+	key: string,
+	repairs: readonly IndexRepair[],
+): Promise<void> {
+	if (repairs.length === 0) return;
+	await harness.commit(async (tx) => {
+		for (const repair of repairs) {
+			await patchRepoJobIndex(tx, key, repair.taskId, repair.patch);
 		}
+		return undefined;
+	}, BACKGROUND_CONTEXT);
+}
+
+export async function listJobsForRepo(
+	harness: Harness,
+	taskName: string,
+	repo: string,
+	limit: number,
+): Promise<JobSummary[]> {
+	if (limit <= 0) return [];
+	const key = repoKey(repo);
+	const index = await harness.snapshot(RepoJobIndexDoc, key, BACKGROUND_CONTEXT);
+	if (!index || !index.initialized) {
+		const entries = await backfillJobsForRepo(harness, taskName, key);
+		return entries.slice(0, limit).map(jobIndexEntryToSummary);
+	}
+	const slice = index.entries.slice(0, limit);
+	const hasLiveEntries = slice.some((entry) => !isTerminalJobStatus(entry.status));
+	if (!hasLiveEntries && index.entries.length >= limit) {
+		return slice.map(jobIndexEntryToSummary);
 	}
 
-	if (repairs.length > 0) {
-		await harness.commit(async (tx) => {
-			for (const repair of repairs) {
-				await patchRepoJobIndex(tx, key, repair.taskId, repair.patch);
-			}
-			return undefined;
-		}, BACKGROUND_CONTEXT);
-	}
+	const liveRecords = await loadLiveTaskRecords(harness, taskName);
+	const { jobs: reconciled, repairs } = await reconcileIndexedEntries(
+		harness,
+		taskName,
+		slice,
+		liveRecords,
+	);
+	const seenIds = new Set(index.entries.map((entry) => entry.id));
+	const oldestSliceId =
+		slice.length >= limit && slice.length > 0 ? Number(slice[slice.length - 1]!.id) : null;
+	const jobs = await mergeUnindexedLiveJobs(
+		harness,
+		key,
+		liveRecords,
+		seenIds,
+		oldestSliceId,
+		limit,
+		reconciled,
+	);
+	await commitIndexRepairs(harness, key, repairs);
 	return jobs;
 }
 
@@ -316,16 +362,20 @@ async function matchesCancelScope(
 	return false;
 }
 
-export async function cancelJobsForRepo(
+type AbortTarget = {
+	id: TaskId;
+	wasRunning: boolean;
+};
+
+async function selectCancelTargets(
 	harness: Harness,
 	taskName: string,
-	repo: string,
+	key: string,
 	exceptTaskId: TaskId,
-	scope?: CancelScope,
-): Promise<{ cancelled: number; running: number }> {
+	scope: CancelScope | undefined,
+): Promise<AbortTarget[]> {
 	const inspection = await harness.inspect(BACKGROUND_CONTEXT);
-	const key = repoKey(repo);
-	const targets: Array<{ id: TaskId; wasRunning: boolean }> = [];
+	const targets: AbortTarget[] = [];
 	for (const item of inspection.tasks) {
 		const record = item.record;
 		if (record.kind !== taskName) continue;
@@ -342,13 +392,13 @@ export async function cancelJobsForRepo(
 			wasRunning: record.state.status === "running",
 		});
 	}
-	if (targets.length === 0) {
-		return { cancelled: 0, running: 0 };
-	}
+	return targets;
+}
 
-	const results = await Promise.allSettled(
-		targets.map((target) => harness.abortTask(target.id, BACKGROUND_CONTEXT)),
-	);
+function tallyAbortResults(
+	targets: readonly AbortTarget[],
+	results: readonly PromiseSettledResult<unknown>[],
+): { cancelled: number; running: number } {
 	let firstError: unknown;
 	let hasError = false;
 	let cancelled = 0;
@@ -373,6 +423,24 @@ export async function cancelJobsForRepo(
 		throw firstError;
 	}
 	return { cancelled, running };
+}
+
+export async function cancelJobsForRepo(
+	harness: Harness,
+	taskName: string,
+	repo: string,
+	exceptTaskId: TaskId,
+	scope?: CancelScope,
+): Promise<{ cancelled: number; running: number }> {
+	const targets = await selectCancelTargets(harness, taskName, repoKey(repo), exceptTaskId, scope);
+	if (targets.length === 0) {
+		return { cancelled: 0, running: 0 };
+	}
+
+	const results = await Promise.allSettled(
+		targets.map((target) => harness.abortTask(target.id, BACKGROUND_CONTEXT)),
+	);
+	return tallyAbortResults(targets, results);
 }
 
 export async function countActiveJobs(harness: Harness, taskName: string): Promise<number> {

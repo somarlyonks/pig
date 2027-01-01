@@ -1405,3 +1405,44 @@ test("cancelJobsForRepo scopes cancellation to the requested issue or PR includi
 		await harness.close(BACKGROUND_CONTEXT);
 	}
 });
+
+test("cancelJobsForRepo rethrows falsy abort rejection reasons after all aborts settle", async () => {
+	const releaseSecond = deferred();
+	let secondSettled = false;
+	const fakeHarness = {
+		inspect: async () => ({
+			tasks: [
+				{
+					record: {
+						id: 1 as TaskId,
+						kind: "probe.job",
+						input: makeJobInput("acme/app", "falsy-1"),
+						state: { status: "pending" },
+					},
+				},
+				{
+					record: {
+						id: 2 as TaskId,
+						kind: "probe.job",
+						input: makeJobInput("acme/app", "falsy-2"),
+						state: { status: "running" },
+					},
+				},
+			],
+		}),
+		abortTask: async (id: TaskId) => {
+			if (id === (1 as TaskId)) {
+				throw "";
+			}
+			await releaseSecond.promise;
+			secondSettled = true;
+			return "marked" as const;
+		},
+	} as unknown as Harness;
+
+	const cancelPromise = cancelJobsForRepo(fakeHarness, "probe.job", "acme/app", 0 as TaskId);
+	releaseSecond.resolve();
+	await assert.rejects(cancelPromise, (error) => error === "");
+	assert.equal(secondSettled, true);
+});
+
