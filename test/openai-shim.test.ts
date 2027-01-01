@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -20,6 +21,7 @@ import OpenAI, {
 	APIUserAbortError,
 	OpenAIError,
 } from "../src/cloudflare/openai-shim.ts";
+import { parseSseEvent } from "../src/cloudflare/openai-shim/sse.ts";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -962,3 +964,138 @@ test(
 		}
 	},
 );
+
+test("parseSseEvent handles empty data, normal chunks, [DONE], malformed JSON, and inline SSE errors", () => {
+	assert.deepEqual(parseSseEvent({ event: null, data: "", raw: [] }), { kind: "skip" });
+	assert.deepEqual(parseSseEvent({ event: null, data: " [DONE] ", raw: [] }), { kind: "done" });
+	assert.deepEqual(
+		parseSseEvent({ event: null, data: '{"id":"c1","choices":[]}', raw: [] }),
+		{ kind: "chunk", data: { id: "c1", choices: [] } },
+	);
+
+	assert.throws(
+		() => parseSseEvent({ event: null, data: "{not valid json", raw: [] }),
+		(error: unknown) =>
+			error instanceof SyntaxError &&
+			/malformed server-sent event JSON/.test(error.message) &&
+			error.cause instanceof SyntaxError,
+	);
+
+	const headers = new Headers({ "x-request-id": "req-sse-err" });
+	assert.throws(
+		() =>
+			parseSseEvent(
+				{
+					event: "error",
+					data: JSON.stringify({ error: { message: "overloaded", type: "server_error" } }),
+					raw: [],
+				},
+				headers,
+			),
+		(error: unknown) =>
+			error instanceof APIError &&
+			error.status === undefined &&
+			error.requestID === "req-sse-err" &&
+			error.type === "server_error" &&
+			/overloaded/.test(error.message),
+	);
+
+	assert.throws(
+		() =>
+			parseSseEvent(
+				{ event: "error", data: JSON.stringify({ message: "flat error" }), raw: [] },
+				headers,
+			),
+		(error: unknown) =>
+			error instanceof APIError &&
+			error.status === undefined &&
+			/flat error/.test(error.message),
+	);
+
+	assert.throws(
+		() =>
+			parseSseEvent(
+				{
+					event: null,
+					data: JSON.stringify({ error: { message: "inline failure", code: "err_inline" } }),
+					raw: [],
+				},
+				headers,
+			),
+		(error: unknown) =>
+			error instanceof APIError &&
+			error.code === "err_inline" &&
+			/inline failure/.test(error.message),
+	);
+});
+
+test("creating a streaming response without iterating it does not leak abort listeners", async () => {
+	const controller = new AbortController();
+	let addListenerCalls = 0;
+	const originalAddEventListener = controller.signal.addEventListener.bind(controller.signal);
+	controller.signal.addEventListener = ((...args: Parameters<AbortSignal["addEventListener"]>) => {
+		addListenerCalls++;
+		return originalAddEventListener(...args);
+	}) as AbortSignal["addEventListener"];
+
+	let seenFetchSignal: AbortSignal | undefined;
+	const client = new OpenAI({
+		apiKey: "sk-uniterated",
+		baseURL: "http://127.0.0.1:1/v1",
+		fetch: async (_input, init) => {
+			seenFetchSignal = init?.signal ?? undefined;
+			return new Response(
+				new ReadableStream({
+					start(streamController) {
+						streamController.enqueue(
+							new TextEncoder().encode(`data: ${JSON.stringify({ id: "unused" })}\n\ndata: [DONE]\n\n`),
+						);
+						streamController.close();
+					},
+				}),
+				{ status: 200, headers: { "content-type": "text/event-stream" } },
+			);
+		},
+	});
+
+	const { response } = await client.chat.completions
+		.create({ model: "m", messages: [], stream: true }, { signal: controller.signal })
+		.withResponse();
+
+	assert.equal(response.status, 200);
+	assert.equal(addListenerCalls, 0);
+	assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+	assert.ok(seenFetchSignal);
+	assert.equal(seenFetchSignal.aborted, false);
+
+	controller.abort(new Error("caller cancelled"));
+	assert.equal(seenFetchSignal.aborted, true);
+});
+
+test("header timeout does not fire after headers arrive during slow SSE streaming", async () => {
+	const server = await startServer((req, res) => {
+		req.resume();
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		res.write(`data: ${JSON.stringify({ id: "chunk-1" })}\n\n`);
+		setTimeout(() => {
+			res.write(`data: ${JSON.stringify({ id: "chunk-2" })}\n\n`);
+			res.end("data: [DONE]\n\n");
+		}, 90);
+	});
+
+	try {
+		const client = new OpenAI({ apiKey: "sk-slow-sse", baseURL: server.baseUrl });
+		const { data, response } = await client.chat.completions
+			.create({ model: "m", messages: [], stream: true }, { timeout: 35 })
+			.withResponse();
+
+		assert.equal(response.status, 200);
+		const chunks: unknown[] = [];
+		for await (const chunk of data as AsyncIterable<unknown>) {
+			chunks.push(chunk);
+		}
+		assert.deepEqual(chunks, [{ id: "chunk-1" }, { id: "chunk-2" }]);
+	} finally {
+		await server.close();
+	}
+});
