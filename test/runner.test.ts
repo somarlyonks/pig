@@ -7,6 +7,13 @@ import { MemoryStorage } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { createLogger } from "../src/logger.ts";
+import { createMockWebSocketFactory, waitFor } from "./support/mock-runner-socket.ts";
+
+const stubBriefRuntime = {
+	runBrief: async () => ({ status: "completed", result: null, error: null }) as never,
+	cancelBrief: async () => ({ cancelled: false }),
+	close: async () => {},
+};
 
 test("retries reporting a finished call without running it again", async () => {
 	const { reportCompletion } = await import("../src/runner/session.ts");
@@ -30,7 +37,6 @@ test("retries reporting a finished call without running it again", async () => {
 test("outbound WebSocket runner executes pushed brief calls, reports completion, and reconnects on pong timeout", async () => {
 	const { runRunnerSession, runnerWebSocketUrl } = await import("../src/runner/session.ts");
 	const { RunnerBriefRuntime } = await import("../src/runner/brief-runtime.ts");
-	type RunnerSocket = import("../src/runner/session.ts").RunnerSocket;
 	assert.equal(
 		runnerWebSocketUrl("https://pig.example.com", "acme/app"),
 		"wss://pig.example.com/api/runner/connect?repo=acme%2Fapp",
@@ -51,13 +57,7 @@ test("outbound WebSocket runner executes pushed brief calls, reports completion,
 		models,
 	});
 
-	const sockets: Array<{
-		url: string;
-		headers: Record<string, string>;
-		sent: string[];
-		closed: boolean;
-		emit(type: string, event?: unknown): void;
-	}> = [];
+	const { sockets, connectWebSocket } = createMockWebSocketFactory();
 	const completions: Array<{
 		url: string;
 		repo: string;
@@ -77,34 +77,7 @@ test("outbound WebSocket runner executes pushed brief calls, reports completion,
 		pingIntervalMs: 30,
 		pongTimeoutMs: 40,
 		briefRuntime,
-		connectWebSocket: (url, headers) => {
-			const listeners = new Map<string, ((event: never) => void)[]>();
-			const mock = {
-				url,
-				headers,
-				sent: [] as string[],
-				closed: false,
-				readyState: 1,
-				send: (data: string) => {
-					mock.sent.push(data);
-				},
-				close: (code?: number, reason?: string) => {
-					mock.closed = true;
-					for (const listener of listeners.get("close") ?? []) {
-						listener({ code, reason } as never);
-					}
-				},
-				addEventListener: (type: string, listener: (event: never) => void) => {
-					listeners.set(type, [...(listeners.get(type) ?? []), listener]);
-				},
-				emit: (type: string, event?: unknown) => {
-					for (const listener of listeners.get(type) ?? []) listener(event as never);
-				},
-			};
-			sockets.push(mock);
-			queueMicrotask(() => mock.emit("open"));
-			return mock as unknown as RunnerSocket;
-		},
+		connectWebSocket,
 		fetch: async (input, init) => {
 			const body = JSON.parse(String(init?.body ?? "{}")) as {
 				repo: string;
@@ -118,15 +91,7 @@ test("outbound WebSocket runner executes pushed brief calls, reports completion,
 	});
 
 	try {
-		const wait = async (pred: () => boolean) => {
-			const deadline = Date.now() + 3_000;
-			while (!pred()) {
-				if (Date.now() > deadline) throw new Error("timed out waiting for runner WS condition");
-				await new Promise((r) => setTimeout(r, 10));
-			}
-		};
-
-		await wait(() => sockets.length === 1);
+		await waitFor(() => sockets.length === 1, "timed out waiting for runner WS condition");
 		assert.equal(sockets[0]?.url, "wss://pig.example.com/api/runner/connect?repo=acme%2Fapp");
 		assert.equal(sockets[0]?.headers.authorization, "Bearer ws-secret");
 
@@ -142,7 +107,7 @@ test("outbound WebSocket runner executes pushed brief calls, reports completion,
 				},
 			}),
 		});
-		await wait(() => completions.length === 1);
+		await waitFor(() => completions.length === 1, "timed out waiting for runner WS condition");
 		assert.equal(
 			completions[0]?.url,
 			"https://pig.example.com/api/runner/complete?repo=acme%2Fapp",
@@ -157,11 +122,11 @@ test("outbound WebSocket runner executes pushed brief calls, reports completion,
 				call: { id: "c-2", operation: "create-workspace", workspaceId: null, args: {} },
 			}),
 		});
-		await wait(() => completions.length === 2);
+		await waitFor(() => completions.length === 2, "timed out waiting for runner WS condition");
 		assert.match(completions[1]?.error ?? "", /Unsupported runner operation/);
 
 		// Without a "pong" response to the heartbeat "ping", the runner closes and reconnects.
-		await wait(() => sockets.length >= 2);
+		await waitFor(() => sockets.length >= 2, "timed out waiting for runner WS condition");
 		assert.ok(sockets[0]?.sent.includes("ping"));
 		assert.equal(sockets[0]?.closed, true);
 	} finally {
@@ -174,8 +139,7 @@ test("outbound WebSocket runner executes pushed brief calls, reports completion,
 
 test("serves the repository list the Worker hands out, attaching and detaching as it changes", async () => {
 	const { runRunnerSession } = await import("../src/runner/session.ts");
-	type RunnerSocket = import("../src/runner/session.ts").RunnerSocket;
-	const sockets: Array<{ url: string; closed: boolean; emit(type: string): void }> = [];
+	const { sockets, connectWebSocket } = createMockWebSocketFactory();
 	const lists: string[][] = [["acme/app"], ["acme/app", "acme/other"], ["acme/other"]];
 	let reads = 0;
 	const stop = new AbortController();
@@ -186,53 +150,18 @@ test("serves the repository list the Worker hands out, attaching and detaching a
 		workspaceRoot: join(tmpdir(), "pig-runner-repos"),
 		logger: createLogger("error"),
 		signal: stop.signal,
-		briefRuntime: {
-			runBrief: async () => ({ status: "completed", result: null, error: null }) as never,
-			cancelBrief: async () => ({ cancelled: false }),
-			close: async () => {},
-		},
+		briefRuntime: stubBriefRuntime,
 		listRepos: async () => {
 			const list = lists[Math.min(reads, lists.length - 1)] ?? [];
 			reads += 1;
 			return { repos: list, complete: true };
 		},
 		reposRefreshMs: 1,
-		connectWebSocket: (url) => {
-			const listeners = new Map<string, ((event: never) => void)[]>();
-			const mock = {
-				url,
-				closed: false,
-				readyState: 1,
-				send: () => {},
-				close: () => {
-					mock.closed = true;
-					for (const listener of listeners.get("close") ?? []) {
-						listener({ code: 1000, reason: "shutdown" } as never);
-					}
-				},
-				addEventListener: (type: string, listener: (event: never) => void) => {
-					listeners.set(type, [...(listeners.get(type) ?? []), listener]);
-				},
-				emit: (type: string) => {
-					for (const listener of listeners.get(type) ?? []) listener({} as never);
-				},
-			};
-			sockets.push(mock);
-			queueMicrotask(() => mock.emit("open"));
-			return mock as unknown as RunnerSocket;
-		},
+		connectWebSocket,
 		fetch: async () => Response.json({ ok: true }),
 	});
 
-	const waitFor = async (predicate: () => boolean): Promise<void> => {
-		const deadline = Date.now() + 3_000;
-		while (!predicate()) {
-			if (Date.now() > deadline) throw new Error("timed out waiting for the served list");
-			await new Promise((resolve) => setTimeout(resolve, 5));
-		}
-	};
-
-	await waitFor(() => sockets.length === 2 && sockets[0]?.closed === true);
+	await waitFor(() => sockets.length === 2 && sockets[0]?.closed === true, "timed out waiting for the served list");
 	assert.deepEqual(
 		sockets.map((socket) => new URL(socket.url).searchParams.get("repo")),
 		["acme/app", "acme/other"],
@@ -250,8 +179,7 @@ test("serves the repository list the Worker hands out, attaching and detaching a
 
 test("keeps serving the last known list when a refresh fails, and re-attaches a repository that returns", async () => {
 	const { runRunnerSession } = await import("../src/runner/session.ts");
-	type RunnerSocket = import("../src/runner/session.ts").RunnerSocket;
-	const sockets: Array<{ url: string; closed: boolean; emit(type: string): void }> = [];
+	const { sockets, connectWebSocket } = createMockWebSocketFactory();
 	const gate: { respond: ((value: string[] | Error) => void) | null } = { respond: null };
 	let asked = 0;
 	const stop = new AbortController();
@@ -261,11 +189,7 @@ test("keeps serving the last known list when a refresh fails, and re-attaches a 
 		workspaceRoot: join(tmpdir(), "pig-runner-refresh-"),
 		logger: createLogger("error"),
 		signal: stop.signal,
-		briefRuntime: {
-			runBrief: async () => ({ status: "completed", result: null, error: null }) as never,
-			cancelBrief: async () => ({ cancelled: false }),
-			close: async () => {},
-		},
+		briefRuntime: stubBriefRuntime,
 		listRepos: () =>
 			new Promise<{ repos: string[]; complete: boolean }>((resolve, reject) => {
 				asked += 1;
@@ -276,46 +200,16 @@ test("keeps serving the last known list when a refresh fails, and re-attaches a 
 			}),
 		reposRefreshMs: 1,
 		emptyListRetryMs: 1,
-		connectWebSocket: (url) => {
-			const listeners = new Map<string, ((event: never) => void)[]>();
-			const mock = {
-				url,
-				closed: false,
-				readyState: 1,
-				send: () => {},
-				close: () => {
-					mock.closed = true;
-					for (const listener of listeners.get("close") ?? []) {
-						listener({ code: 1000, reason: "shutdown" } as never);
-					}
-				},
-				addEventListener: (type: string, listener: (event: never) => void) => {
-					listeners.set(type, [...(listeners.get(type) ?? []), listener]);
-				},
-				emit: (type: string) => {
-					for (const listener of listeners.get(type) ?? []) listener({} as never);
-				},
-			};
-			sockets.push(mock);
-			queueMicrotask(() => mock.emit("open"));
-			return mock as unknown as RunnerSocket;
-		},
+		connectWebSocket,
 		fetch: async () => Response.json({ ok: true }),
 	});
 
-	const waitFor = async (predicate: () => boolean): Promise<void> => {
-		const deadline = Date.now() + 3_000;
-		while (!predicate()) {
-			if (Date.now() > deadline) throw new Error("timed out waiting for the refresh");
-			await new Promise((resolve) => setTimeout(resolve, 5));
-		}
-	};
 	const nextRead = async (value: string[] | Error): Promise<void> => {
-		await waitFor(() => gate.respond !== null);
+		await waitFor(() => gate.respond !== null, "timed out waiting for the refresh");
 		const respond = gate.respond;
 		gate.respond = null;
 		respond?.(value);
-		await waitFor(() => gate.respond !== null || stop.signal.aborted);
+		await waitFor(() => gate.respond !== null || stop.signal.aborted, "timed out waiting for the refresh");
 	};
 
 	try {
@@ -336,20 +230,17 @@ test("keeps serving the last known list when a refresh fails, and re-attaches a 
 		await waitFor(() => sockets.length === 2);
 		assert.equal(sockets[1]?.closed, false);
 	} finally {
-		// Release whatever read is parked, then stop.
 		const parked = gate.respond;
 		gate.respond = null;
 		parked?.([]);
 		stop.abort();
-		// Bounded: a socket the session lost track of would otherwise hang the suite.
 		await Promise.race([session, new Promise((resolve) => setTimeout(resolve, 2_000))]);
 	}
 });
 
 test("a brief already in flight still reports when its repository drops out of the list", async () => {
 	const { runRunnerSession } = await import("../src/runner/session.ts");
-	type RunnerSocket = import("../src/runner/session.ts").RunnerSocket;
-	const sockets: Array<{ closed: boolean; emit(type: string, event?: unknown): void }> = [];
+	const { sockets, connectWebSocket } = createMockWebSocketFactory();
 	const gate: { respond: ((value: string[] | Error) => void) | null } = { respond: null };
 	const completions: Array<{ callId: string; error: string | null }> = [];
 	const brief: { release: (() => void) | null } = { release: null };
@@ -361,7 +252,6 @@ test("a brief already in flight still reports when its repository drops out of t
 		logger: createLogger("error"),
 		signal: stop.signal,
 		briefRuntime: {
-			// A brief that only finishes once the test says so.
 			runBrief: () =>
 				new Promise((resolve) => {
 					brief.release = () =>
@@ -379,29 +269,7 @@ test("a brief already in flight still reports when its repository drops out of t
 			}),
 		reposRefreshMs: 1,
 		emptyListRetryMs: 1,
-		connectWebSocket: () => {
-			const listeners = new Map<string, ((event: never) => void)[]>();
-			const mock = {
-				closed: false,
-				readyState: 1,
-				send: () => {},
-				close: () => {
-					mock.closed = true;
-					for (const listener of listeners.get("close") ?? []) {
-						listener({ code: 1000, reason: "shutdown" } as never);
-					}
-				},
-				addEventListener: (type: string, listener: (event: never) => void) => {
-					listeners.set(type, [...(listeners.get(type) ?? []), listener]);
-				},
-				emit: (type: string, event?: unknown) => {
-					for (const listener of listeners.get(type) ?? []) listener(event as never);
-				},
-			};
-			sockets.push(mock);
-			queueMicrotask(() => mock.emit("open"));
-			return mock as unknown as RunnerSocket;
-		},
+		connectWebSocket,
 		fetch: async (_input, init) => {
 			const body = JSON.parse(String(init?.body ?? "{}")) as { callId: string; error: string | null };
 			completions.push({ callId: body.callId, error: body.error });
@@ -409,13 +277,6 @@ test("a brief already in flight still reports when its repository drops out of t
 		},
 	});
 
-	const waitFor = async (predicate: () => boolean): Promise<void> => {
-		const deadline = Date.now() + 3_000;
-		while (!predicate()) {
-			if (Date.now() > deadline) throw new Error("timed out");
-			await new Promise((resolve) => setTimeout(resolve, 5));
-		}
-	};
 	const nextRead = async (value: string[]): Promise<void> => {
 		await waitFor(() => gate.respond !== null);
 		const respond = gate.respond;
@@ -448,15 +309,13 @@ test("a brief already in flight still reports when its repository drops out of t
 		gate.respond = null;
 		parked?.([]);
 		stop.abort();
-		// Bounded: a socket the session lost track of would otherwise hang the suite.
 		await Promise.race([session, new Promise((resolve) => setTimeout(resolve, 2_000))]);
 	}
 });
 
 test("a repository that returns while its old socket still settles keeps its new socket tracked", async () => {
 	const { runRunnerSession } = await import("../src/runner/session.ts");
-	type RunnerSocket = import("../src/runner/session.ts").RunnerSocket;
-	const sockets: Array<{ closed: boolean; emit(type: string, event?: unknown): void }> = [];
+	const { sockets, connectWebSocket } = createMockWebSocketFactory();
 	const gate: { respond: ((value: string[] | Error) => void) | null } = { respond: null };
 	const brief: { release: (() => void) | null } = { release: null };
 	const stop = new AbortController();
@@ -467,7 +326,6 @@ test("a repository that returns while its old socket still settles keeps its new
 		logger: createLogger("error"),
 		signal: stop.signal,
 		briefRuntime: {
-			// Holds the old socket loop open long after its repository was dropped.
 			runBrief: () =>
 				new Promise((resolve) => {
 					brief.release = () =>
@@ -485,39 +343,10 @@ test("a repository that returns while its old socket still settles keeps its new
 			}),
 		reposRefreshMs: 1,
 		emptyListRetryMs: 1,
-		connectWebSocket: () => {
-			const listeners = new Map<string, ((event: never) => void)[]>();
-			const mock = {
-				closed: false,
-				readyState: 1,
-				send: () => {},
-				close: () => {
-					mock.closed = true;
-					for (const listener of listeners.get("close") ?? []) {
-						listener({ code: 1000, reason: "shutdown" } as never);
-					}
-				},
-				addEventListener: (type: string, listener: (event: never) => void) => {
-					listeners.set(type, [...(listeners.get(type) ?? []), listener]);
-				},
-				emit: (type: string, event?: unknown) => {
-					for (const listener of listeners.get(type) ?? []) listener(event as never);
-				},
-			};
-			sockets.push(mock);
-			queueMicrotask(() => mock.emit("open"));
-			return mock as unknown as RunnerSocket;
-		},
+		connectWebSocket,
 		fetch: async () => Response.json({ ok: true }),
 	});
 
-	const waitFor = async (predicate: () => boolean): Promise<void> => {
-		const deadline = Date.now() + 3_000;
-		while (!predicate()) {
-			if (Date.now() > deadline) throw new Error("timed out");
-			await new Promise((resolve) => setTimeout(resolve, 5));
-		}
-	};
 	const nextRead = async (value: string[]): Promise<void> => {
 		await waitFor(() => gate.respond !== null);
 		const respond = gate.respond;
@@ -555,14 +384,12 @@ test("a repository that returns while its old socket still settles keeps its new
 		gate.respond = null;
 		parked?.([]);
 		stop.abort();
-		// Bounded: a socket the session lost track of would otherwise hang the suite.
 		await Promise.race([session, new Promise((resolve) => setTimeout(resolve, 2_000))]);
 	}
 });
 
 test("a superseded socket backs off from the floor and escalates, and resets after a healthy connection", async () => {
 	const { runRunnerSession } = await import("../src/runner/session.ts");
-	type RunnerSocket = import("../src/runner/session.ts").RunnerSocket;
 
 	const run = async (options: {
 		supersededSettledMs: number;
@@ -570,8 +397,20 @@ test("a superseded socket backs off from the floor and escalates, and resets aft
 		howMany: number;
 	}): Promise<number[]> => {
 		const delays: number[] = [];
-		let sockets = 0;
 		const stop = new AbortController();
+		const { connectWebSocket } = createMockWebSocketFactory({
+			autoOpen: false,
+			emitCloseOnClose: false,
+			onConnect: (mock) => {
+				queueMicrotask(() => {
+					mock.emit("open");
+					setTimeout(
+						() => mock.emit("close", { code: 1000, reason: "superseded" }),
+						options.holdOpenMs,
+					);
+				});
+			},
+		});
 		const session = runRunnerSession({
 			pigUrl: "https://pig.example.com",
 			token: "ws-secret",
@@ -579,34 +418,9 @@ test("a superseded socket backs off from the floor and escalates, and resets aft
 			logger: createLogger("error"),
 			signal: stop.signal,
 			repos: ["acme/app"],
-			briefRuntime: {
-				runBrief: async () => ({ status: "completed", result: null, error: null }) as never,
-				cancelBrief: async () => ({ cancelled: false }),
-				close: async () => {},
-			},
+			briefRuntime: stubBriefRuntime,
 			supersededSettledMs: options.supersededSettledMs,
-			// Every reconnect: the server takes the socket over again.
-			connectWebSocket: () => {
-				const listeners = new Map<string, ((event: never) => void)[]>();
-				const mock = {
-					closed: false,
-					readyState: 1,
-					send: () => {},
-					close: () => {},
-					addEventListener: (type: string, listener: (event: never) => void) => {
-						listeners.set(type, [...(listeners.get(type) ?? []), listener]);
-					},
-					emit: (type: string, event?: unknown) => {
-						for (const listener of listeners.get(type) ?? []) listener(event as never);
-					},
-				};
-				sockets += 1;
-				queueMicrotask(() => {
-					mock.emit("open");
-					setTimeout(() => mock.emit("close", { code: 1000, reason: "superseded" }), options.holdOpenMs);
-				});
-				return mock as unknown as RunnerSocket;
-			},
+			connectWebSocket,
 			sleep: async (ms) => {
 				delays.push(ms);
 				if (delays.length >= options.howMany) stop.abort();
@@ -635,8 +449,7 @@ test("a superseded socket backs off from the floor and escalates, and resets aft
 
 test("a partial answer never shrinks the served set, so a later complete answer can still detach", async () => {
 	const { runRunnerSession } = await import("../src/runner/session.ts");
-	type RunnerSocket = import("../src/runner/session.ts").RunnerSocket;
-	const sockets: Array<{ url: string; closed: boolean; emit(type: string): void }> = [];
+	const { sockets, connectWebSocket } = createMockWebSocketFactory();
 	const gate: { respond: ((value: { repos: string[]; complete: boolean }) => void) | null } = {
 		respond: null,
 	};
@@ -647,52 +460,18 @@ test("a partial answer never shrinks the served set, so a later complete answer 
 		workspaceRoot: join(tmpdir(), "pig-runner-partial-"),
 		logger: createLogger("error"),
 		signal: stop.signal,
-		briefRuntime: {
-			runBrief: async () => ({ status: "completed", result: null, error: null }) as never,
-			cancelBrief: async () => ({ cancelled: false }),
-			close: async () => {},
-		},
+		briefRuntime: stubBriefRuntime,
 		listRepos: () =>
 			new Promise<{ repos: string[]; complete: boolean }>((resolve) => {
 				gate.respond = resolve;
 			}),
 		reposRefreshMs: 1,
 		emptyListRetryMs: 1,
-		connectWebSocket: (url) => {
-			const listeners = new Map<string, ((event: never) => void)[]>();
-			const mock = {
-				url,
-				closed: false,
-				readyState: 1,
-				send: () => {},
-				close: () => {
-					mock.closed = true;
-					for (const listener of listeners.get("close") ?? []) {
-						listener({ code: 1000, reason: "shutdown" } as never);
-					}
-				},
-				addEventListener: (type: string, listener: (event: never) => void) => {
-					listeners.set(type, [...(listeners.get(type) ?? []), listener]);
-				},
-				emit: (type: string) => {
-					for (const listener of listeners.get(type) ?? []) listener({} as never);
-				},
-			};
-			sockets.push(mock);
-			queueMicrotask(() => mock.emit("open"));
-			return mock as unknown as RunnerSocket;
-		},
+		connectWebSocket,
 		fetch: async () => Response.json({ ok: true }),
 	});
 
 	const repoOf = (index: number) => new URL(sockets[index]?.url ?? "").searchParams.get("repo");
-	const waitFor = async (predicate: () => boolean): Promise<void> => {
-		const deadline = Date.now() + 3_000;
-		while (!predicate()) {
-			if (Date.now() > deadline) throw new Error("timed out");
-			await new Promise((resolve) => setTimeout(resolve, 5));
-		}
-	};
 	const nextRead = async (value: { repos: string[]; complete: boolean }): Promise<void> => {
 		await waitFor(() => gate.respond !== null);
 		const respond = gate.respond;
