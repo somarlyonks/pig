@@ -692,9 +692,114 @@ function waiterSignalTarget(
 }
 
 /**
- * Pops live, non-aborting waiters in FIFO order up to available pool capacity,
- * reserves their slots in `RepoDoc.activeSlots`, and dispatches all wake signals
- * concurrently before any table write so `tx.signal` never triggers `ReadAfterWrite`.
+ * Walks `RepoDoc.poolWaiters[pool]` in strict FIFO order, dropping dead/aborting
+ * waiters, reserving freed slots in `RepoDoc.activeSlots[pool]`, and collecting
+ * `PoolSlotSignal` targets to dispatch before commit.
+ *
+ * When `allowSelfAcquire` is true, `selfId` competes at its existing queue position
+ * (or after queued waiters if it is a fresh arrival) and is enqueued if no slot
+ * remains. Callers dispatch `signalsToSend` after all reads in the transaction finish.
+ */
+async function promotePoolWaiters(params: {
+	tx: JobTx;
+	repoDoc: RepoDocValue;
+	pool: ConcurrencyPool;
+	limit: number;
+	liveHolders: readonly number[];
+	selfId: number;
+	now: number;
+	allowSelfAcquire: boolean;
+}): Promise<{
+	selfAcquired: boolean;
+	queueIndex: number;
+	signalsToSend: Array<{ taskId: TaskId; key: string }>;
+}> {
+	const { tx, repoDoc, pool, limit, liveHolders, selfId, now, allowSelfAcquire } = params;
+	const waiters = getPoolWaiters(repoDoc, pool);
+	const signalsToSend: Array<{ taskId: TaskId; key: string }> = [];
+	const nextActive = [...liveHolders];
+	let available = limit - nextActive.length;
+	let selfAcquired = false;
+
+	if (available <= 0 || waiters.length === 0) {
+		if (allowSelfAcquire) {
+			if (available > 0) {
+				nextActive.push(selfId);
+				selfAcquired = true;
+			}
+			setPoolSlots(repoDoc, pool, nextActive);
+			if (!selfAcquired) {
+				enqueuePoolWaiter(repoDoc, pool, selfId);
+				return {
+					selfAcquired: false,
+					queueIndex: getPoolWaiters(repoDoc, pool).indexOf(selfId),
+					signalsToSend,
+				};
+			}
+			return { selfAcquired: true, queueIndex: -1, signalsToSend };
+		}
+		setPoolSlots(repoDoc, pool, nextActive);
+		return { selfAcquired: false, queueIndex: -1, signalsToSend };
+	}
+
+	const remainingWaiters: number[] = [];
+	const seenWaiters = new Set<number>();
+
+	for (const waiterId of waiters) {
+		if (seenWaiters.has(waiterId) || nextActive.includes(waiterId)) {
+			continue;
+		}
+		seenWaiters.add(waiterId);
+		if (waiterId === selfId) {
+			if (!allowSelfAcquire) {
+				continue;
+			}
+			if (available > 0) {
+				nextActive.push(selfId);
+				available -= 1;
+				selfAcquired = true;
+			} else {
+				remainingWaiters.push(selfId);
+			}
+			continue;
+		}
+		if (available <= 0) {
+			remainingWaiters.push(waiterId);
+			continue;
+		}
+		const record = await tx.task(waiterId as TaskId);
+		if (!isLivePoolWaiter(record)) {
+			continue;
+		}
+		nextActive.push(waiterId);
+		available -= 1;
+		const target = waiterSignalTarget(record, waiterId, now);
+		if (target) {
+			signalsToSend.push(target);
+		}
+	}
+
+	if (allowSelfAcquire && !selfAcquired) {
+		if (available > 0) {
+			nextActive.push(selfId);
+			available -= 1;
+			selfAcquired = true;
+		} else if (!seenWaiters.has(selfId)) {
+			remainingWaiters.push(selfId);
+		}
+	}
+
+	setPoolSlots(repoDoc, pool, nextActive);
+	setPoolWaiters(repoDoc, pool, remainingWaiters);
+	const queueIndex = allowSelfAcquire && !selfAcquired ? remainingWaiters.indexOf(selfId) : -1;
+	return { selfAcquired, queueIndex, signalsToSend };
+}
+
+/**
+ * Prunes stale/faulted holders, pops live, non-aborting waiters in FIFO order up to
+ * available pool capacity, reserves their slots in `RepoDoc.activeSlots`, and
+ * dispatches all wake signals concurrently before any table write so `tx.signal`
+ * never triggers `ReadAfterWrite`.
  */
 async function transferFreedPoolSlots(
 	tx: JobTx,
@@ -707,42 +812,18 @@ async function transferFreedPoolSlots(
 	const signalsToSend: Array<{ taskId: TaskId; key: string }> = [];
 	for (const pool of pools) {
 		const limit = poolLimitFor(pool, policy);
-		const active = getPoolSlots(repoDoc, pool);
-		let available = limit - active.length;
-		if (available <= 0) continue;
-
-		const waiters = getPoolWaiters(repoDoc, pool);
-		if (waiters.length === 0) continue;
-
-		const nextActive = [...active];
-		const remainingWaiters: number[] = [];
-		const seenWaiters = new Set<number>();
-
-		for (const waiterId of waiters) {
-			if (waiterId === selfId || seenWaiters.has(waiterId) || nextActive.includes(waiterId)) {
-				continue;
-			}
-			seenWaiters.add(waiterId);
-			if (available <= 0) {
-				remainingWaiters.push(waiterId);
-				continue;
-			}
-			const record = await tx.task(waiterId as TaskId);
-			if (!isLivePoolWaiter(record)) {
-				continue;
-			}
-			nextActive.push(waiterId);
-			available -= 1;
-			const target = waiterSignalTarget(record, waiterId, now);
-			if (target) {
-				signalsToSend.push(target);
-			}
-		}
-
-		setPoolWaiters(repoDoc, pool, remainingWaiters);
-		if (nextActive.length !== active.length) {
-			setPoolSlots(repoDoc, pool, nextActive);
-		}
+		const liveHolders = await collectLivePoolHolders(tx, repoDoc, pool, selfId);
+		const promotion = await promotePoolWaiters({
+			tx,
+			repoDoc,
+			pool,
+			limit,
+			liveHolders,
+			selfId,
+			now,
+			allowSelfAcquire: false,
+		});
+		signalsToSend.push(...promotion.signalsToSend);
 	}
 
 	if (signalsToSend.length > 0) {
@@ -786,77 +867,22 @@ async function acquireOrParkInPool(params: {
 	const now = runtime.now();
 	const liveHolders = await collectLivePoolHolders(tx, repoDoc, pool, selfId);
 	const alreadyHeld = liveHolders.includes(selfId);
-	const waiters = getPoolWaiters(repoDoc, pool);
-
-	let acquired = false;
-	const signalsToSend: Array<{ taskId: TaskId; key: string }> = [];
-	let queueIndex = 0;
 
 	if (alreadyHeld) {
-		acquired = true;
-		setPoolSlots(repoDoc, pool, liveHolders);
 		removePoolWaiter(repoDoc, pool, selfId);
-	} else if (liveHolders.length < limit) {
-		if (waiters.length === 0) {
-			acquired = true;
-			setPoolSlots(repoDoc, pool, [...liveHolders, selfId]);
-		} else {
-			let available = limit - liveHolders.length;
-			const nextHolders = [...liveHolders];
-			const remainingWaiters: number[] = [];
-			const seenWaiters = new Set<number>();
-
-			for (const waiterId of waiters) {
-				if (seenWaiters.has(waiterId) || nextHolders.includes(waiterId)) {
-					continue;
-				}
-				seenWaiters.add(waiterId);
-				if (waiterId === selfId) {
-					if (available > 0) {
-						nextHolders.push(selfId);
-						available -= 1;
-						acquired = true;
-					} else {
-						remainingWaiters.push(selfId);
-					}
-					continue;
-				}
-				if (available <= 0) {
-					remainingWaiters.push(waiterId);
-					continue;
-				}
-				const record = await tx.task(waiterId as TaskId);
-				if (!isLivePoolWaiter(record)) {
-					continue;
-				}
-				nextHolders.push(waiterId);
-				available -= 1;
-				const target = waiterSignalTarget(record, waiterId, now);
-				if (target) {
-					signalsToSend.push(target);
-				}
-			}
-
-			if (!acquired && available > 0) {
-				nextHolders.push(selfId);
-				available -= 1;
-				acquired = true;
-			}
-			if (!acquired && !seenWaiters.has(selfId)) {
-				remainingWaiters.push(selfId);
-			}
-
-			setPoolSlots(repoDoc, pool, nextHolders);
-			setPoolWaiters(repoDoc, pool, remainingWaiters);
-			if (!acquired) {
-				queueIndex = remainingWaiters.indexOf(selfId);
-			}
-		}
-	} else {
-		setPoolSlots(repoDoc, pool, liveHolders);
-		enqueuePoolWaiter(repoDoc, pool, selfId);
-		queueIndex = getPoolWaiters(repoDoc, pool).indexOf(selfId);
 	}
+	const promotion = await promotePoolWaiters({
+		tx,
+		repoDoc,
+		pool,
+		limit,
+		liveHolders,
+		selfId,
+		now,
+		allowSelfAcquire: !alreadyHeld,
+	});
+	const acquired = alreadyHeld || promotion.selfAcquired;
+	const { signalsToSend, queueIndex } = promotion;
 
 	if (acquired) {
 		if (markRunning) {
@@ -874,9 +900,7 @@ async function acquireOrParkInPool(params: {
 			},
 			() => fallbackIndexEntry(task, doc),
 		);
-		if (alreadyHeld && liveHolders.length < limit && getPoolWaiters(repoDoc, pool).length > 0) {
-			await transferFreedPoolSlots(tx, repoDoc, [pool], selfId, policy, now);
-		} else if (signalsToSend.length > 0) {
+		if (signalsToSend.length > 0) {
 			await Promise.all(
 				signalsToSend.map(({ taskId, key }) => tx.signal(taskId, PoolSlotSignal, key, true)),
 			);

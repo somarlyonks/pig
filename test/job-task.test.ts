@@ -3492,3 +3492,210 @@ test("poolWaitBackstopMs staggers by queue position and pool array setters are n
 	assert.equal(writes, 2);
 	assert.deepEqual(getPoolWaiters(doc, "review"), [12, 13, 14]);
 });
+
+test("transferFreedPoolSlots prunes faulted holders so healthy completion transfers all freed slots immediately", async () => {
+	const workspaceRoot = mkdtempSync(join(tmpdir(), "pig-transfer-prunes-faulted-"));
+	const comments: Array<{ issueNumber: number; body: string }> = [];
+	const octokit = createMultiPrOctokit(comments) as Octokit & {
+		setHeadSha(prNumber: number, sha: string): void;
+	};
+	const clients: GitHubClients = {
+		app: octokit,
+		installation: () => octokit,
+		installationToken: async () => "ghs_test_token",
+	};
+
+	const storage = new MemoryStorage();
+	const realClose = storage.close.bind(storage);
+	storage.close = async () => {};
+	const nowMs = 1_700_000_000_000;
+	const activeResolvers = new Map<number, (result: RunnerBriefResult) => void>();
+	const transport: RunnerBriefTransport = {
+		runBrief: (brief, signal) =>
+			new Promise<RunnerBriefResult>((resolve) => {
+				assert.equal(brief.kind, "review");
+				activeResolvers.set(brief.prNumber, resolve);
+				signal?.addEventListener(
+					"abort",
+					() => {
+						if (!activeResolvers.has(brief.prNumber)) return;
+						activeResolvers.delete(brief.prNumber);
+						resolve({
+							kind: "review",
+							briefId: brief.briefId,
+							status: "aborted",
+							finalText: "",
+							review: null,
+							error: "Aborted",
+							retryable: false,
+						});
+					},
+					{ once: true },
+				);
+			}),
+		cancelBrief: async () => ({ cancelled: true }),
+	};
+
+	const waitUntil = async (predicate: () => boolean | Promise<boolean>, label: string) => {
+		const deadline = Date.now() + 5_000;
+		while (Date.now() < deadline) {
+			if (await predicate()) return;
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		throw new Error(`Timed out waiting for: ${label}`);
+	};
+
+	const finishPr = (pr: number) => {
+		const resolve = activeResolvers.get(pr);
+		assert.ok(resolve, `expected active resolver for PR #${pr}`);
+		activeResolvers.delete(pr);
+		resolve({
+			kind: "review",
+			briefId: `prune-${pr}`,
+			status: "done",
+			finalText: "ok",
+			review: { summary: "ok", verdict: "comment", findings: [] },
+			error: null,
+			retryable: false,
+		});
+	};
+
+	const config = baseConfig(workspaceRoot);
+	config.maxConcurrentReviews = 2;
+	const models = createModels();
+	models.setProvider(fauxProvider({ models: [{ id: "faux-1" }] }).provider);
+
+	let pr1Id = 0;
+	let pr2Id = 0;
+	let pr3Id = 0;
+	let pr4Id = 0;
+
+	// Phase 1: PR #1 and PR #2 hold the 2 slots; PR #3 and PR #4 park in poolWaiters.
+	const app1 = await createPigRuntime({
+		config,
+		logger: silentLogger(),
+		clients,
+		storage,
+		codingHost: { kind: "remote", transport },
+		models,
+		now: () => nowMs,
+	});
+	try {
+		for (const pr of [1, 2, 3, 4]) {
+			octokit.setHeadSha(pr, `sha-prune-${pr}`);
+			const res = await app1.admit({
+				event: "pull_request",
+				deliveryId: `prune-pr-${pr}`,
+				payload: {
+					action: "opened",
+					repository: { full_name: REPO.full_name },
+					installation: { id: 42 },
+					pull_request: {
+						number: pr,
+						title: `PR #${pr}`,
+						user: { login: "alice", type: "User" },
+						head: { sha: `sha-prune-${pr}` },
+					},
+				},
+			});
+			if (pr === 1) pr1Id = Number(res.body.jobId);
+			if (pr === 2) pr2Id = Number(res.body.jobId);
+			if (pr === 3) pr3Id = Number(res.body.jobId);
+			if (pr === 4) pr4Id = Number(res.body.jobId);
+		}
+		await waitUntil(async () => {
+			if (!activeResolvers.has(1) || !activeResolvers.has(2)) return false;
+			const repoDoc = await app1.harness.snapshot(RepoDoc, REPO.full_name, BACKGROUND_CONTEXT);
+			return (repoDoc?.poolWaiters?.review?.length ?? 0) === 2;
+		}, "PRs #1-#2 active and PRs #3-#4 parked");
+	} finally {
+		await app1.shutdown();
+	}
+
+	// Phase 2: Fault PR #1 abnormally while keeping PR #2 running so activeSlots retains [pr1Id, pr2Id].
+	const faultRegistry = createRegistry();
+	faultRegistry.install({
+		name: "pig.job",
+		tasks: [
+			defineTask<JobTaskInput, { phase: "run" }, JobTaskResult>({
+				name: "pig.job",
+				version: 1,
+				initial: () => ({ phase: "run" }),
+				phases: {
+					run: async (task, _runtime, context) => {
+						if (Number(task.id) === pr1Id) {
+							return;
+						}
+						await new Promise<void>((resolve) => {
+							if (context.abortSignal?.aborted) {
+								resolve();
+								return;
+							}
+							context.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+						});
+					},
+				},
+				abort: async () => {},
+			}),
+		],
+	});
+	const faultHarness = await Harness.open(
+		storage,
+		{ models, registry: faultRegistry, now: () => nowMs, onReport: () => {} },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		faultHarness.resume();
+		const faulted = await faultHarness.waitForTask(pr1Id as TaskId, BACKGROUND_CONTEXT);
+		assert.equal(faulted.state.outcome?.status, "faulted");
+		const staleDoc = await faultHarness.snapshot(RepoDoc, REPO.full_name, BACKGROUND_CONTEXT);
+		assert.deepEqual(staleDoc?.activeSlots?.review, [pr1Id, pr2Id]);
+		assert.deepEqual(staleDoc?.poolWaiters?.review, [pr3Id, pr4Id]);
+	} finally {
+		await faultHarness.close(BACKGROUND_CONTEXT);
+	}
+
+	// Phase 3: Reopen without advancing the clock; healthy completion of PR #2 must prune faulted PR #1
+	// and immediately transfer BOTH freed slots to PR #3 and PR #4.
+	activeResolvers.clear();
+	const app2 = await createPigRuntime({
+		config,
+		logger: silentLogger(),
+		clients,
+		storage,
+		codingHost: { kind: "remote", transport },
+		models,
+		now: () => nowMs,
+	});
+	try {
+		await waitUntil(() => activeResolvers.has(2), "PR #2 resumes running");
+		finishPr(2);
+
+		await waitUntil(
+			() => activeResolvers.has(3) && activeResolvers.has(4),
+			"both PR #3 and PR #4 immediately receive freed slots after PR #2 completes",
+		);
+		const activeDoc = await app2.harness.snapshot(RepoDoc, REPO.full_name, BACKGROUND_CONTEXT);
+		assert.deepEqual(activeDoc?.activeSlots?.review, [pr3Id, pr4Id]);
+		assert.equal(activeDoc?.poolWaiters?.review, undefined);
+
+		finishPr(3);
+		finishPr(4);
+		const [r2, r3, r4] = await Promise.all([
+			app2.harness.waitForTask(pr2Id as TaskId, BACKGROUND_CONTEXT),
+			app2.harness.waitForTask(pr3Id as TaskId, BACKGROUND_CONTEXT),
+			app2.harness.waitForTask(pr4Id as TaskId, BACKGROUND_CONTEXT),
+		]);
+		assert.equal(r2.state.outcome?.status, "completed");
+		assert.equal(r3.state.outcome?.status, "completed");
+		assert.equal(r4.state.outcome?.status, "completed");
+
+		const finalDoc = await app2.harness.snapshot(RepoDoc, REPO.full_name, BACKGROUND_CONTEXT);
+		assert.equal(finalDoc?.activeSlots?.review, undefined);
+		assert.equal(finalDoc?.poolWaiters?.review, undefined);
+	} finally {
+		storage.close = realClose;
+		await app2.shutdown();
+		rmSync(workspaceRoot, { recursive: true, force: true });
+	}
+});
