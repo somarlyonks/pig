@@ -1367,6 +1367,139 @@ test("syncRepoMirror skips remote fetches when expectedCommits already match loc
 	}
 });
 
+test("syncRepoMirror retries coalesced refs with distinct caller tokens so a stale token does not fail valid callers", async () => {
+	const rootDir = temporaryDirectory();
+	try {
+		const fixture = await createMultiPrRemoteFixture(rootDir, 2);
+		const multiMirrorDir = join(rootDir, "multi-mirror.git");
+		const singleMirrorDir = join(rootDir, "single-mirror.git");
+		const fetchLog = join(rootDir, "auth-fetches.log");
+
+		await withGitShim(
+			(realGit) => `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "fetch" ]; then
+    printf '%s|%s\\n' "$PIG_GIT_TOKEN" "$*" >> '${fetchLog}'
+    if [ "$PIG_GIT_TOKEN" != "valid-token" ]; then
+      echo "authentication failed for token $PIG_GIT_TOKEN" >&2
+      exit 128
+    fi
+    break
+  fi
+done
+exec '${realGit}' "$@"
+`,
+			async () => {
+				// 1. Multi-ref batch: Caller 1 & Caller 3 have the same bad token, Caller 2 has a valid token.
+				const multiResults = await Promise.allSettled([
+					syncRepoMirror({
+						mirrorDir: multiMirrorDir,
+						remoteUrl: fixture.remoteDir,
+						refs: ["main", "refs/pull/1/head"],
+						auth: { token: "expired-token", askpassPath: "/bin/true" },
+					}),
+					syncRepoMirror({
+						mirrorDir: multiMirrorDir,
+						remoteUrl: fixture.remoteDir,
+						refs: ["main", "refs/pull/2/head"],
+						auth: { token: "valid-token", askpassPath: "/bin/true" },
+					}),
+					syncRepoMirror({
+						mirrorDir: multiMirrorDir,
+						remoteUrl: fixture.remoteDir,
+						refs: ["main", "refs/pull/1/head"],
+						auth: { token: "expired-token", askpassPath: "/bin/true" },
+					}),
+				]);
+
+				assert.equal(multiResults[0]?.status, "rejected");
+				if (multiResults[0]?.status === "rejected") {
+					assert.ok(multiResults[0].reason instanceof GitError);
+				}
+				assert.equal(multiResults[1]?.status, "fulfilled");
+				assert.equal(multiResults[2]?.status, "rejected");
+				if (multiResults[2]?.status === "rejected") {
+					assert.ok(multiResults[2].reason instanceof GitError);
+				}
+
+				assert.equal(
+					(await runGit(["rev-parse", "refs/pig-mirror/main"], { cwd: multiMirrorDir })).stdout.trim(),
+					fixture.mainSha,
+				);
+				assert.equal(
+					(await runGit(["rev-parse", "refs/pull/2/head"], { cwd: multiMirrorDir })).stdout.trim(),
+					fixture.prShas.get(2),
+				);
+
+				// Verify duplicate bad tokens were not retried redundantly for refs/pull/1/head.
+				const multiLogLines = readFileSync(fetchLog, "utf8").trim().split("\n").filter(Boolean);
+				const pr1Attempts = multiLogLines.filter(
+					(line) => line.includes("refs/pull/1/head") && !line.includes("refs/pull/2/head"),
+				);
+				assert.equal(pr1Attempts.length, 1);
+
+				// 2. Single-ref batch: Caller 1 has a bad token, Caller 2 has a valid token, both need main.
+				writeFileSync(fetchLog, "");
+				const singleResults = await Promise.allSettled([
+					syncRepoMirror({
+						mirrorDir: singleMirrorDir,
+						remoteUrl: fixture.remoteDir,
+						refs: ["main"],
+						auth: { token: "expired-token", askpassPath: "/bin/true" },
+					}),
+					syncRepoMirror({
+						mirrorDir: singleMirrorDir,
+						remoteUrl: fixture.remoteDir,
+						refs: ["main"],
+						auth: { token: "valid-token", askpassPath: "/bin/true" },
+					}),
+				]);
+
+				assert.equal(singleResults[0]?.status, "fulfilled");
+				assert.equal(singleResults[1]?.status, "fulfilled");
+				assert.equal(
+					(await runGit(["rev-parse", "refs/pig-mirror/main"], { cwd: singleMirrorDir })).stdout.trim(),
+					fixture.mainSha,
+				);
+
+				// 3. Single-ref batch where all distinct tokens are bad: dedupes duplicate tokens and rejects all.
+				writeFileSync(fetchLog, "");
+				const allBadResults = await Promise.allSettled([
+					syncRepoMirror({
+						mirrorDir: singleMirrorDir,
+						remoteUrl: fixture.remoteDir,
+						refs: ["refs/pull/1/head"],
+						auth: { token: "expired-token", askpassPath: "/bin/true" },
+					}),
+					syncRepoMirror({
+						mirrorDir: singleMirrorDir,
+						remoteUrl: fixture.remoteDir,
+						refs: ["refs/pull/1/head"],
+						auth: { token: "expired-token", askpassPath: "/bin/true" },
+					}),
+					syncRepoMirror({
+						mirrorDir: singleMirrorDir,
+						remoteUrl: fixture.remoteDir,
+						refs: ["refs/pull/1/head"],
+						auth: { token: "revoked-token", askpassPath: "/bin/true" },
+					}),
+				]);
+
+				for (const result of allBadResults) {
+					assert.equal(result.status, "rejected");
+					if (result.status === "rejected") {
+						assert.ok(result.reason instanceof GitError);
+					}
+				}
+				const allBadAttempts = readFileSync(fetchLog, "utf8").trim().split("\n").filter(Boolean);
+				assert.equal(allBadAttempts.length, 2);
+			},
+		);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
+	}
+});
+
 async function withGitShim<T>(
 	scriptBody: (realGit: string, shimDir: string) => string,
 	operation: (shimDir: string) => Promise<T>,

@@ -409,24 +409,58 @@ async function executeMirrorSyncBatch(
 			return;
 		}
 
-		const pickActiveCaller = (ref?: string): QueuedSyncRequest => {
-			if (ref !== undefined) {
-				for (const req of activeCallers) {
-					if (callerNeededRefs.get(req)?.has(ref)) return req;
-				}
-			}
+		const pickActiveCaller = (): QueuedSyncRequest => {
 			for (const req of activeCallers) return req;
 			return head;
 		};
 
-		const runFetchWithAuth = async (resolveAuth: (ref?: string) => GitAuth): Promise<void> => {
+		const runFetchWithAuth = async (
+			authForCaller: (caller: QueuedSyncRequest) => GitAuth,
+		): Promise<void> => {
 			if (batchController.signal.aborted || activeCallers.size === 0) return;
+
+			const fetchRefWithDistinctCallerAuths = async (
+				ref: string,
+				targetRef: string,
+			): Promise<void> => {
+				const triedTokens = new Set<string>();
+				let lastError: unknown = undefined;
+				let hadError = false;
+				while (true) {
+					if (batchController.signal.aborted || activeCallers.size === 0) return;
+					let stillNeeded = false;
+					let nextCaller: QueuedSyncRequest | undefined;
+					for (const req of activeCallers) {
+						if (!callerNeededRefs.get(req)?.has(ref)) continue;
+						stillNeeded = true;
+						if (!triedTokens.has(req.auth.token)) {
+							nextCaller = req;
+							break;
+						}
+					}
+					if (!stillNeeded) return;
+					if (!nextCaller) {
+						if (hadError) throw lastError;
+						return;
+					}
+					triedTokens.add(nextCaller.auth.token);
+					try {
+						await runGit(
+							["fetch", "--no-tags", "--force", head.remoteUrl, `${ref}:${targetRef}`],
+							{ cwd: mirrorDir, auth: authForCaller(nextCaller), signal: batchController.signal },
+						);
+						return;
+					} catch (refError) {
+						if (batchController.signal.aborted || activeCallers.size === 0) return;
+						lastError = refError;
+						hadError = true;
+					}
+				}
+			};
+
 			if (neededRefSpecs.length === 1) {
 				const { ref, targetRef } = neededRefSpecs[0]!;
-				await runGit(
-					["fetch", "--no-tags", "--force", head.remoteUrl, `${ref}:${targetRef}`],
-					{ cwd: mirrorDir, auth: resolveAuth(ref), signal: batchController.signal },
-				);
+				await fetchRefWithDistinctCallerAuths(ref, targetRef);
 				if (batchController.signal.aborted) return;
 				for (const req of [...activeCallers]) settleResolve(req);
 				return;
@@ -441,7 +475,7 @@ async function executeMirrorSyncBatch(
 						head.remoteUrl,
 						...neededRefSpecs.map(({ ref, targetRef }) => `${ref}:${targetRef}`),
 					],
-					{ cwd: mirrorDir, auth: resolveAuth(), signal: batchController.signal },
+					{ cwd: mirrorDir, auth: authForCaller(pickActiveCaller()), signal: batchController.signal },
 				);
 				if (batchController.signal.aborted) return;
 				for (const req of [...activeCallers]) settleResolve(req);
@@ -450,19 +484,8 @@ async function executeMirrorSyncBatch(
 				const refErrors = new Map<string, unknown>();
 				for (const { ref, targetRef } of neededRefSpecs) {
 					if (batchController.signal.aborted || activeCallers.size === 0) return;
-					let stillNeeded = false;
-					for (const req of activeCallers) {
-						if (callerNeededRefs.get(req)?.has(ref)) {
-							stillNeeded = true;
-							break;
-						}
-					}
-					if (!stillNeeded) continue;
 					try {
-						await runGit(
-							["fetch", "--no-tags", "--force", head.remoteUrl, `${ref}:${targetRef}`],
-							{ cwd: mirrorDir, auth: resolveAuth(ref), signal: batchController.signal },
-						);
+						await fetchRefWithDistinctCallerAuths(ref, targetRef);
 					} catch (refError) {
 						if (batchController.signal.aborted || activeCallers.size === 0) return;
 						refErrors.set(ref, refError);
@@ -492,14 +515,13 @@ async function executeMirrorSyncBatch(
 		};
 
 		if (activeCallers.size === 1) {
-			const soleCaller = pickActiveCaller();
-			await runFetchWithAuth(() => soleCaller.auth);
+			await runFetchWithAuth((caller) => caller.auth);
 		} else {
 			// Coalesced batches own a dedicated askpass script so an individual caller
 			// aborting and cleaning up its own withGitAskpass file cannot break the shared fetch.
 			await withGitAskpass((sharedAskpassPath) =>
-				runFetchWithAuth((ref) => ({
-					token: pickActiveCaller(ref).auth.token,
+				runFetchWithAuth((caller) => ({
+					token: caller.auth.token,
 					askpassPath: sharedAskpassPath,
 				})),
 			);
@@ -556,6 +578,12 @@ export async function syncRepoMirror(options: {
 	remoteUrl: string;
 	refs: string[];
 	auth: GitAuth;
+	/**
+	 * Optional skip hint mapping ref names to expected commit SHAs.
+	 * Only skips remote fetches when all requesting callers agree and the mirror ref
+	 * already points to that commit; when it does not match, the ref is fetched to
+	 * the remote tip rather than pinned to the expected SHA.
+	 */
 	expectedCommits?: Readonly<Record<string, string>> | undefined;
 	signal?: AbortSignal | undefined;
 }): Promise<void> {
