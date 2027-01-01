@@ -1,13 +1,10 @@
-import { readBoundedRequestBody } from "../bounded-body.ts";
 import type { PigApp } from "../durable/runtime-types.ts";
 import { parseAllowedActors, parseServedRepos } from "../env-config.ts";
+import { MAX_JSON_BODY_BYTES } from "../http-api.ts";
+import { readVerifiedWebhook, type VerifiedWebhook } from "../http-router.ts";
 import { asRecord } from "../json.ts";
 import { repoKey } from "../repositories.ts";
 import { isAdmissionPlan, planWebhook } from "../webhooks/plan.ts";
-import {
-	hasValidWebhookSignatureHeader,
-	verifyWebhookSignatureWebCrypto,
-} from "../webhooks/verify-webcrypto.ts";
 import { json, type RepoNamespace } from "./http.ts";
 
 export interface WebhookEnv<Id = unknown> {
@@ -24,8 +21,6 @@ export interface WebhookPlanConfig {
 	servedRepos: string[];
 }
 
-const MAX_WEBHOOK_BODY_BYTES = 10 * 1024 * 1024;
-
 export function webhookPlanConfig(
 	env: Pick<WebhookEnv, "PIG_APP_SLUG" | "PIG_ALLOWED_ACTORS" | "PIG_REPOS">,
 ): WebhookPlanConfig {
@@ -36,35 +31,23 @@ export function webhookPlanConfig(
 	};
 }
 
-export async function handleWebhook<Id>(
-	request: Request,
+/**
+ * Evaluates `planWebhook` at the Cloudflare edge so ignored deliveries return
+ * `202` without waking a repository Durable Object.
+ */
+export async function admitCloudflareWebhook<Id>(
+	webhook: VerifiedWebhook,
 	env: WebhookEnv<Id>,
 ): Promise<Response> {
-	const signature = request.headers.get("x-hub-signature-256");
-	if (!env.PIG_WEBHOOK_SECRET || !hasValidWebhookSignatureHeader(signature)) {
-		return json({ error: "invalid signature" }, 401);
-	}
-	const bodyResult = await readBoundedRequestBody(request, MAX_WEBHOOK_BODY_BYTES);
-	if (!bodyResult.ok) {
-		return json({ error: "payload too large" }, 413);
-	}
-	const body = bodyResult.buffer;
-	if (!(await verifyWebhookSignatureWebCrypto(env.PIG_WEBHOOK_SECRET, body, signature))) {
-		return json({ error: "invalid signature" }, 401);
-	}
-	const event = request.headers.get("x-github-event");
-	const deliveryId = request.headers.get("x-github-delivery");
-	if (!event || !deliveryId) {
-		return json({ error: "missing GitHub webhook headers" }, 400);
-	}
-	let payload: unknown;
-	try {
-		payload = JSON.parse(new TextDecoder().decode(body));
-	} catch {
-		return json({ error: "invalid JSON payload" }, 400);
-	}
 	const { appSlug, allowedActors, servedRepos } = webhookPlanConfig(env);
-	const plan = planWebhook(event, payload, appSlug, Date.now(), allowedActors, servedRepos);
+	const plan = planWebhook(
+		webhook.event,
+		webhook.payload,
+		appSlug,
+		Date.now(),
+		allowedActors,
+		servedRepos,
+	);
 	if (plan.kind === "ignore") {
 		return json({ ok: true, jobId: null, ignored: plan.reason }, 202);
 	}
@@ -72,8 +55,34 @@ export async function handleWebhook<Id>(
 	return stub.fetch("https://pig-do/admit", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ event, deliveryId, admission: plan.admission }),
+		body: JSON.stringify({
+			event: webhook.event,
+			deliveryId: webhook.deliveryId,
+			admission: plan.admission,
+		}),
 	});
+}
+
+export async function handleWebhook<Id>(
+	request: Request,
+	env: WebhookEnv<Id>,
+): Promise<Response>;
+export async function handleWebhook<Id>(
+	webhook: VerifiedWebhook,
+	env: WebhookEnv<Id>,
+): Promise<Response>;
+export async function handleWebhook<Id>(
+	input: Request | VerifiedWebhook,
+	env: WebhookEnv<Id>,
+): Promise<Response> {
+	if (input instanceof Request) {
+		const verified = await readVerifiedWebhook(input, env.PIG_WEBHOOK_SECRET, {
+			maxBytes: MAX_JSON_BODY_BYTES,
+		});
+		if (!verified.ok) return verified.response;
+		return admitCloudflareWebhook(verified.webhook, env);
+	}
+	return admitCloudflareWebhook(input, env);
 }
 
 /**

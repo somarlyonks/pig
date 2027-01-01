@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { Agent as HttpAgent, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Harness } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../src/config.ts";
@@ -436,4 +437,134 @@ test("parsePageLimit clamps valid integers to 1..100 and falls back to 20", () =
 	assert.equal(parsePageLimit("50"), 50);
 	assert.equal(parsePageLimit("100"), 100);
 	assert.equal(parsePageLimit("500"), 100);
+});
+
+test("preserves cache-control: no-store, enforces 405 on GET routes, and rejects oversized bodies", async () => {
+	const app = fakeApp();
+	const { running, baseUrl } = await startApp(app);
+	try {
+		const health = await fetch(`${baseUrl}/healthz`);
+		assert.equal(health.status, 200);
+		assert.equal(health.headers.get("cache-control"), "no-store");
+
+		for (const path of ["/healthz", "/", "/api/capabilities"]) {
+			const res = await fetch(`${baseUrl}${path}`, { method: "POST" });
+			assert.equal(res.status, 405);
+			assert.equal(res.headers.get("cache-control"), "no-store");
+			assert.deepEqual(await res.json(), { error: "method not allowed" });
+		}
+
+		const oversized = await fetch(`${baseUrl}/api/dispatch`, {
+			method: "POST",
+			headers: {
+				authorization: "Bearer admin-token",
+				"content-type": "application/json",
+			},
+			body: "x".repeat(10 * 1024 * 1024 + 1),
+		});
+		assert.equal(oversized.status, 413);
+		assert.equal(oversized.headers.get("cache-control"), "no-store");
+		assert.deepEqual(await oversized.json(), { error: "payload too large" });
+	} finally {
+		await running.close();
+	}
+});
+
+function sendKeepAliveRequest(
+	port: number,
+	agent: HttpAgent,
+	options: {
+		method: string;
+		path: string;
+		headers?: Record<string, string> | undefined;
+		body?: Buffer | undefined;
+	},
+): Promise<{ status: number; body: string; reusedSocket: boolean }> {
+	return new Promise((resolve, reject) => {
+		const req = httpRequest(
+			{
+				hostname: "127.0.0.1",
+				port,
+				method: options.method,
+				path: options.path,
+				agent,
+				headers: {
+					connection: "keep-alive",
+					...(options.body ? { "content-length": String(options.body.byteLength) } : {}),
+					...options.headers,
+				},
+			},
+			(res) => {
+				const chunks: Buffer[] = [];
+				res.on("data", (chunk: Buffer | string) => {
+					chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+				});
+				res.on("end", () => {
+					resolve({
+						status: res.statusCode ?? 0,
+						body: Buffer.concat(chunks).toString("utf8"),
+						reusedSocket: req.reusedSocket,
+					});
+				});
+				res.on("error", reject);
+			},
+		);
+		req.on("error", reject);
+		if (options.body) {
+			req.end(options.body);
+		} else {
+			req.end();
+		}
+	});
+}
+
+test("drains large unread request bodies without stalling keep-alive connections", async () => {
+	const app = fakeApp();
+	const { running } = await startApp(app);
+	const { port } = running.server.address() as AddressInfo;
+	const agent = new HttpAgent({ keepAlive: true, maxSockets: 1 });
+	const largeBody = Buffer.alloc(512 * 1024, "a");
+	try {
+		const cases: Array<{
+			name: string;
+			path: string;
+			headers?: Record<string, string>;
+			expectedStatus: number;
+		}> = [
+			{ name: "404 unknown route", path: "/nope", expectedStatus: 404 },
+			{ name: "401 unauthenticated dispatch", path: "/api/dispatch", expectedStatus: 401 },
+			{ name: "405 method not allowed", path: "/healthz", expectedStatus: 405 },
+			{
+				name: "401 malformed webhook signature",
+				path: "/api/github/webhooks",
+				headers: {
+					"x-github-event": "ping",
+					"x-github-delivery": "d-keepalive",
+					"x-hub-signature-256": "sha256=not-a-digest",
+				},
+				expectedStatus: 401,
+			},
+		];
+
+		for (const testCase of cases) {
+			const first = await sendKeepAliveRequest(port, agent, {
+				method: "POST",
+				path: testCase.path,
+				headers: testCase.headers,
+				body: largeBody,
+			});
+			assert.equal(first.status, testCase.expectedStatus, testCase.name);
+
+			const second = await sendKeepAliveRequest(port, agent, {
+				method: "GET",
+				path: "/healthz",
+			});
+			assert.equal(second.status, 200, `follow-up GET /healthz after ${testCase.name}`);
+			assert.equal(second.reusedSocket, true, `keep-alive socket reused after ${testCase.name}`);
+			assert.equal((JSON.parse(second.body) as { ok: boolean }).ok, true);
+		}
+	} finally {
+		agent.destroy();
+		await running.close();
+	}
 });

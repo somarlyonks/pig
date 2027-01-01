@@ -5,7 +5,6 @@ import {
 	createCloudflareRuntime,
 	type CloudflareRuntime,
 } from "../durable/cloudflare-runtime.ts";
-import { dispatchIdempotencyKey, type DispatchPlanInput } from "../dispatch/plan.ts";
 import {
 	OutboundRunnerClient,
 	RunnerBridge,
@@ -22,11 +21,10 @@ import {
 import type { CloudflareEnv } from "./env.ts";
 import { createConsoleLogger } from "../logger.ts";
 import { openDoModels } from "./models.ts";
+import { handleRepoDoRequest } from "./repo-do-http.ts";
 import { createDurableRunnerBridge } from "./runner-bridge.ts";
 import { handleRunnerComplete } from "./runner-complete.ts";
-import { handleRepoAdmit } from "./webhook.ts";
 import { errorMessage } from "../error-text.ts";
-import { parsePageLimit } from "../http-api.ts";
 
 const RUNNER_WS_TAG = "runner";
 const WS_READY_STATE_OPEN = 1;
@@ -186,83 +184,38 @@ export class RepoDurableObject extends DurableObject<CloudflareEnv> {
 		}
 	}
 
-	override async fetch(request: Request): Promise<Response> {
-		const runtime = this.#host.requireRuntime();
-		const url = new URL(request.url);
-		try {
-			if (request.method === "GET" && url.pathname === "/runner/connect") {
-				if (!this.#runnerBridge) {
-					return Response.json(
-						{ error: "this PiG does not accept an outbound runner" },
-						{ status: 404 },
-					);
-				}
-				if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
-					return Response.json({ error: "expected WebSocket upgrade" }, { status: 426 });
-				}
-				const pair = new WebSocketPair();
-				const client = pair[0];
-				const server = pair[1];
-				const previous = this.ctx.getWebSockets(RUNNER_WS_TAG);
-				this.ctx.acceptWebSocket(server, [RUNNER_WS_TAG]);
-				for (const old of previous) {
-					if (old === server) continue;
-					try {
-						old.close(1000, "superseded");
-					} catch {
-						// ignore
-					}
-				}
-				void this.#dispatchPendingToWebSocket();
-				return new Response(null, { status: 101, webSocket: client });
-			}
-			if (request.method === "POST" && url.pathname === "/admit") {
-				return await handleRepoAdmit(request, runtime);
-			}
-			if (request.method === "POST" && url.pathname === "/runner/complete") {
-				return handleRunnerComplete(request, this.#runnerBridge);
-			}
-			if (request.method === "POST" && url.pathname === "/dispatch") {
-				const input = (await request.json()) as DispatchPlanInput;
-				const result = await runtime.dispatch(input);
-				return Response.json(result.body, { status: result.status });
-			}
-			if (request.method === "GET" && url.pathname === "/job-key") {
-				const key = url.searchParams.get("key");
-				if (!key) {
-					return Response.json({ error: "key is required" }, { status: 400 });
-				}
-				const detail = await runtime.getJobByCommandKey(dispatchIdempotencyKey(key));
-				return detail
-					? Response.json(detail)
-					: Response.json({ error: "job not found" }, { status: 404 });
-			}
-			if (request.method === "GET" && url.pathname === "/jobs") {
-				const repo = url.searchParams.get("repo");
-				if (!repo) return Response.json({ error: "repo is required" }, { status: 400 });
-				const limit = parsePageLimit(url.searchParams.get("limit"));
-				return Response.json({ jobs: await runtime.listJobs(repo, limit) });
-			}
-			if (request.method === "GET" && url.pathname === "/job") {
-				const repo = url.searchParams.get("repo");
-				const id = url.searchParams.get("id");
-				if (!repo || !id) {
-					return Response.json({ error: "repo and id are required" }, { status: 400 });
-				}
-				const detail = await runtime.getJob(id, repo);
-				return detail
-					? Response.json(detail)
-					: Response.json({ error: "job not found" }, { status: 404 });
-			}
-			if (request.method === "GET" && url.pathname === "/health") {
-				return Response.json({ ok: true, activeJobs: await runtime.activeJobs() });
-			}
-			return Response.json({ error: "not found" }, { status: 404 });
-		} catch (error) {
+	#handleRunnerConnect(request: Request): Response {
+		if (!this.#runnerBridge) {
 			return Response.json(
-				{ error: errorMessage(error) },
-				{ status: 500 },
+				{ error: "this PiG does not accept an outbound runner" },
+				{ status: 404 },
 			);
 		}
+		if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+			return Response.json({ error: "expected WebSocket upgrade" }, { status: 426 });
+		}
+		const pair = new WebSocketPair();
+		const client = pair[0];
+		const server = pair[1];
+		const previous = this.ctx.getWebSockets(RUNNER_WS_TAG);
+		this.ctx.acceptWebSocket(server, [RUNNER_WS_TAG]);
+		for (const old of previous) {
+			if (old === server) continue;
+			try {
+				old.close(1000, "superseded");
+			} catch {
+				// ignore
+			}
+		}
+		void this.#dispatchPendingToWebSocket();
+		return new Response(null, { status: 101, webSocket: client });
+	}
+
+	override fetch(request: Request): Promise<Response> {
+		return handleRepoDoRequest(request, {
+			runtime: () => this.#host.requireRuntime(),
+			onRunnerConnect: () => this.#handleRunnerConnect(request),
+			onRunnerComplete: () => handleRunnerComplete(request, this.#runnerBridge),
+		});
 	}
 }
