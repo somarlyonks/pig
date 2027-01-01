@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import {
+	detachCallArgs,
 	RunnerBridge,
 	RunnerCallQueueDoc,
 	takeNextCallForDispatch,
@@ -38,7 +39,7 @@ export function createDurableRunnerBridge(options: DurableRunnerBridgeOptions): 
 	return new RunnerBridge({
 		now,
 		persist: async (call: RunnerCall) => {
-			const persistedArgs: Record<string, unknown> = { ...(call.args ?? {}) };
+			const persistedArgs = detachCallArgs(call.args);
 			const secrets: EphemeralCallSecrets = {};
 			if (typeof persistedArgs.gitToken === "string" && persistedArgs.gitToken) {
 				secrets.gitToken = persistedArgs.gitToken;

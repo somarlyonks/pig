@@ -431,3 +431,92 @@ test("createDurableRunnerBridge mutates RunnerCallQueueDoc in place with constan
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("createDurableRunnerBridge deep-detaches call.args on persist and normalizes undefined entries", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pig-runner-call-detach-"));
+	const dbPath = join(dir, "runner-calls.sqlite");
+	const prefix = "pig_";
+	const registry = createRegistry();
+
+	const harness = await Harness.open(
+		await openNodeSqliteStorage(dbPath, { prefix }),
+		{ models: noModels(), registry },
+		BACKGROUND_CONTEXT,
+	);
+	const cleanupController = new AbortController();
+	let pending: Promise<unknown> | null = null;
+	try {
+		let resolvePersisted!: () => void;
+		const persisted = new Promise<void>((resolve) => {
+			resolvePersisted = resolve;
+		});
+		const bridge = createDurableRunnerBridge({
+			getHarness: () => harness,
+			now: () => 5_000,
+			onCallPersisted: () => resolvePersisted(),
+		});
+
+		const nestedObject: Record<string, unknown> = {
+			ref: "main",
+			optionalNested: undefined,
+		};
+		const nestedArray: unknown[] = ["a.ts", undefined, { filename: "b.ts", note: undefined }];
+		const callerArgs: Record<string, unknown> = {
+			briefId: "brief-detach",
+			gitToken: "ghs_secret_token",
+			optionalTopLevel: undefined,
+			nestedObject,
+			nestedArray,
+		};
+
+		pending = bridge.call("run-brief", callerArgs, {
+			timeoutMs: 60_000,
+			signal: cleanupController.signal,
+		});
+		pending.catch(() => {});
+		await persisted;
+
+		// Mutate caller-owned nested containers after persist completes.
+		nestedObject.ref = "mutated-branch";
+		nestedArray.push("c.ts");
+		(nestedArray[2] as { filename: string }).filename = "mutated.ts";
+
+		const liveSnapshot = await harness.snapshot(RunnerCallQueueDoc, BACKGROUND_CONTEXT);
+		assert.ok(liveSnapshot);
+		const records = Object.values(liveSnapshot.calls);
+		assert.equal(records.length, 1);
+		const storedArgs = records[0]?.args as Record<string, unknown>;
+		assert.equal("optionalTopLevel" in storedArgs, false);
+		assert.deepEqual(storedArgs, {
+			briefId: "brief-detach",
+			gitToken: "",
+			nestedObject: { ref: "main" },
+			nestedArray: ["a.ts", null, { filename: "b.ts" }],
+		});
+		assert.equal(
+			"optionalNested" in (storedArgs.nestedObject as Record<string, unknown>),
+			false,
+		);
+
+		await harness.close(BACKGROUND_CONTEXT);
+		cleanupController.abort();
+		await Promise.allSettled([pending]);
+
+		const reopened = await Harness.open(
+			await openNodeSqliteStorage(dbPath, { prefix }),
+			{ models: noModels(), registry },
+			BACKGROUND_CONTEXT,
+		);
+		try {
+			const coldSnapshot = await reopened.snapshot(RunnerCallQueueDoc, BACKGROUND_CONTEXT);
+			assert.deepEqual(coldSnapshot, liveSnapshot);
+		} finally {
+			await reopened.close(BACKGROUND_CONTEXT);
+		}
+	} finally {
+		cleanupController.abort();
+		if (pending) await Promise.allSettled([pending]);
+		await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
