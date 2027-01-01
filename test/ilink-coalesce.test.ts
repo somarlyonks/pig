@@ -7,6 +7,7 @@ import {
 	MAX_BATCH_MEDIA,
 	canAppendToBatch,
 	computeCoalesceUntil,
+	evaluateCoalesceTransition,
 	formatTurnText,
 	isAllowedPeer,
 	isMediaOnlyMessage,
@@ -253,5 +254,168 @@ test("formatTurnText appends formatted media lines with public URL or r2_key fal
 			"[附件 image: 512 bytes, r2_key=/a/b.png]",
 			"[附件 file: report.pdf, 2048 bytes, r2_key=docs/report.pdf]",
 		].join("\n"),
+	);
+});
+
+test("evaluateCoalesceTransition handles append, shorten-window wake, cap-seal wake, command-seal wake, and no-wake cases", () => {
+	const policy = normalizeCoalescePolicy({
+		coalesceMs: 1_500,
+		maxCoalesceMs: 4_000,
+		mediaCoalesceMs: 8_000,
+		maxMediaCoalesceMs: 15_000,
+		maxBatchMessages: 2,
+		maxBatchTextChars: 100,
+	});
+	const text1 = makeTurnMessage({ messageId: "m1", text: "first" });
+	const text2 = makeTurnMessage({ messageId: "m2", text: "second" });
+	const text3 = makeTurnMessage({ messageId: "m3", text: "third" });
+	const media1 = makeTurnMessage({ messageId: "img1", text: "[图片]", mediaOnly: true });
+	const cmd = makeTurnMessage({ messageId: "cmd1", text: "/new" });
+
+	// Append extending an existing sleep window does not wake the sleeping turn.
+	assert.deepEqual(
+		evaluateCoalesceTransition({
+			policy,
+			existingMessages: [text1],
+			nextMessage: text2,
+			isCommand: false,
+			prevCoalesceUntil: 2_500,
+			firstAdmittedAt: 1_000,
+			nowMs: 2_000,
+		}),
+		{
+			kind: "append",
+			messages: [text1, text2],
+			coalesceUntil: 3_500,
+			shouldWake: false,
+		},
+	);
+
+	// Append when no sleep was active does not wake.
+	assert.deepEqual(
+		evaluateCoalesceTransition({
+			policy,
+			existingMessages: [text1],
+			nextMessage: text2,
+			isCommand: false,
+			prevCoalesceUntil: null,
+			firstAdmittedAt: 1_000,
+			nowMs: 2_000,
+		}),
+		{
+			kind: "append",
+			messages: [text1, text2],
+			coalesceUntil: 3_500,
+			shouldWake: false,
+		},
+	);
+
+	// Shorten-window wake: media-only turn sleeping until 9_000 receives text at 2_000 -> shortens to 3_500 and wakes.
+	assert.deepEqual(
+		evaluateCoalesceTransition({
+			policy,
+			existingMessages: [media1],
+			nextMessage: text2,
+			isCommand: false,
+			prevCoalesceUntil: 9_000,
+			firstAdmittedAt: 1_000,
+			nowMs: 2_000,
+		}),
+		{
+			kind: "append",
+			messages: [media1, text2],
+			coalesceUntil: 3_500,
+			shouldWake: true,
+		},
+	);
+
+	// Append sealing a sleeping media-only turn when coalesceMs=0 clears coalesceUntil and wakes.
+	const mediaOnlyPolicy = normalizeCoalescePolicy({ mediaCoalesceMs: 8_000 });
+	assert.deepEqual(
+		evaluateCoalesceTransition({
+			policy: mediaOnlyPolicy,
+			existingMessages: [media1],
+			nextMessage: text2,
+			isCommand: false,
+			prevCoalesceUntil: 9_000,
+			firstAdmittedAt: 1_000,
+			nowMs: 2_000,
+		}),
+		{
+			kind: "append",
+			messages: [media1, text2],
+			coalesceUntil: null,
+			shouldWake: true,
+		},
+	);
+
+	// Cap-seal wake: batch at maxBatchMessages seals and wakes a sleeping turn.
+	assert.deepEqual(
+		evaluateCoalesceTransition({
+			policy,
+			existingMessages: [text1, text2],
+			nextMessage: text3,
+			isCommand: false,
+			prevCoalesceUntil: 3_500,
+			firstAdmittedAt: 1_000,
+			nowMs: 2_500,
+		}),
+		{
+			kind: "seal",
+			coalesceUntil: null,
+			shouldWake: true,
+		},
+	);
+
+	// Command-seal wake: command seals and wakes a sleeping turn.
+	assert.deepEqual(
+		evaluateCoalesceTransition({
+			policy,
+			existingMessages: [text1],
+			nextMessage: cmd,
+			isCommand: true,
+			prevCoalesceUntil: 2_500,
+			firstAdmittedAt: 1_000,
+			nowMs: 1_500,
+		}),
+		{
+			kind: "seal",
+			coalesceUntil: null,
+			shouldWake: true,
+		},
+	);
+
+	// No-wake seal cases when the existing turn was not sleeping (prevCoalesceUntil === null).
+	assert.deepEqual(
+		evaluateCoalesceTransition({
+			policy,
+			existingMessages: [text1, text2],
+			nextMessage: text3,
+			isCommand: false,
+			prevCoalesceUntil: null,
+			firstAdmittedAt: 1_000,
+			nowMs: 2_500,
+		}),
+		{
+			kind: "seal",
+			coalesceUntil: null,
+			shouldWake: false,
+		},
+	);
+	assert.deepEqual(
+		evaluateCoalesceTransition({
+			policy,
+			existingMessages: [text1],
+			nextMessage: cmd,
+			isCommand: true,
+			prevCoalesceUntil: null,
+			firstAdmittedAt: 1_000,
+			nowMs: 1_500,
+		}),
+		{
+			kind: "seal",
+			coalesceUntil: null,
+			shouldWake: false,
+		},
 	);
 });
