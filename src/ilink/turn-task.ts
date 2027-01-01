@@ -17,6 +17,7 @@ import {
 	type Tx,
 	type UserInput,
 } from "@earendil-works/pi-durable";
+import { readBoundedStream } from "../bounded-body.ts";
 import { runConversationTurn } from "../durable/conversation-run.ts";
 import { ModelResolutionError, resolveModel } from "../durable/model-resolution.ts";
 import type { PromptCacheMetrics } from "../durable/prompt-cache.ts";
@@ -33,7 +34,7 @@ import {
 	type IlinkTurnStatus,
 	type IlinkTurnValue,
 } from "./docs.ts";
-import type { IlinkMediaStore } from "./contracts.ts";
+import type { IlinkMediaObject, IlinkMediaStore } from "./contracts.ts";
 import { formatForWechat, splitForWechat, type IlinkMediaRef } from "./messages.ts";
 import { IlinkDeliveryError, type IlinkSender } from "./sender.ts";
 import { errorMessage } from "../error-text.ts";
@@ -333,6 +334,23 @@ function bytesToBase64(buffer: ArrayBuffer): string {
 	return btoa(binary);
 }
 
+async function readInlineImageBody(object: IlinkMediaObject): Promise<ArrayBuffer | null> {
+	const { body, size } = object;
+	if (size !== undefined && (size <= 0 || size > MAX_INLINE_IMAGE_BYTES)) {
+		if (!(body instanceof ArrayBuffer)) {
+			await body.cancel().catch(() => {});
+		}
+		return null;
+	}
+	if (body instanceof ArrayBuffer) {
+		return body.byteLength > 0 && body.byteLength <= MAX_INLINE_IMAGE_BYTES ? body : null;
+	}
+	const result = await readBoundedStream(body, MAX_INLINE_IMAGE_BYTES, {
+		declaredLength: size ?? null,
+	});
+	return result.ok && result.buffer.byteLength > 0 ? result.buffer : null;
+}
+
 export async function buildUserInput(
 	deps: Pick<IlinkTurnDeps, "media" | "logger">,
 	batch: CombinedBatchInput,
@@ -368,12 +386,12 @@ export async function buildUserInput(
 			}
 			const object = result.value;
 			try {
-				if (!object || object.body.byteLength === 0 || object.body.byteLength > MAX_INLINE_IMAGE_BYTES) {
-					continue;
-				}
+				if (!object) continue;
+				const body = await readInlineImageBody(object);
+				if (!body) continue;
 				images.push({
 					type: "image",
-					data: bytesToBase64(object.body),
+					data: bytesToBase64(body),
 					mimeType: object.contentType || ref.contentType || "image/jpeg",
 				});
 			} catch (error) {

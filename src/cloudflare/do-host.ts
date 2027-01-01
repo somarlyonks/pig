@@ -15,8 +15,9 @@ export function r2MediaStore(bucket: R2Bucket): IlinkMediaStore {
 			const object = await bucket.get(key);
 			if (!object) return null;
 			return {
-				body: await object.arrayBuffer(),
+				body: object.body as unknown as ReadableStream<Uint8Array>,
 				contentType: object.httpMetadata?.contentType || "application/octet-stream",
+				size: object.size,
 			};
 		},
 	};

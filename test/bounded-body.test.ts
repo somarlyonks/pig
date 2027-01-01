@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { registerHooks } from "node:module";
-import { readBoundedRequestBody } from "../src/bounded-body.ts";
+import { readBoundedRequestBody, readBoundedStream } from "../src/bounded-body.ts";
 import type { CloudflareEnv } from "../src/cloudflare/env.ts";
 import {
 	ILINK_MAX_SKEW_MS,
@@ -157,6 +157,174 @@ test("readBoundedRequestBody enforces content-length and streaming byte limits",
 	if (emptyRes.ok) {
 		assert.equal(emptyRes.buffer.byteLength, 0);
 	}
+
+	// Multi-chunk body notifies onChunk in order and concatenates chunks.
+	const chunkBytes = [
+		Uint8Array.from([1, 2, 3, 4]),
+		Uint8Array.from([5, 6, 7, 8]),
+		Uint8Array.from([9, 10]),
+	];
+	const seenChunks: number[] = [];
+	const accurateStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const chunk of chunkBytes) controller.enqueue(chunk);
+			controller.close();
+		},
+	});
+	const accurateRes = await readBoundedRequestBody(
+		makeStreamingRequest(
+			"https://pig.example/test",
+			"PUT",
+			{ "content-length": "10" },
+			accurateStream,
+		),
+		64,
+		{
+			onChunk: (chunk) => {
+				seenChunks.push(...chunk);
+			},
+		},
+	);
+	assert.equal(accurateRes.ok, true);
+	if (accurateRes.ok) {
+		assert.deepEqual(Array.from(new Uint8Array(accurateRes.buffer)), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+	}
+	assert.deepEqual(seenChunks, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+	// Spoofed large content-length (within maxBytes) with a tiny body does not pre-allocate.
+	const tinyChunk = Uint8Array.from([42]);
+	const tinySeen: number[] = [];
+	const spoofedLargeStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(tinyChunk);
+			controller.close();
+		},
+	});
+	const spoofedLargeRes = await readBoundedRequestBody(
+		makeStreamingRequest(
+			"https://pig.example/test",
+			"PUT",
+			{ "content-length": String(20 * 1024 * 1024) },
+			spoofedLargeStream,
+		),
+		20 * 1024 * 1024,
+		{
+			onChunk: (chunk) => {
+				tinySeen.push(...chunk);
+			},
+		},
+	);
+	assert.equal(spoofedLargeRes.ok, true);
+	if (spoofedLargeRes.ok) {
+		assert.equal(spoofedLargeRes.buffer, tinyChunk.buffer);
+		assert.deepEqual(Array.from(new Uint8Array(spoofedLargeRes.buffer)), [42]);
+	}
+	assert.deepEqual(tinySeen, [42]);
+
+	// Over-reported content-length with multiple small chunks returns only actual bytes received.
+	const shortStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(Uint8Array.from([11, 12]));
+			controller.enqueue(Uint8Array.from([13]));
+			controller.close();
+		},
+	});
+	const shortRes = await readBoundedRequestBody(
+		makeStreamingRequest(
+			"https://pig.example/test",
+			"PUT",
+			{ "content-length": String(20 * 1024 * 1024) },
+			shortStream,
+		),
+		20 * 1024 * 1024,
+	);
+	assert.equal(shortRes.ok, true);
+	if (shortRes.ok) {
+		assert.deepEqual(Array.from(new Uint8Array(shortRes.buffer)), [11, 12, 13]);
+	}
+
+	// Under-reported content-length still within maxBytes returns full body without truncating.
+	const longerStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(Uint8Array.from([21, 22]));
+			controller.enqueue(Uint8Array.from([23, 24, 25, 26]));
+			controller.close();
+		},
+	});
+	const longerRes = await readBoundedRequestBody(
+		makeStreamingRequest("https://pig.example/test", "PUT", { "content-length": "3" }, longerStream),
+		64,
+	);
+	assert.equal(longerRes.ok, true);
+	if (longerRes.ok) {
+		assert.deepEqual(Array.from(new Uint8Array(longerRes.buffer)), [21, 22, 23, 24, 25, 26]);
+	}
+});
+
+test("readBoundedStream supports trusted declaredLength exact, over, and under-reported cases", async () => {
+	// Oversized trusted declaredLength rejects upfront and cancels without pulling bytes.
+	const tooLarge = createCountingStream(1024, 64);
+	const tooLargeRes = await readBoundedStream(tooLarge.stream, 200, { declaredLength: 500 });
+	assert.deepEqual(tooLargeRes, { ok: false, reason: "too_large" });
+	assert.equal(tooLarge.bytesPulled(), 0);
+	assert.equal(tooLarge.cancelled(), true);
+
+	// Exact trusted declaredLength across multiple chunks pre-allocates once and notifies onChunk.
+	const seen: number[] = [];
+	const exactStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(Uint8Array.from([1, 2, 3, 4]));
+			controller.enqueue(Uint8Array.from([5, 6, 7, 8]));
+			controller.enqueue(Uint8Array.from([9, 10]));
+			controller.close();
+		},
+	});
+	const exactRes = await readBoundedStream(exactStream, 64, {
+		declaredLength: 10,
+		onChunk: (chunk) => {
+			seen.push(...chunk);
+		},
+	});
+	assert.equal(exactRes.ok, true);
+	if (exactRes.ok) {
+		assert.deepEqual(Array.from(new Uint8Array(exactRes.buffer)), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+	}
+	assert.deepEqual(seen, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+	// Over-reported trusted declaredLength trims to actual bytes received.
+	const overStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(Uint8Array.from([11, 12]));
+			controller.enqueue(Uint8Array.from([13]));
+			controller.close();
+		},
+	});
+	const overRes = await readBoundedStream(overStream, 64, { declaredLength: 20 });
+	assert.equal(overRes.ok, true);
+	if (overRes.ok) {
+		assert.deepEqual(Array.from(new Uint8Array(overRes.buffer)), [11, 12, 13]);
+	}
+
+	// Under-reported trusted declaredLength within maxBytes falls back cleanly without truncating.
+	const underStream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(Uint8Array.from([21, 22]));
+			controller.enqueue(Uint8Array.from([23, 24, 25, 26]));
+			controller.close();
+		},
+	});
+	const underRes = await readBoundedStream(underStream, 64, { declaredLength: 3 });
+	assert.equal(underRes.ok, true);
+	if (underRes.ok) {
+		assert.deepEqual(Array.from(new Uint8Array(underRes.buffer)), [21, 22, 23, 24, 25, 26]);
+	}
+
+	// Under-reported trusted declaredLength that exceeds maxBytes still cancels and returns too_large.
+	const overflow = createCountingStream(1024, 64);
+	const overflowRes = await readBoundedStream(overflow.stream, 200, { declaredLength: 100 });
+	assert.deepEqual(overflowRes, { ok: false, reason: "too_large" });
+	assert.equal(overflow.cancelled(), true);
+	assert.ok(overflow.bytesPulled() <= 200 + 64, `pulled ${overflow.bytesPulled()} bytes`);
 });
 
 test("pre-read header validation helpers check format and skew", () => {
@@ -356,8 +524,18 @@ test("worker.fetch enforces pre-auth checks and bounded streaming reads on iLink
 			get: async (key: string) => {
 				const item = storedMedia.get(key);
 				if (!item) return null;
+				const bytes = new Uint8Array(item.body);
 				return {
-					arrayBuffer: async () => item.body,
+					body: new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(bytes);
+							controller.close();
+						},
+					}),
+					size: item.body.byteLength,
+					arrayBuffer: async () => {
+						throw new Error("r2MediaStore.get must stream body instead of calling arrayBuffer()");
+					},
 					httpMetadata: { contentType: item.contentType },
 				};
 			},
@@ -511,6 +689,38 @@ test("worker.fetch enforces pre-auth checks and bounded streaming reads on iLink
 	);
 	assert.equal(mediaOkRes.status, 200);
 	assert.equal(storedMedia.get("acct1/blob.bin")?.body.byteLength, 4);
+
+	// 5. Invalid signature on PUT returns 401 and does not overwrite R2.
+	const badSigRes = await worker.fetch(
+		new Request("https://pig.example/api/ilink/acct1/media/bad.bin", {
+			method: "PUT",
+			headers: { "content-type": "application/octet-stream", ...validSyntaxHeaders },
+			body: new Uint8Array([9, 8, 7]),
+		}),
+		env,
+		{},
+	);
+	assert.equal(badSigRes.status, 401);
+	assert.equal(storedMedia.has("acct1/bad.bin"), false);
+
+	// 6. Signed GET streams R2ObjectBody.body directly without calling arrayBuffer().
+	const mediaGetHeaders = await signedIlinkHeaders(
+		secret,
+		{ method: "GET", path: "/api/ilink/acct1/media/blob.bin", body: "" },
+		Date.now(),
+	);
+	const mediaGetRes = await worker.fetch(
+		new Request("https://pig.example/api/ilink/acct1/media/blob.bin", {
+			method: "GET",
+			headers: mediaGetHeaders,
+		}),
+		env,
+		{},
+	);
+	assert.equal(mediaGetRes.status, 200);
+	assert.equal(mediaGetRes.headers.get("content-type"), "application/octet-stream");
+	assert.equal(mediaGetRes.headers.get("cache-control"), "private, max-age=3600");
+	assert.deepEqual(Array.from(new Uint8Array(await mediaGetRes.arrayBuffer())), [1, 2, 3, 4]);
 });
 
 test("worker.fetch enforces auth, method checks, bounded reads, and JSON validation on /api/dispatch and /api/jobs", async () => {

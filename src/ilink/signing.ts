@@ -1,9 +1,12 @@
 /**
  * Request signing between the iLink relay and the durable host, in both
- * directions. Works with WebCrypto, so the same code runs in Node and Workers.
+ * directions. Uses incremental `node:crypto` HMAC (available on Node and
+ * Cloudflare Workers via `nodejs_compat`) so payloads are never copied into
+ * a concatenated buffer.
  */
 
-import { hmacSha256Hex, tokenEquals } from "../webcrypto-auth.ts";
+import { createHmac } from "node:crypto";
+import { tokenEquals } from "../webcrypto-auth.ts";
 
 export const ILINK_SIGNATURE_HEADER = "x-pig-ilink-signature";
 export const ILINK_TIMESTAMP_HEADER = "x-pig-ilink-timestamp";
@@ -17,21 +20,39 @@ export interface SignedRequestParts {
 	timestamp: number;
 }
 
-const encoder = new TextEncoder();
+export interface IlinkRequestHmac {
+	update(chunk: string | Uint8Array): void;
+	digestHex(): string;
+	verify(signatureHex: string): boolean;
+}
 
-function canonicalBytes(parts: SignedRequestParts): Uint8Array<ArrayBuffer> {
-	const prefix = encoder.encode(
-		`${parts.timestamp}\n${parts.method.toUpperCase()}\n${parts.path}\n`,
-	);
-	const payload = typeof parts.body === "string" ? encoder.encode(parts.body) : parts.body;
-	const combined = new Uint8Array(prefix.byteLength + payload.byteLength);
-	combined.set(prefix, 0);
-	combined.set(payload, prefix.byteLength);
-	return combined;
+function canonicalPrefix(parts: Omit<SignedRequestParts, "body">): string {
+	return `${parts.timestamp}\n${parts.method.toUpperCase()}\n${parts.path}\n`;
+}
+
+export function createIlinkRequestHmac(
+	secret: string,
+	parts: Omit<SignedRequestParts, "body">,
+): IlinkRequestHmac {
+	const hmac = createHmac("sha256", secret);
+	hmac.update(canonicalPrefix(parts));
+	return {
+		update(chunk) {
+			hmac.update(chunk);
+		},
+		digestHex() {
+			return hmac.digest("hex");
+		},
+		verify(signatureHex) {
+			return tokenEquals(hmac.digest("hex"), signatureHex);
+		},
+	};
 }
 
 export async function signIlinkRequest(secret: string, parts: SignedRequestParts): Promise<string> {
-	return `sha256=${await hmacSha256Hex(secret, canonicalBytes(parts))}`;
+	const hmac = createIlinkRequestHmac(secret, parts);
+	hmac.update(parts.body);
+	return `sha256=${hmac.digestHex()}`;
 }
 
 export async function signedIlinkHeaders(
@@ -89,14 +110,11 @@ export async function verifyIlinkRequest(
 	if (!secret) return false;
 	const headers = validateIlinkRequestHeaders(input);
 	if (!headers) return false;
-	const expected = await hmacSha256Hex(
-		secret,
-		canonicalBytes({
-			method: input.method,
-			path: input.path,
-			body: input.body,
-			timestamp: headers.timestamp,
-		}),
-	);
-	return tokenEquals(expected, headers.signatureHex);
+	const hmac = createIlinkRequestHmac(secret, {
+		method: input.method,
+		path: input.path,
+		timestamp: headers.timestamp,
+	});
+	hmac.update(input.body);
+	return hmac.verify(headers.signatureHex);
 }

@@ -5,9 +5,15 @@ export type IlinkAccountStatus = "unconfigured" | "active" | "expired";
 /** Who may start a model turn: everyone, an explicit list, or only the login owner. */
 export type IlinkAllowedUsers = "*" | readonly string[] | null;
 
+export interface IlinkMediaObject {
+	body: ArrayBuffer | ReadableStream<Uint8Array>;
+	contentType: string;
+	size?: number;
+}
+
 export interface IlinkMediaStore {
 	put(key: string, data: ArrayBuffer, contentType: string): Promise<void>;
-	get(key: string): Promise<{ body: ArrayBuffer; contentType: string } | null>;
+	get(key: string): Promise<IlinkMediaObject | null>;
 }
 
 export interface IlinkUpdateBatch {
