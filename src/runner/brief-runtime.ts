@@ -214,6 +214,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 		refs: string[],
 		control: ActiveBriefControl,
 		run: (paths: PreparedBriefMirror) => Promise<T>,
+		expectedCommits?: Readonly<Record<string, string>>,
 	): Promise<T> => {
 		const briefDir = join(this.deps.workspaceRoot, "briefs", safeBriefDirName(brief.briefId));
 		const repoDir = join(briefDir, "repo");
@@ -228,6 +229,7 @@ export class RunnerBriefRuntime implements RunnerBriefExecutorHandle {
 					remoteUrl,
 					refs,
 					auth: { token: brief.gitToken, askpassPath },
+					expectedCommits,
 					signal: control.controller.signal,
 				}),
 			);

@@ -273,6 +273,10 @@ export async function executeReviewBrief(
 					...(run.cacheMetrics ? { cacheMetrics: run.cacheMetrics } : {}),
 				};
 			},
+			{
+				[brief.baseRef]: brief.baseSha,
+				[prHeadRef]: brief.headSha,
+			},
 		);
 	} catch (error) {
 		return caughtBriefResult(reviewBriefResult(brief.briefId), {

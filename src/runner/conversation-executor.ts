@@ -43,6 +43,7 @@ export type WithPreparedBriefMirror = <T>(
 	refs: string[],
 	control: ActiveBriefControl,
 	run: (paths: PreparedBriefMirror) => Promise<T>,
+	expectedCommits?: Readonly<Record<string, string>>,
 ) => Promise<T>;
 
 export interface SandboxBinding {
