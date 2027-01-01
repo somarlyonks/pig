@@ -16,7 +16,7 @@ import {
 	patchBoundedIndex,
 	upsertBoundedIndex,
 } from "./summary-index.ts";
-import type { JobTaskInput } from "./task-types.ts";
+import type { JobRuntime, JobTaskInput } from "./task-types.ts";
 
 export function jobKey(taskId: TaskId): string {
 	return String(taskId);
@@ -29,6 +29,20 @@ export async function readJobDoc(
 ): Promise<JobDocValue> {
 	const value = await harness.snapshot(JobDoc, jobKey(taskId), context);
 	return value ? { ...emptyJobDoc(), ...value } : emptyJobDoc();
+}
+
+export async function mutateJobDoc(
+	taskId: TaskId,
+	runtime: JobRuntime,
+	context: Context,
+	mutate: (doc: JobDocValue) => void,
+): Promise<void> {
+	await runtime.commit(async (tx) => {
+		const doc = await tx.doc(JobDoc, jobKey(taskId), null);
+		mutate(doc);
+		doc.updatedAt = runtime.now();
+		return undefined;
+	}, context);
 }
 
 export function resolvedJobKind(

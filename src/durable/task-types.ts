@@ -1,4 +1,5 @@
 import type { JsonValue } from "@earendil-works/chord/json";
+import type { RunningTask, TaskRuntime } from "@earendil-works/pi-durable";
 import type { JobRequest } from "../jobs/types.ts";
 
 export const JOB_TASK_NAME = "pig.job";
@@ -42,3 +43,8 @@ export interface JobTaskResult {
 	summary: string;
 	result: Record<string, JsonValue>;
 }
+
+export type JobTask = RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>;
+export type JobRuntime = TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>;
+export type JobTx = Parameters<Parameters<JobRuntime["commit"]>[0]>[0];
+export type JobTransition = Awaited<ReturnType<Parameters<JobRuntime["commit"]>[0]>>;
