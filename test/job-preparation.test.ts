@@ -18,8 +18,12 @@ import {
 	runHandler,
 	type PreparedJob,
 } from "../src/durable/job-preparation.ts";
-import type { JobRuntime, JobTask, JobTx } from "../src/durable/job-scheduling.ts";
-import { CODING_NEEDS_HOST_MESSAGE } from "../src/durable/task-types.ts";
+import {
+	CODING_NEEDS_HOST_MESSAGE,
+	type JobRuntime,
+	type JobTask,
+	type JobTx,
+} from "../src/durable/task-types.ts";
 import type { GitHubClient, GitHubClients } from "../src/github/app.ts";
 import type { RepositoryInfo } from "../src/github/repo.ts";
 import { PermanentJobError } from "../src/jobs/errors.ts";

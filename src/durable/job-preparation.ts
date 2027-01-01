@@ -31,11 +31,10 @@ import { assertAuthorized, lookupCollaboratorPermission } from "./authorization.
 import type { CodingAttemptSession, CodingHostAdapter } from "./coding-host.ts";
 import { appendEvent, type JobDocValue } from "./docs.ts";
 import { ackText, shouldAck } from "./failure.ts";
-import { jobKey } from "./job-docs.ts";
-import { mutateJobDoc, type JobRuntime, type JobTask } from "./job-scheduling.ts";
+import { jobKey, mutateJobDoc } from "./job-docs.ts";
 import { ModelResolutionError, resolveModel } from "./model-resolution.ts";
 import type { ProgressComment } from "./progress.ts";
-import { CODING_NEEDS_HOST_MESSAGE } from "./task-types.ts";
+import { CODING_NEEDS_HOST_MESSAGE, type JobRuntime, type JobTask } from "./task-types.ts";
 
 export type InstallationTokenLookup = (installationId: number) => Promise<string>;
 

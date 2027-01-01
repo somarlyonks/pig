@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai/models";
-import type { RunningTask, TaskId, TaskRuntime } from "@earendil-works/pi-durable";
+import type { TaskId } from "@earendil-works/pi-durable";
 import type { AppConfig } from "../config.ts";
 import type { JobRequest } from "../jobs/types.ts";
 import type { Logger } from "../logger.ts";
@@ -39,12 +39,13 @@ import {
 	type JobSchedule,
 	type JobSchedulePolicy,
 } from "./schedule.ts";
-import type { JobTaskCheckpoint, JobTaskInput, JobTaskResult } from "./task-types.ts";
-
-export type JobTask = RunningTask<JobTaskInput, JobTaskCheckpoint, JobTaskResult>;
-export type JobRuntime = TaskRuntime<JobTaskInput, JobTaskCheckpoint, JobTaskResult, object>;
-export type JobTx = Parameters<Parameters<JobRuntime["commit"]>[0]>[0];
-export type JobTransition = Awaited<ReturnType<Parameters<JobRuntime["commit"]>[0]>>;
+import type {
+	JobRuntime,
+	JobTask,
+	JobTaskCheckpoint,
+	JobTransition,
+	JobTx,
+} from "./task-types.ts";
 
 export interface SchedulingDeps {
 	config: JobSchedulePolicy;
@@ -95,20 +96,6 @@ export async function applyJobDocUpdate(params: {
 		fallbackIndexEntry(params.task, doc),
 	);
 	return doc;
-}
-
-export async function mutateJobDoc(
-	taskId: TaskId,
-	runtime: JobRuntime,
-	context: Context,
-	mutate: (doc: JobDocValue) => void,
-): Promise<void> {
-	await runtime.commit(async (tx) => {
-		const doc = await tx.doc(JobDoc, jobKey(taskId), null);
-		mutate(doc);
-		doc.updatedAt = runtime.now();
-		return undefined;
-	}, context);
 }
 
 export async function commitJobUpdate(

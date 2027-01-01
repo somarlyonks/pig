@@ -25,7 +25,7 @@ import {
 } from "./coding-host.ts";
 import type { JobDocValue } from "./docs.ts";
 import { backoffForAttempt, shouldReportFailure } from "./failure.ts";
-import { jobKey, readJobDoc, resolvedJobKind } from "./job-docs.ts";
+import { jobKey, mutateJobDoc, readJobDoc, resolvedJobKind } from "./job-docs.ts";
 import {
 	ackAndResolveSettings,
 	authorizeRepository,
@@ -37,14 +37,17 @@ import {
 import {
 	commitJobUpdate,
 	markJobRunning,
-	mutateJobDoc,
 	resolveIntentAndChain,
 	waitForPredecessor,
-	type JobRuntime,
-	type JobTask,
 } from "./job-scheduling.ts";
 import { ProgressComment } from "./progress.ts";
-import type { JobTaskCheckpoint, JobTaskInput, JobTaskResult } from "./task-types.ts";
+import type {
+	JobRuntime,
+	JobTask,
+	JobTaskCheckpoint,
+	JobTaskInput,
+	JobTaskResult,
+} from "./task-types.ts";
 
 export type { JobTaskInput, JobTaskCheckpoint, JobTaskResult };
 

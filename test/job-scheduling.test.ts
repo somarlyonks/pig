@@ -20,14 +20,17 @@ import {
 	collectLivePoolHolders,
 	pendingPredecessors,
 	waitForPredecessor,
-	type JobRuntime,
-	type JobTask,
-	type JobTransition,
-	type JobTx,
 } from "../src/durable/job-scheduling.ts";
 import { jobKey } from "../src/durable/job-docs.ts";
 import { poolWaitBackstopMs } from "../src/durable/schedule.ts";
-import type { JobTaskCheckpoint, JobTaskInput } from "../src/durable/task-types.ts";
+import type {
+	JobRuntime,
+	JobTask,
+	JobTaskCheckpoint,
+	JobTaskInput,
+	JobTransition,
+	JobTx,
+} from "../src/durable/task-types.ts";
 import { repoKey } from "../src/repositories.ts";
 
 interface FakeTaskRecord {
