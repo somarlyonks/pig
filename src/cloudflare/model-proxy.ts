@@ -90,6 +90,13 @@ const HOP_BY_HOP_HEADERS = new Set([
 	"content-length",
 ]);
 
+const STRIPPED_RESPONSE_HEADERS = new Set([
+	"transfer-encoding",
+	"connection",
+	"content-length",
+	"content-encoding",
+]);
+
 /**
  * Different pi-ai API clients transmit the provider key in different headers
  * (`Authorization: Bearer`, `x-api-key`, or `x-goog-api-key`). Accept the
@@ -159,19 +166,10 @@ function buildForwardHeaders(request: Request, target: UpstreamTarget): Headers 
 	return headers;
 }
 
-/**
- * Proxies authenticated model API requests from the trusted runner to the
- * Worker's configured model provider/gateway so provider API keys never leave
- * Cloudflare. Streams responses directly for SSE compatibility.
- */
-export async function handleRunnerModelProxy(
-	request: Request,
-	env: ModelProxyEnv,
+function resolveProxyRequest(
 	url: URL,
-	fetchImpl: typeof fetch = fetch,
-): Promise<Response> {
-	const denied = await requireRunnerBearer(request, env.PIG_RUNNER_TOKEN, extractRunnerToken);
-	if (denied) return denied;
+	env: ModelProxyEnv,
+): { target: UpstreamTarget; upstreamUrl: string } | Response {
 	if (!url.pathname.startsWith(RUNNER_MODEL_PROXY_PREFIX)) {
 		return Response.json({ error: "not found" }, { status: 404 });
 	}
@@ -192,15 +190,22 @@ export async function handleRunnerModelProxy(
 			{ status: 404 },
 		);
 	}
-
 	// Avoid duplicating a version prefix like `/v1/v1/...` when a provider base URL
 	// already ends with `/v1` and a client appends `v1/...`.
 	const normalizedSubpath =
 		target.baseUrl.endsWith("/v1") && subpath.startsWith("v1/")
 			? subpath.slice(3)
 			: subpath;
-	const upstreamUrl = `${target.baseUrl}/${normalizedSubpath}${url.search}`;
-	const headers = buildForwardHeaders(request, target);
+	return {
+		target,
+		upstreamUrl: `${target.baseUrl}/${normalizedSubpath}${url.search}`,
+	};
+}
+
+async function prepareUpstreamBody(
+	request: Request,
+	headers: Headers,
+): Promise<{ init: RequestInit & { duplex?: "half" }; streamingBody: ReadableStream<Uint8Array> | undefined } | Response> {
 	const declaredLength = parseContentLength(request.headers.get("content-length"));
 	if (declaredLength !== null && declaredLength > MAX_MODEL_PROXY_BODY_BYTES) {
 		await request.body?.cancel().catch(() => {});
@@ -237,25 +242,13 @@ export async function handleRunnerModelProxy(
 		...(body !== undefined ? { body } : {}),
 		...(streamingBody !== undefined ? { duplex: "half" } : {}),
 	};
+	return { init, streamingBody };
+}
 
-	let upstream: Response;
-	try {
-		upstream = await fetchImpl(upstreamUrl, init);
-	} catch (error) {
-		await streamingBody?.cancel().catch(() => {});
-		throw error;
-	}
+function buildProxyResponse(upstream: Response): Response {
 	const responseHeaders = new Headers();
 	upstream.headers.forEach((value, key) => {
-		const lower = key.toLowerCase();
-		if (
-			lower === "transfer-encoding" ||
-			lower === "connection" ||
-			lower === "content-length" ||
-			lower === "content-encoding"
-		) {
-			return;
-		}
+		if (STRIPPED_RESPONSE_HEADERS.has(key.toLowerCase())) return;
 		responseHeaders.set(key, value);
 	});
 	responseHeaders.set("cache-control", "no-store");
@@ -264,4 +257,35 @@ export async function handleRunnerModelProxy(
 		statusText: upstream.statusText,
 		headers: responseHeaders,
 	});
+}
+
+/**
+ * Proxies authenticated model API requests from the trusted runner to the
+ * Worker's configured model provider/gateway so provider API keys never leave
+ * Cloudflare. Streams responses directly for SSE compatibility.
+ */
+export async function handleRunnerModelProxy(
+	request: Request,
+	env: ModelProxyEnv,
+	url: URL,
+	fetchImpl: typeof fetch = fetch,
+): Promise<Response> {
+	const denied = await requireRunnerBearer(request, env.PIG_RUNNER_TOKEN, extractRunnerToken);
+	if (denied) return denied;
+
+	const resolved = resolveProxyRequest(url, env);
+	if (resolved instanceof Response) return resolved;
+
+	const headers = buildForwardHeaders(request, resolved.target);
+	const prepared = await prepareUpstreamBody(request, headers);
+	if (prepared instanceof Response) return prepared;
+
+	let upstream: Response;
+	try {
+		upstream = await fetchImpl(resolved.upstreamUrl, prepared.init);
+	} catch (error) {
+		await prepared.streamingBody?.cancel().catch(() => {});
+		throw error;
+	}
+	return buildProxyResponse(upstream);
 }
