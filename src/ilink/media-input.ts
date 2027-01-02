@@ -44,21 +44,14 @@ function filterInlineImageRefs(media: readonly IlinkMediaRef[]): IlinkMediaRef[]
 	);
 }
 
-async function decodeInlineImage(
+async function loadInlineImage(
+	mediaStore: IlinkMediaStore,
 	ref: IlinkMediaRef,
-	result: PromiseSettledResult<IlinkMediaObject | null>,
 	logger: Logger,
 ): Promise<ImageContent | null> {
-	if (result.status === "rejected") {
-		logger.warn("Could not read WeChat image from R2 for model input", {
-			key: ref.key,
-			error: errorMessage(result.reason),
-		});
-		return null;
-	}
-	const object = result.value;
-	if (!object) return null;
 	try {
+		const object = await mediaStore.get(ref.key);
+		if (!object) return null;
 		const body = await readInlineImageBody(object);
 		if (!body) return null;
 		return {
@@ -80,18 +73,10 @@ async function loadInlineImageBatch(
 	candidates: readonly IlinkMediaRef[],
 	logger: Logger,
 ): Promise<ImageContent[]> {
-	const results = await Promise.allSettled(
-		candidates.map((ref) => Promise.resolve().then(() => mediaStore.get(ref.key))),
+	const results = await Promise.all(
+		candidates.map((ref) => loadInlineImage(mediaStore, ref, logger)),
 	);
-	const images: ImageContent[] = [];
-	for (let index = 0; index < candidates.length; index += 1) {
-		const ref = candidates[index];
-		const result = results[index];
-		if (!ref || !result) continue;
-		const decoded = await decodeInlineImage(ref, result, logger);
-		if (decoded) images.push(decoded);
-	}
-	return images;
+	return results.filter((image): image is ImageContent => image !== null);
 }
 
 export async function buildUserInput(
