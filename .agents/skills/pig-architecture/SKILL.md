@@ -51,7 +51,7 @@ Control jobs (`help`, `cancel`, notices) bypass all lanes and concurrency pools.
 
 - Command parsing / webhook planning: `src/webhooks/commands.ts`, `src/webhooks/plan.ts`
 - Admission, dedupe, lane chains & concurrency pools: `src/durable/admission.ts`, `src/durable/schedule.ts`
-- Host-neutral job lifecycle: `src/durable/job-task.ts` (task phases, retries, aborts, finalization, and progress delivery), `src/durable/job-scheduling.ts` (transactional lane chaining, concurrency pool slots/waiters, intent chaining, and `JobDoc`/index commits), and `src/durable/job-preparation.ts` (token lookup, repository authorization, settings/model resolution, and handler context building)
+- Host-neutral job lifecycle: `src/durable/job-task.ts` (task phases, retries, aborts, finalization, and progress delivery), `src/durable/job-scheduling.ts` / `src/durable/pool-scheduling.ts` / `src/durable/intent-scheduling.ts` (transactional lane chaining, concurrency pool slots/waiters, intent chaining, and `JobDoc`/index commits), and `src/durable/job-preparation.ts` (token lookup, repository authorization, settings/model resolution, and handler context building)
 - Model runtime and `PIG_MODEL` resolution: `src/durable/models.ts`; OpenAI-compatible endpoint declaration: `src/durable/model-gateway.ts`
 - Coding execution port: `src/jobs/brief.ts`; in-process runner: `src/durable/local-brief.ts`; remote runner: `src/durable/remote-brief.ts`
 - Work artifact rules (result parsing, `.pig` stripping, workflow revert, commit message, force policy, stale-head retry): `src/jobs/work-artifact.ts`, run over a `WorkArtifactWorkspace`. A `JobWorkspace` extends that port with checkout lifecycle; the runner's checkout (`src/durable/repo-workspace.ts`) satisfies the same port directly.

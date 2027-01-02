@@ -19,6 +19,7 @@ import {
 	clearPredecessors,
 	collectLivePoolHolders,
 	pendingPredecessors,
+	promotePoolWaiters,
 	waitForPredecessor,
 } from "../src/durable/job-scheduling.ts";
 import { jobKey } from "../src/durable/job-docs.ts";
@@ -447,4 +448,68 @@ test("waitForPredecessor waits only when at least one predecessor is non-termina
 		policy: "allSettled",
 		checkpoint: { phase: "run", previousTaskId: null, attempt: 1 },
 	});
+});
+
+test("promotePoolWaiters preserves FIFO position, deduplicates waiters, and skips self when allowSelfAcquire is false", async () => {
+	const store = createFakeStore(400_000);
+	const repoDoc = makeRepoDoc();
+	repoDoc.poolWaiters = { review: [10, 10, 20, 30, 20] };
+	store.tasks.set(10, {
+		id: 10 as TaskId,
+		state: { status: "sleeping", until: 500_000, checkpoint: { poolWaitKey: "review:1" } },
+	});
+	store.tasks.set(30, {
+		id: 30 as TaskId,
+		state: { status: "sleeping", until: 500_000, checkpoint: { poolWaitKey: "review:2" } },
+	});
+
+	// Pool full: self (20) stays at its existing FIFO position (index 1) and duplicates are collapsed
+	const full = await promotePoolWaiters({
+		tx: store.tx,
+		repoDoc,
+		pool: "review",
+		limit: 1,
+		liveHolders: [99],
+		selfId: 20,
+		now: 400_000,
+		allowSelfAcquire: true,
+	});
+	assert.equal(full.selfAcquired, false);
+	assert.equal(full.queueIndex, 1);
+	assert.deepEqual(full.signalsToSend, []);
+	assert.deepEqual(repoDoc.poolWaiters?.review, [10, 20, 30]);
+
+	// One slot opens: 10 is promoted first (strict FIFO), 20 moves to index 0
+	const oneOpen = await promotePoolWaiters({
+		tx: store.tx,
+		repoDoc,
+		pool: "review",
+		limit: 1,
+		liveHolders: [],
+		selfId: 20,
+		now: 400_000,
+		allowSelfAcquire: true,
+	});
+	assert.equal(oneOpen.selfAcquired, false);
+	assert.equal(oneOpen.queueIndex, 0);
+	assert.deepEqual(oneOpen.signalsToSend, [{ taskId: 10 as TaskId, key: "review:1" }]);
+	assert.deepEqual(repoDoc.activeSlots.review, [10]);
+	assert.deepEqual(repoDoc.poolWaiters?.review, [20, 30]);
+
+	// allowSelfAcquire: false skips self (20) and promotes 30
+	const transfer = await promotePoolWaiters({
+		tx: store.tx,
+		repoDoc,
+		pool: "review",
+		limit: 1,
+		liveHolders: [],
+		selfId: 20,
+		now: 400_000,
+		allowSelfAcquire: false,
+	});
+	assert.equal(transfer.selfAcquired, false);
+	assert.equal(transfer.queueIndex, -1);
+	assert.deepEqual(transfer.signalsToSend, [{ taskId: 30 as TaskId, key: "review:2" }]);
+	assert.deepEqual(repoDoc.activeSlots.review, [30]);
+	assert.equal(repoDoc.poolWaiters?.review, undefined);
 });
