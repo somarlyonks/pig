@@ -1,14 +1,14 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { errorMessage } from "../../error-text.ts";
-import { asRecord } from "../../json.ts";
 import type { Logger } from "../../logger.ts";
 import type { IlinkOutboxItem } from "../sender.ts";
 import {
 	ILINK_SIGNATURE_HEADER,
 	ILINK_TIMESTAMP_HEADER,
-	hasValidIlinkRequestHeaders,
-	verifyIlinkRequest,
+	createIlinkRequestHmac,
+	validateIlinkRequestHeaders,
 } from "../signing.ts";
+import { parseJsonObject } from "../wire.ts";
 import { RelayDeliveryError, type RelayStatus } from "./session-state.ts";
 
 export const MAX_RELAY_HTTP_BODY_BYTES = 64 * 1024;
@@ -57,26 +57,20 @@ function headerValue(value: string | string[] | undefined): string | null {
 	return null;
 }
 
-async function readBody(request: IncomingMessage): Promise<string> {
+async function readBody(
+	request: IncomingMessage,
+	onChunk: (chunk: Uint8Array) => void,
+): Promise<string> {
 	const chunks: Buffer[] = [];
 	let size = 0;
 	for await (const chunk of request) {
 		const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 		size += buffer.length;
 		if (size > MAX_RELAY_HTTP_BODY_BYTES) throw new RelayHttpError(413, "request body too large");
+		onChunk(buffer);
 		chunks.push(buffer);
 	}
 	return Buffer.concat(chunks).toString("utf8");
-}
-
-function parseObject(text: string): Record<string, unknown> {
-	try {
-		const record = asRecord(JSON.parse(text));
-		if (record) return record;
-	} catch {
-		// fall through
-	}
-	throw new RelayHttpError(400, "JSON object required");
 }
 
 function requiredString(body: Record<string, unknown>, key: string, max: number): string {
@@ -147,23 +141,26 @@ export function createRelayRequestHandler(
 		if (request.method !== "POST" || (path !== "/send" && path !== "/typing")) {
 			throw new RelayHttpError(404, "not found");
 		}
-		const timestamp = headerValue(request.headers[ILINK_TIMESTAMP_HEADER]);
-		const signature = headerValue(request.headers[ILINK_SIGNATURE_HEADER]);
-		const requestNow = now();
-		if (!hasValidIlinkRequestHeaders({ timestamp, signature, now: requestNow })) {
+		const headers = validateIlinkRequestHeaders({
+			timestamp: headerValue(request.headers[ILINK_TIMESTAMP_HEADER]),
+			signature: headerValue(request.headers[ILINK_SIGNATURE_HEADER]),
+			now: now(),
+		});
+		if (!options.secret || !headers) {
 			throw new RelayHttpError(401, "invalid signature");
 		}
-		const text = await readBody(request);
-		const verified = await verifyIlinkRequest(options.secret, {
+		const hmac = createIlinkRequestHmac(options.secret, {
 			method: "POST",
 			path,
-			body: text,
-			timestamp,
-			signature,
-			now: requestNow,
+			timestamp: headers.timestamp,
 		});
-		if (!verified) throw new RelayHttpError(401, "invalid signature");
-		sendJson(response, 200, await handleInboundHttp(path, parseObject(text)));
+		const text = await readBody(request, (chunk) => hmac.update(chunk));
+		if (!hmac.verify(headers.signatureHex)) {
+			throw new RelayHttpError(401, "invalid signature");
+		}
+		const body = parseJsonObject(text);
+		if (!body) throw new RelayHttpError(400, "JSON object required");
+		sendJson(response, 200, await handleInboundHttp(path, body));
 	}
 
 	return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {

@@ -20,12 +20,9 @@ import {
 } from "../src/cloudflare/ilink-config.ts";
 import { isAllowedPeer, type IlinkMediaStore } from "../src/ilink/contracts.ts";
 import { createIlinkGitHubTools, type IlinkGitHubBridge } from "../src/ilink/github-tools.ts";
-import {
-	ILINK_ROUTE_PREFIX,
-	handleIlinkDoRequest,
-	ilinkDoRequest,
-	routeIlinkRequest,
-} from "../src/ilink/http.ts";
+import { handleIlinkDoRequest } from "../src/ilink/do-http.ts";
+import { ILINK_ROUTE_PREFIX, routeIlinkRequest } from "../src/ilink/http.ts";
+import { ilinkDoRequest } from "../src/ilink/wire.ts";
 import {
 	formatForWechat,
 	isInboundMessage,
@@ -600,6 +597,22 @@ test("HTTP router verifies signatures and admin auth before forwarding to accoun
 			new Request(`https://worker.test${ILINK_ROUTE_PREFIX}../state`),
 		);
 		assert.equal(badAccount.status, 404);
+
+		const badAccountChars = await dispatch(
+			new Request(`https://worker.test${ILINK_ROUTE_PREFIX}bad.account/state`),
+		);
+		assert.equal(badAccountChars.status, 404);
+
+		// Method mismatch returns 405 across turns, media, and relay operations
+		for (const [method, path] of [
+			["POST", `${ILINK_ROUTE_PREFIX}default/turns`],
+			["POST", `${ILINK_ROUTE_PREFIX}default/state`],
+			["DELETE", `${ILINK_ROUTE_PREFIX}default/media/img-1.png`],
+		] as const) {
+			const wrongMethod = await dispatch(new Request(`https://worker.test${path}`, { method }));
+			assert.equal(wrongMethod.status, 405, `${method} ${path}`);
+			assert.deepEqual(await wrongMethod.json(), { error: "method not allowed" });
+		}
 
 		// Admin turns without bearer token rejected
 		const unauthAdmin = await dispatch(

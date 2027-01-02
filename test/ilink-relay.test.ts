@@ -678,7 +678,33 @@ test("startRelayHttpServer maps delivery errors, validates signed requests, and 
 		});
 		assert.equal(validOversized.status, 413);
 
-		// 5. Valid signed /send delivers item and returns 200
+		// 5. Bad signature with well-formed headers returns 401; non-object JSON returns 400
+		const badSigRes = await fetch(`${baseUrl}/send`, {
+			method: "POST",
+			headers: {
+				[ILINK_TIMESTAMP_HEADER]: String(nowMs),
+				[ILINK_SIGNATURE_HEADER]: `sha256=${"0".repeat(64)}`,
+			},
+			body: JSON.stringify({ peerId: "peer@im.wechat" }),
+		});
+		assert.equal(badSigRes.status, 401);
+		assert.deepEqual(await badSigRes.json(), { error: "invalid signature" });
+
+		const nonObjectBody = JSON.stringify(["not", "an", "object"]);
+		const nonObjectHeaders = await signedIlinkHeaders(
+			secret,
+			{ method: "POST", path: "/send", body: nonObjectBody },
+			nowMs,
+		);
+		const nonObjectRes = await fetch(`${baseUrl}/send`, {
+			method: "POST",
+			headers: nonObjectHeaders,
+			body: nonObjectBody,
+		});
+		assert.equal(nonObjectRes.status, 400);
+		assert.deepEqual(await nonObjectRes.json(), { error: "JSON object required" });
+
+		// 6. Valid signed /send delivers item and returns 200
 		const sendBody = JSON.stringify({
 			peerId: "peer@im.wechat",
 			contextToken: "ctx-send",
