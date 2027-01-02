@@ -207,3 +207,36 @@ test("falls back with Invalid YAML on malformed syntax", () => {
 	}
 });
 
+test("warns on invalid permissions.allow usernames while keeping valid deduplicated entries", () => {
+	const defaults = defaultRepoConfig();
+	const tooLong = "a".repeat(40);
+	const result = parseRepoConfig(
+		`permissions:
+  allow:
+    - " Alice "
+    - -leading-hyphen
+    - bad_underscore
+    - ""
+    - ${tooLong}
+    - alice
+    - bob-1
+`,
+		defaults,
+	);
+	assert.deepEqual(result.config.permissions.allow, ["alice", "bob-1"]);
+	assert.deepEqual(result.warnings, ["permissions.allow contains invalid GitHub usernames"]);
+});
+
+test("warns and keeps defaults when permissions.allow contains non-string entries", () => {
+	const defaults = defaultRepoConfig();
+	defaults.permissions.allow = ["existing"];
+	const result = parseRepoConfig(
+		`permissions:
+  allow: [alice, 123]
+`,
+		defaults,
+	);
+	assert.deepEqual(result.config.permissions.allow, ["existing"]);
+	assert.deepEqual(result.warnings, ["permissions.allow must be a list of GitHub usernames"]);
+});
+

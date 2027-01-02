@@ -66,6 +66,137 @@ function isValidBranchPrefix(prefix: string): boolean {
 	);
 }
 
+const GITHUB_USERNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+
+interface SectionReader {
+	str(key: string): string | null | undefined;
+	bool(key: string, fallback: boolean): boolean;
+	int(key: string, min: number, max: number, fallback: number): number;
+}
+
+function createSectionReader(
+	root: Record<string, unknown>,
+	prefix: string,
+	warnings: string[],
+): SectionReader | null {
+	const raw = asRecord(root[prefix]);
+	if (!raw) return null;
+	return {
+		str(key: string): string | null | undefined {
+			const value = raw[key];
+			if (value === undefined) return undefined;
+			if (typeof value !== "string") {
+				warnings.push(`${prefix}.${key} must be a string`);
+				return undefined;
+			}
+			const trimmed = value.trim();
+			return trimmed === "" ? null : trimmed;
+		},
+		bool(key: string, fallback: boolean): boolean {
+			const value = raw[key];
+			if (value === undefined) return fallback;
+			if (typeof value !== "boolean") {
+				warnings.push(`${prefix}.${key} must be true or false`);
+				return fallback;
+			}
+			return value;
+		},
+		int(key: string, min: number, max: number, fallback: number): number {
+			const value = raw[key];
+			if (value === undefined) return fallback;
+			if (!Number.isInteger(value) || (value as number) < min || (value as number) > max) {
+				warnings.push(`${prefix}.${key} must be an integer between ${min} and ${max}`);
+				return fallback;
+			}
+			return value as number;
+		},
+	};
+}
+
+function isRequestChangesPolicy(value: string | null): value is RequestChangesPolicy {
+	return value === "blocker" || value === "any" || value === "never";
+}
+
+function applyAgentConfig(
+	root: Record<string, unknown>,
+	config: RepoConfig,
+	warnings: string[],
+): void {
+	const agent = createSectionReader(root, "agent", warnings);
+	if (!agent) return;
+	const model = agent.str("model");
+	if (model !== undefined) config.agent.model = model;
+	const thinking = agent.str("thinking");
+	if (thinking !== undefined) config.agent.thinking = thinking;
+	config.agent.timeoutMinutes = agent.int("timeout_minutes", 1, 1440, config.agent.timeoutMinutes);
+}
+
+function applyReviewConfig(
+	root: Record<string, unknown>,
+	config: RepoConfig,
+	warnings: string[],
+): void {
+	const review = createSectionReader(root, "review", warnings);
+	if (!review) return;
+	config.review.auto = review.bool("auto", config.review.auto);
+	config.review.skipDrafts = review.bool("skip_drafts", config.review.skipDrafts);
+	const requestChangesOn = review.str("request_changes_on");
+	if (requestChangesOn !== undefined) {
+		if (isRequestChangesPolicy(requestChangesOn)) {
+			config.review.requestChangesOn = requestChangesOn;
+		} else {
+			warnings.push("review.request_changes_on must be blocker, any, or never");
+		}
+	}
+	config.review.allowApprove = review.bool("allow_approve", config.review.allowApprove);
+	config.review.maxFindings = review.int("max_findings", 1, 50, config.review.maxFindings);
+}
+
+function applyWorkConfig(
+	root: Record<string, unknown>,
+	config: RepoConfig,
+	warnings: string[],
+): void {
+	const work = createSectionReader(root, "work", warnings);
+	if (!work) return;
+	const branchPrefix = work.str("branch_prefix");
+	if (branchPrefix !== undefined) {
+		if (branchPrefix && isValidBranchPrefix(branchPrefix)) {
+			config.work.branchPrefix = branchPrefix;
+		} else {
+			warnings.push(
+				"work.branch_prefix must be a safe branch prefix ending in / (letters, digits, . _ - /)",
+			);
+		}
+	}
+	config.work.allowWorkflowChanges = work.bool(
+		"allow_workflow_changes",
+		config.work.allowWorkflowChanges,
+	);
+}
+
+function applyPermissionsConfig(
+	root: Record<string, unknown>,
+	config: RepoConfig,
+	warnings: string[],
+): void {
+	const permissions = asRecord(root.permissions);
+	if (!permissions || permissions.allow === undefined) return;
+	const allow = permissions.allow;
+	if (!Array.isArray(allow) || allow.some((entry) => typeof entry !== "string")) {
+		warnings.push("permissions.allow must be a list of GitHub usernames");
+		return;
+	}
+	const names = allow
+		.map((entry) => (entry as string).trim())
+		.filter((entry) => GITHUB_USERNAME_RE.test(entry))
+		.map((entry) => entry.toLowerCase());
+	if (names.length !== allow.length) {
+		warnings.push("permissions.allow contains invalid GitHub usernames");
+	}
+	config.permissions.allow = [...new Set(names)];
+}
+
 export function parseRepoConfig(text: string, defaults: RepoConfig): RepoConfigResult {
 	const warnings: string[] = [];
 	if (text.trim() === "") {
@@ -94,108 +225,14 @@ export function parseRepoConfig(text: string, defaults: RepoConfig): RepoConfigR
 		permissions: { allow: [...defaults.permissions.allow] },
 	};
 
-	const section = (prefix: string) => {
-		const raw = asRecord(root[prefix]);
-		if (!raw) return null;
-		return {
-			str(key: string): string | null | undefined {
-				const value = raw[key];
-				if (value === undefined) return undefined;
-				if (typeof value !== "string") {
-					warnings.push(`${prefix}.${key} must be a string`);
-					return undefined;
-				}
-				const trimmed = value.trim();
-				return trimmed === "" ? null : trimmed;
-			},
-			bool(key: string, fallback: boolean): boolean {
-				const value = raw[key];
-				if (value === undefined) return fallback;
-				if (typeof value !== "boolean") {
-					warnings.push(`${prefix}.${key} must be true or false`);
-					return fallback;
-				}
-				return value;
-			},
-			int(key: string, min: number, max: number, fallback: number): number {
-				const value = raw[key];
-				if (value === undefined) return fallback;
-				if (!Number.isInteger(value) || (value as number) < min || (value as number) > max) {
-					warnings.push(`${prefix}.${key} must be an integer between ${min} and ${max}`);
-					return fallback;
-				}
-				return value as number;
-			},
-		};
-	};
-
 	if (root.version !== undefined && root.version !== 1) {
 		warnings.push("version must be 1");
 	}
 
-	const agent = section("agent");
-	if (agent) {
-		const model = agent.str("model");
-		if (model !== undefined) config.agent.model = model;
-		const thinking = agent.str("thinking");
-		if (thinking !== undefined) config.agent.thinking = thinking;
-		config.agent.timeoutMinutes = agent.int("timeout_minutes", 1, 1440, config.agent.timeoutMinutes);
-	}
-
-	const review = section("review");
-	if (review) {
-		config.review.auto = review.bool("auto", config.review.auto);
-		config.review.skipDrafts = review.bool("skip_drafts", config.review.skipDrafts);
-		const requestChangesOn = review.str("request_changes_on");
-		if (requestChangesOn !== undefined) {
-			if (
-				requestChangesOn === "blocker" ||
-				requestChangesOn === "any" ||
-				requestChangesOn === "never"
-			) {
-				config.review.requestChangesOn = requestChangesOn;
-			} else {
-				warnings.push("review.request_changes_on must be blocker, any, or never");
-			}
-		}
-		config.review.allowApprove = review.bool("allow_approve", config.review.allowApprove);
-		config.review.maxFindings = review.int("max_findings", 1, 50, config.review.maxFindings);
-	}
-
-	const work = section("work");
-	if (work) {
-		const branchPrefix = work.str("branch_prefix");
-		if (branchPrefix !== undefined) {
-			if (branchPrefix && isValidBranchPrefix(branchPrefix)) {
-				config.work.branchPrefix = branchPrefix;
-			} else {
-				warnings.push(
-					"work.branch_prefix must be a safe branch prefix ending in / (letters, digits, . _ - /)",
-				);
-			}
-		}
-		config.work.allowWorkflowChanges = work.bool(
-			"allow_workflow_changes",
-			config.work.allowWorkflowChanges,
-		);
-	}
-
-	const permissions = asRecord(root.permissions);
-	if (permissions && permissions.allow !== undefined) {
-		const allow = permissions.allow;
-		if (!Array.isArray(allow) || allow.some((entry) => typeof entry !== "string")) {
-			warnings.push("permissions.allow must be a list of GitHub usernames");
-		} else {
-			const names = allow
-				.map((entry) => (entry as string).trim())
-				.filter((entry) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(entry))
-				.map((entry) => entry.toLowerCase());
-			if (names.length !== allow.length) {
-				warnings.push("permissions.allow contains invalid GitHub usernames");
-			}
-			config.permissions.allow = [...new Set(names)];
-		}
-	}
+	applyAgentConfig(root, config, warnings);
+	applyReviewConfig(root, config, warnings);
+	applyWorkConfig(root, config, warnings);
+	applyPermissionsConfig(root, config, warnings);
 
 	return { config, warnings };
 }

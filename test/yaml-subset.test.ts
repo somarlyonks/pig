@@ -94,3 +94,47 @@ test("reports exact line numbers on syntax errors and unsupported constructs", (
 	);
 	assert.deepEqual(parseYamlSubset("empty: {}\n"), { empty: {} });
 });
+
+test("handles empty nested block items and nested blocks under empty sequence entries", () => {
+	assert.deepEqual(
+		parseYamlSubset("items:\n  -\n  - value\n  -\n    nested: 1\n  -\nempty_key:\nsibling: true\n"),
+		{
+			items: [null, "value", { nested: 1 }, null],
+			empty_key: null,
+			sibling: true,
+		},
+	);
+	assert.deepEqual(
+		parseYamlSubset("-\n  - a\n  - b\n-\n"),
+		[["a", "b"], null],
+	);
+});
+
+test("parses key-aligned block sequences after mappings and preserves following keys", () => {
+	assert.deepEqual(
+		parseYamlSubset("first: 1\nallow:\n- alice\n- bob\nafter: 2\n"),
+		{
+			first: 1,
+			allow: ["alice", "bob"],
+			after: 2,
+		},
+	);
+	assert.deepEqual(
+		parseYamlSubset("permissions:\n  allow:\n  - alice\n  - bob\n  other: true\n"),
+		{
+			permissions: {
+				allow: ["alice", "bob"],
+				other: true,
+			},
+		},
+	);
+});
+
+test("normalizes BOM with CRLF line endings and reports nested flow bracket errors", () => {
+	assert.deepEqual(parseYamlSubset("\uFEFF---\r\na: 1\r\nb: [x, y]\r\n...\r\n"), {
+		a: 1,
+		b: ["x", "y"],
+	});
+	assert.throws(() => parseYamlSubset("allow: [[a]\n"), /Unclosed flow sequence \(line 1\)/);
+	assert.throws(() => parseYamlSubset("allow: [a]]\n"), /Unexpected ']' \(line 1\)/);
+});
