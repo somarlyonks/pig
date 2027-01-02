@@ -3874,3 +3874,223 @@ test("buildUserInput skips oversized streaming images before reading bytes and c
 	assert.equal(Buffer.from(images[0]!.data, "base64").toString("utf8"), "small-stream-image");
 });
 
+test("buildUserInput streams and decodes up to 4 R2 ReadableStream images concurrently while isolating errors and backfilling", async () => {
+	const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+	const makeChunkedStream = (
+		payload: string,
+		chunkDelayMs: number,
+		hooks: { onStart(): void; onEnd(): void },
+	): ReadableStream<Uint8Array> => {
+		const bytes = Buffer.from(payload);
+		const mid = Math.ceil(bytes.byteLength / 2);
+		const chunks = [bytes.subarray(0, mid), bytes.subarray(mid)];
+		let index = 0;
+		let active = false;
+		return new ReadableStream<Uint8Array>(
+			{
+				async pull(controller) {
+					if (!active) {
+						active = true;
+						hooks.onStart();
+					}
+					if (index >= chunks.length) {
+						active = false;
+						hooks.onEnd();
+						controller.close();
+						return;
+					}
+					await sleep(chunkDelayMs);
+					controller.enqueue(chunks[index]!);
+					index += 1;
+				},
+				cancel() {
+					if (active) {
+						active = false;
+						hooks.onEnd();
+					}
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+	};
+
+	// Part A: 4 delayed chunked streams overlap concurrently (maxActiveReaders === 4) and preserve candidate order.
+	const delaysA = new Map<string, number>([
+		["stream-1", 40],
+		["stream-2", 25],
+		["stream-3", 15],
+		["stream-4", 30],
+	]);
+	let activeReadersA = 0;
+	let maxActiveReadersA = 0;
+	const mediaA: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			await sleep(5);
+			const delay = delaysA.get(key) ?? 15;
+			return {
+				contentType: "image/png",
+				size: Buffer.byteLength(key),
+				body: makeChunkedStream(key, delay, {
+					onStart: () => {
+						activeReadersA += 1;
+						maxActiveReadersA = Math.max(maxActiveReadersA, activeReadersA);
+					},
+					onEnd: () => {
+						activeReadersA -= 1;
+					},
+				}),
+			};
+		},
+	};
+
+	const resultA = await buildUserInput(
+		{ media: mediaA, logger: silentLogger() },
+		{
+			text: "concurrent streams",
+			media: ["stream-1", "stream-2", "stream-3", "stream-4", "stream-5"].map((key) => ({
+				key,
+				kind: "image" as const,
+				fileName: null,
+				contentType: "image/png",
+				size: Buffer.byteLength(key),
+			})),
+		},
+		true,
+	);
+
+	assert.equal(maxActiveReadersA, 4, "all 4 R2 streams must drain concurrently");
+	assert.equal(activeReadersA, 0);
+	assert(Array.isArray(resultA));
+	assert.deepEqual(
+		resultA
+			.filter((part): part is { type: "image"; data: string; mimeType: string } => part.type === "image")
+			.map((part) => Buffer.from(part.data, "base64").toString("utf8")),
+		["stream-1", "stream-2", "stream-3", "stream-4"],
+	);
+
+	// Part B: mid-stream error and oversized stream cancel cleanly without aborting siblings, and backfill fills slots.
+	const warningsB: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+	const loggerB: Logger = {
+		debug: () => {},
+		info: () => {},
+		warn: (message, fields) => {
+			warningsB.push(fields ? { message, fields } : { message });
+		},
+		error: () => {},
+		child: () => loggerB,
+	};
+	let oversizedCancelled = false;
+	let activeReadersB = 0;
+	let maxActiveReadersB = 0;
+	const requestedB: string[] = [];
+
+	const mediaB: IlinkMediaStore = {
+		async put() {},
+		async get(key) {
+			requestedB.push(key);
+			await sleep(5);
+			if (key === "stream-err") {
+				let pulled = false;
+				return {
+					contentType: "image/png",
+					size: 64,
+					body: new ReadableStream<Uint8Array>(
+						{
+							async pull(controller) {
+								if (!pulled) {
+									pulled = true;
+									activeReadersB += 1;
+									maxActiveReadersB = Math.max(maxActiveReadersB, activeReadersB);
+									await sleep(10);
+									controller.enqueue(Buffer.from("partial"));
+									return;
+								}
+								await sleep(10);
+								activeReadersB -= 1;
+								controller.error(new Error("r2 stream reset"));
+							},
+						},
+						{ highWaterMark: 0 },
+					),
+				};
+			}
+			if (key === "stream-oversized") {
+				let active = false;
+				return {
+					contentType: "image/png",
+					body: new ReadableStream<Uint8Array>(
+						{
+							async pull(controller) {
+								if (!active) {
+									active = true;
+									activeReadersB += 1;
+									maxActiveReadersB = Math.max(maxActiveReadersB, activeReadersB);
+								}
+								await sleep(5);
+								controller.enqueue(new Uint8Array(2 * 1024 * 1024 + 1));
+							},
+							cancel() {
+								oversizedCancelled = true;
+								if (active) {
+									active = false;
+									activeReadersB -= 1;
+								}
+							},
+						},
+						{ highWaterMark: 0 },
+					),
+				};
+			}
+			return {
+				contentType: "image/png",
+				size: Buffer.byteLength(key),
+				body: makeChunkedStream(key, 20, {
+					onStart: () => {
+						activeReadersB += 1;
+						maxActiveReadersB = Math.max(maxActiveReadersB, activeReadersB);
+					},
+					onEnd: () => {
+						activeReadersB -= 1;
+					},
+				}),
+			};
+		},
+	};
+
+	const resultB = await buildUserInput(
+		{ media: mediaB, logger: loggerB },
+		{
+			text: "isolated stream failures with backfill",
+			media: ["ok-1", "stream-err", "stream-oversized", "ok-2", "ok-3", "ok-4", "ok-5"].map((key) => ({
+				key,
+				kind: "image" as const,
+				fileName: null,
+				contentType: "image/png",
+				size: 16,
+			})),
+		},
+		true,
+	);
+
+	assert.equal(maxActiveReadersB, 4);
+	assert.equal(activeReadersB, 0);
+	assert.equal(oversizedCancelled, true, "oversized stream must be cancelled when exceeding 4 MiB");
+	assert.deepEqual(requestedB, ["ok-1", "stream-err", "stream-oversized", "ok-2", "ok-3", "ok-4"]);
+	assert.ok(
+		warningsB.some(
+			(w) =>
+				w.message === "Could not read WeChat image from R2 for model input" &&
+				w.fields?.key === "stream-err" &&
+				String(w.fields?.error).includes("r2 stream reset"),
+		),
+	);
+	assert(Array.isArray(resultB));
+	assert.deepEqual(
+		resultB
+			.filter((part): part is { type: "image"; data: string; mimeType: string } => part.type === "image")
+			.map((part) => Buffer.from(part.data, "base64").toString("utf8")),
+		["ok-1", "ok-2", "ok-3", "ok-4"],
+	);
+});
+
