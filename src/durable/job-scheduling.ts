@@ -2,17 +2,13 @@ import type { Context } from "@earendil-works/chord/context";
 import type { TaskId } from "@earendil-works/pi-durable";
 import { repoKey } from "../repositories.ts";
 import type { CodingHostAdapter } from "./coding-host.ts";
+import { RepoDoc, type JobDocValue } from "./docs.ts";
 import {
-	JobDoc,
-	RepoDoc,
-	type JobDocValue,
-	type RepoJobIndexEntry,
-} from "./docs.ts";
-import {
-	jobKey,
-	patchRepoJobIndex,
-	resolvedJobKind,
+	applyJobDocUpdate,
+	clearPredecessors,
+	pendingPredecessors,
 	type RepoJobIndexPatch,
+	type SchedulingDeps,
 } from "./job-docs.ts";
 import { acquireConcurrencySlot, transferFreedPoolSlots } from "./pool-scheduling.ts";
 import {
@@ -20,19 +16,20 @@ import {
 	releaseTaskScheduling,
 	type JobSchedulePolicy,
 } from "./schedule.ts";
-import type {
-	JobRuntime,
-	JobTask,
-	JobTaskCheckpoint,
-	JobTransition,
-	JobTx,
-} from "./task-types.ts";
+import type { JobRuntime, JobTask, JobTransition } from "./task-types.ts";
 
 export {
 	attachIntentToRepoChain,
 	resolveIntentAndChain,
 	type IntentSchedulingDeps,
 } from "./intent-scheduling.ts";
+export {
+	applyJobDocUpdate,
+	clearPredecessors,
+	fallbackIndexEntry,
+	pendingPredecessors,
+	type SchedulingDeps,
+} from "./job-docs.ts";
 export {
 	acquireConcurrencySlot,
 	acquireOrParkInPool,
@@ -42,50 +39,6 @@ export {
 	transferFreedPoolSlots,
 	type PoolSlotSignalTarget,
 } from "./pool-scheduling.ts";
-
-export interface SchedulingDeps {
-	config: JobSchedulePolicy;
-}
-
-export function fallbackIndexEntry(
-	task: JobTask,
-	doc: Pick<JobDocValue, "attempt" | "summary" | "error" | "resolvedIntent">,
-): RepoJobIndexEntry {
-	return {
-		id: jobKey(task.id),
-		kind: resolvedJobKind(task.input, doc.resolvedIntent),
-		origin: task.input.request.origin,
-		status: "queued",
-		attempts: doc.attempt > 0 ? doc.attempt : task.state.checkpoint.attempt,
-		maxAttempts: task.input.maxAttempts,
-		createdAt: task.input.createdAt,
-		summary: doc.summary ?? "",
-		error: doc.error ?? null,
-	};
-}
-
-export async function applyJobDocUpdate(params: {
-	tx: JobTx;
-	task: JobTask;
-	now: number;
-	doc?: JobDocValue;
-	mutate?: (doc: JobDocValue) => void;
-	touchUpdatedAt?: boolean;
-	index: RepoJobIndexPatch | ((doc: JobDocValue) => RepoJobIndexPatch);
-}): Promise<JobDocValue> {
-	const doc = params.doc ?? (await params.tx.doc(JobDoc, jobKey(params.task.id), null));
-	if (params.mutate) {
-		params.mutate(doc);
-		doc.updatedAt = params.now;
-	} else if (params.touchUpdatedAt) {
-		doc.updatedAt = params.now;
-	}
-	const patch = typeof params.index === "function" ? params.index(doc) : params.index;
-	await patchRepoJobIndex(params.tx, params.task.input.repo, params.task.id, patch, () =>
-		fallbackIndexEntry(params.task, doc),
-	);
-	return doc;
-}
 
 export async function commitJobUpdate(
 	task: JobTask,
@@ -124,23 +77,6 @@ export async function commitJobUpdate(
 		}
 		return transition;
 	}, context);
-}
-
-export function clearPredecessors(checkpoint: JobTaskCheckpoint): JobTaskCheckpoint {
-	return {
-		phase: checkpoint.phase,
-		previousTaskId: null,
-		attempt: checkpoint.attempt,
-		...(checkpoint.chained ? { chained: true } : {}),
-		...(checkpoint.poolWaitSeq !== undefined ? { poolWaitSeq: checkpoint.poolWaitSeq } : {}),
-	};
-}
-
-export function pendingPredecessors(checkpoint: JobTaskCheckpoint): number[] {
-	if (checkpoint.previousTaskIds && checkpoint.previousTaskIds.length > 0) {
-		return checkpoint.previousTaskIds;
-	}
-	return checkpoint.previousTaskId !== null ? [checkpoint.previousTaskId] : [];
 }
 
 export async function waitForPredecessor(

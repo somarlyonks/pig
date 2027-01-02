@@ -9,12 +9,13 @@ import {
 	type JobDocValue,
 	type RepoDocValue,
 } from "./docs.ts";
-import { jobKey, resolvedJobKind } from "./job-docs.ts";
 import {
 	applyJobDocUpdate,
 	clearPredecessors,
+	jobKey,
+	resolvedJobKind,
 	type SchedulingDeps,
-} from "./job-scheduling.ts";
+} from "./job-docs.ts";
 import {
 	getPoolSlots,
 	getPoolWaiters,

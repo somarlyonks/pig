@@ -8,20 +8,16 @@ import type { RepoConfig } from "../repo-config.ts";
 import type { CodingHostAdapter } from "./coding-host.ts";
 import { JobDoc, type JobDocValue } from "./docs.ts";
 import { resolveIntentForJob } from "./intent-step.ts";
-import { jobKey, resolvedJobKind } from "./job-docs.ts";
 import {
 	applyJobDocUpdate,
 	clearPredecessors,
-	commitJobUpdate,
+	jobKey,
+	resolvedJobKind,
 	type SchedulingDeps,
-} from "./job-scheduling.ts";
+} from "./job-docs.ts";
 import { acquireConcurrencySlot, acquireOrParkInPool } from "./pool-scheduling.ts";
 import { attachRepoChain } from "./repo-chain.ts";
-import {
-	jobScheduleForRequest,
-	type JobSchedule,
-	type JobSchedulePolicy,
-} from "./schedule.ts";
+import { jobScheduleForRequest, type JobSchedule } from "./schedule.ts";
 import type { JobRuntime, JobTask, JobTaskCheckpoint } from "./task-types.ts";
 
 export interface IntentSchedulingDeps {
@@ -36,15 +32,19 @@ async function persistResolvedIntent(
 	runtime: JobRuntime,
 	context: Context,
 	resolvedIntent: JsonValue,
-	policy: JobSchedulePolicy,
 ): Promise<void> {
-	await commitJobUpdate(task, runtime, context, {
-		doc: (doc) => {
-			doc.resolvedIntent = resolvedIntent;
-		},
-		index: (doc) => ({ kind: resolvedJobKind(task.input, doc.resolvedIntent) }),
-		policy,
-	});
+	await runtime.commit(async (tx) => {
+		await applyJobDocUpdate({
+			tx,
+			task,
+			now: runtime.now(),
+			mutate: (doc) => {
+				doc.resolvedIntent = resolvedIntent;
+			},
+			index: (doc) => ({ kind: resolvedJobKind(task.input, doc.resolvedIntent) }),
+		});
+		return undefined;
+	}, context);
 }
 
 export async function attachIntentToRepoChain(
@@ -190,7 +190,7 @@ export async function resolveIntentAndChain(
 		}
 	}
 	if (resolvedNow !== null) {
-		await persistResolvedIntent(task, runtime, context, resolvedNow, deps.config);
+		await persistResolvedIntent(task, runtime, context, resolvedNow);
 	}
 	return { request, waited: false };
 }
