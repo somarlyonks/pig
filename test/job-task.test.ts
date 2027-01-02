@@ -41,8 +41,10 @@ import {
 	type JobTaskResult,
 } from "../src/durable/job-task.ts";
 import { WorkTools, ReviewTools } from "../src/durable/tools.ts";
-import { resolveBotCommitAuthor } from "../src/jobs/handlers/work.ts";
-import type { JobRequest } from "../src/jobs/types.ts";
+import { resolveBotCommitAuthor, runWorkJob } from "../src/jobs/handlers/work.ts";
+import type { CodingJobContext } from "../src/jobs/context.ts";
+import { PermanentJobError } from "../src/jobs/errors.ts";
+import type { JobRequest, WorkJobRequest } from "../src/jobs/types.ts";
 import { createLocalBriefRunner } from "../src/durable/local-brief.ts";
 import { createLocalWorkspace } from "../src/durable/local-workspace.ts";
 import { createCodingHostAdapter } from "../src/durable/coding-host.ts";
@@ -197,12 +199,24 @@ function fakeOctokit(state: FakeState): Octokit {
 					title: parameters.title,
 					body: parameters.body,
 				});
-				return { data: { number } };
+				return {
+					data: {
+						number,
+						html_url: `https://github.com/acme/app/issues/${number}`,
+						title: parameters.title,
+						body: parameters.body,
+						state: "open",
+						user: { login: "pig[bot]" },
+					},
+				};
 			},
 			listForRepo: async () => ({
 				data: state.createdIssues.map((issue) => ({
 					number: issue.number,
+					title: issue.title,
 					body: issue.body,
+					state: "open",
+					user: { login: "pig[bot]" },
 				})),
 			}),
 			listComments: async () => ({ data: [] }),
@@ -3698,4 +3712,247 @@ test("transferFreedPoolSlots prunes faulted holders so healthy completion transf
 		await app2.shutdown();
 		rmSync(workspaceRoot, { recursive: true, force: true });
 	}
+});
+
+function createWorkPreflightContext(options: {
+	jobId: string;
+	request: WorkJobRequest;
+	octokit: Octokit;
+	onPrompt?: (prompt: string) => void;
+}): CodingJobContext {
+	return {
+		job: {
+			id: options.jobId,
+			installationId: 42,
+			repo: REPO.full_name,
+			kind: "work",
+			attempts: 1,
+			maxAttempts: 1,
+			createdAt: Date.now(),
+		},
+		request: options.request,
+		repoInfo: {
+			owner: "acme",
+			name: "app",
+			fullName: REPO.full_name,
+			defaultBranch: REPO.default_branch,
+			archived: false,
+		},
+		config: {
+			review: { auto: false, maxDiffBytes: 100_000, instructions: "" },
+			work: { branchPrefix: "pig/", allowWorkflowChanges: false, instructions: "" },
+			permissions: { allow: [] },
+		} as unknown as CodingJobContext["config"],
+		octokit: options.octokit,
+		appSlug: "pig",
+		appId: 1,
+		logger: silentLogger(),
+		signal: new AbortController().signal,
+		checkpoint: null,
+		setCheckpoint: async () => {},
+		setProgressAnchor: () => {},
+		cancelRepositoryJobs: async () => ({ cancelled: 0, running: 0 }),
+		addEvent: async () => {},
+		settings: { model: null, thinking: null, timeoutMs: 60_000 },
+		brief: {
+			remoteUrl: "https://github.com/acme/app.git",
+			model: { provider: "faux", id: "faux-1" } as unknown as CodingJobContext["brief"]["model"],
+			reviewDiff: "checkout-file",
+			workInstructions: "",
+			reviewInstructions: "",
+			getGitToken: async () => "fake-token",
+			runWorkBrief: async (brief) => {
+				options.onPrompt?.(brief.prompt);
+				return {
+					...workBriefResult(brief.briefId, "base-sha"),
+					status: "done",
+					finalText: "No changes needed.",
+				};
+			},
+			runReviewBrief: async () => {
+				throw new Error("Unexpected review brief");
+			},
+		},
+	};
+}
+
+test("new generated work job skips issues.get and issues.listComments during preflight", async () => {
+	let capturedPrompt = "";
+	const calls: string[] = [];
+	const octokit = {
+		issues: {
+			listForRepo: async () => {
+				calls.push("issues.listForRepo");
+				return { data: [] };
+			},
+			create: async (params: { title: string; body: string }) => {
+				calls.push("issues.create");
+				return {
+					data: {
+						number: 70,
+						html_url: "https://github.com/acme/app/issues/70",
+						title: params.title,
+						body: params.body,
+					},
+				};
+			},
+			get: async () => {
+				throw new Error("issues.get must not be called for a newly created anchor issue");
+			},
+			listComments: async () => {
+				throw new Error("issues.listComments must not be called for a newly created anchor issue");
+			},
+		},
+		users: {
+			getByUsername: async () => ({ data: { id: 987654321, login: "pig[bot]" } }),
+		},
+	} as unknown as Octokit;
+
+	const context = createWorkPreflightContext({
+		jobId: "job-new-anchor-1",
+		request: generatedRequest() as WorkJobRequest,
+		octokit,
+		onPrompt: (prompt) => {
+			capturedPrompt = prompt;
+		},
+	});
+
+	await runWorkJob(context);
+
+	assert.deepEqual(calls, ["issues.listForRepo", "issues.create"]);
+	assert.match(capturedPrompt, /GitHub issue #70 "Console request"/);
+	assert.match(capturedPrompt, /Add a generated file/);
+	assert.match(capturedPrompt, /<!-- pig-anchor-job-new-anchor-1 -->/);
+});
+
+test("existing-anchor retry skips issues.get, fetches comments, and includes human comments in the prompt", async () => {
+	const jobId = "job-existing-anchor-1";
+	let capturedPrompt = "";
+	const calls: string[] = [];
+	const octokit = {
+		issues: {
+			listForRepo: async () => {
+				calls.push("issues.listForRepo");
+				return {
+					data: [
+						{
+							number: 71,
+							title: "Console request",
+							body: `Add a generated file\n\n_Requested by @alice through the PiG console._\n<!-- pig-anchor-${jobId} -->`,
+							state: "open",
+							user: { login: "pig[bot]" },
+						},
+					],
+				};
+			},
+			create: async () => {
+				throw new Error("issues.create must not be called when an anchor already exists");
+			},
+			get: async () => {
+				throw new Error("issues.get must not be called when an anchor was resolved via listForRepo");
+			},
+			listComments: async (params: { issue_number: number }) => {
+				calls.push(`issues.listComments:${params.issue_number}`);
+				return {
+					data: [
+						{ id: 1, user: { login: "pig[bot]" }, body: "Working on it..." },
+						{ id: 2, user: { login: "bob" }, body: "Please include a unit test too." },
+					],
+				};
+			},
+		},
+		users: {
+			getByUsername: async () => ({ data: { id: 987654321, login: "pig[bot]" } }),
+		},
+	} as unknown as Octokit;
+
+	const context = createWorkPreflightContext({
+		jobId,
+		request: generatedRequest() as WorkJobRequest,
+		octokit,
+		onPrompt: (prompt) => {
+			capturedPrompt = prompt;
+		},
+	});
+
+	await runWorkJob(context);
+
+	assert.deepEqual(calls, ["issues.listForRepo", "issues.listComments:71"]);
+	assert.match(capturedPrompt, /GitHub issue #71 "Console request"/);
+	assert.match(capturedPrompt, /@bob: Please include a unit test too\./);
+	assert.doesNotMatch(capturedPrompt, /Working on it/);
+});
+
+test("closed existing anchor throws PermanentJobError without calling listComments, while issue-sourced jobs still call get and listComments", async () => {
+	const closedJobId = "job-closed-anchor-1";
+	const closedOctokit = {
+		issues: {
+			listForRepo: async () => ({
+				data: [
+					{
+						number: 72,
+						title: "Console request",
+						body: `Add a generated file\n\n<!-- pig-anchor-${closedJobId} -->`,
+						state: "closed",
+						user: { login: "pig[bot]" },
+					},
+				],
+			}),
+			listComments: async () => {
+				throw new Error("issues.listComments must not be called for a closed anchor issue");
+			},
+			get: async () => {
+				throw new Error("issues.get must not be called for a closed anchor issue");
+			},
+		},
+		users: {
+			getByUsername: async () => ({ data: { id: 987654321, login: "pig[bot]" } }),
+		},
+	} as unknown as Octokit;
+
+	const closedContext = createWorkPreflightContext({
+		jobId: closedJobId,
+		request: generatedRequest() as WorkJobRequest,
+		octokit: closedOctokit,
+	});
+
+	await assert.rejects(
+		() => runWorkJob(closedContext),
+		(error: unknown) => error instanceof PermanentJobError && /closed/i.test(error.message),
+	);
+
+	const issueCalls: string[] = [];
+	const issueOctokit = {
+		issues: {
+			get: async (params: { issue_number: number }) => {
+				issueCalls.push(`issues.get:${params.issue_number}`);
+				return {
+					data: {
+						number: params.issue_number,
+						title: "An issue",
+						body: "Please add a file.",
+						state: "open",
+						user: { login: "alice" },
+					},
+				};
+			},
+			listComments: async (params: { issue_number: number }) => {
+				issueCalls.push(`issues.listComments:${params.issue_number}`);
+				return { data: [] };
+			},
+		},
+		users: {
+			getByUsername: async () => ({ data: { id: 987654321, login: "pig[bot]" } }),
+		},
+	} as unknown as Octokit;
+
+	const issueContext = createWorkPreflightContext({
+		jobId: "job-issue-source-1",
+		request: workRequest() as WorkJobRequest,
+		octokit: issueOctokit,
+	});
+
+	await runWorkJob(issueContext);
+
+	assert.deepEqual(issueCalls.sort(), ["issues.get:7", "issues.listComments:7"]);
 });
