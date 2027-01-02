@@ -241,7 +241,7 @@ export function createGitHubTransport(options: GitHubTransportOptions): GitHubRe
 
 		if (!response.ok) {
 			const error = await parseErrorResponse(response, resolvedUrl, responseHeaders);
-			options.onError?.({ route, path, params, status: response.status });
+			options.onError?.({ route, path: url.pathname, params, status: response.status });
 			// Route non-2xx diagnostics to debug so expected 404s like an absent
 			// .pig.yml do not pollute info/warn logs.
 			logger?.debug(`${method} ${url.pathname} - ${response.status} - ${error.message}`);

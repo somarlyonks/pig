@@ -1142,16 +1142,44 @@ test("createGitHubClients caches installation IDs with TTL, never caches 404s, a
 	assert.equal(await clients.resolveInstallationId?.("acme/app"), 101);
 	assert.equal(installationLookups, 2);
 
-	// 3. Routine missing .pig.yml 404 does not evict the cached installation ID.
+	// 3. Routine sub-resource 404s (.pig.yml, collaborator permission, deleted comment, missing issue,
+	//    and absolute pagination URLs) do not evict the cached installation ID.
 	const inst = clients.installation(101);
 	await assert.rejects(
 		() => inst.repos.getContent({ owner: "acme", repo: "app", path: ".pig.yml" }),
 		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
 	);
+	await assert.rejects(
+		() =>
+			inst.repos.getCollaboratorPermissionLevel({
+				owner: "acme",
+				repo: "app",
+				username: "stranger",
+			}),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
+	await assert.rejects(
+		() =>
+			inst.issues.updateComment({
+				owner: "acme",
+				repo: "app",
+				comment_id: 999,
+				body: "progress",
+			}),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
+	await assert.rejects(
+		() => inst.issues.get({ owner: "acme", repo: "app", issue_number: 404 }),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
+	await assert.rejects(
+		() => inst.request("GET https://api.github.com/repos/acme/app/issues?page=2"),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
 	assert.equal(await clients.resolveInstallationId?.("acme/app"), 101);
 	assert.equal(installationLookups, 2);
 
-	// 4. Repository 404 evicts the stale repoKey(repo) entry.
+	// 4. Repository-level 404 (both relative route and absolute URL) evicts the stale repoKey(repo) entry.
 	repoGetStatus = 404;
 	await assert.rejects(
 		() => inst.repos.get({ owner: "acme", repo: "app" }),
@@ -1162,29 +1190,39 @@ test("createGitHubClients caches installation IDs with TTL, never caches 404s, a
 	assert.equal(await clients.resolveInstallationId?.("acme/app"), 105);
 	assert.equal(installationLookups, 3);
 
-	// 5. Token exchange 401 evicts cached repo entries for that installation ID.
-	tokenExchangeStatus = 401;
+	repoGetStatus = 404;
 	await assert.rejects(
-		() => clients.installation(105).repos.get({ owner: "acme", repo: "app" }),
-		(error: unknown) => error instanceof GitHubRequestError && error.status === 401,
+		() => clients.installation(105).request("GET https://api.github.com/repos/acme/app"),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
 	);
-	tokenExchangeStatus = 200;
+	repoGetStatus = 200;
 	currentInstallationId = 106;
 	assert.equal(await clients.resolveInstallationId?.("acme/app"), 106);
 	assert.equal(installationLookups, 4);
 
+	// 5. Token exchange 401 evicts cached repo entries for that installation ID.
+	tokenExchangeStatus = 401;
+	await assert.rejects(
+		() => clients.installation(106).repos.get({ owner: "acme", repo: "app" }),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 401,
+	);
+	tokenExchangeStatus = 200;
+	currentInstallationId = 107;
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), 107);
+	assert.equal(installationLookups, 5);
+
 	// 6. pruneInstallations clears cached repo entries whose installation IDs are no longer active.
 	assert.equal(await clients.resolveInstallationId?.("acme/other"), 202);
-	assert.equal(installationLookups, 5);
+	assert.equal(installationLookups, 6);
 	clients.pruneInstallations?.(new Set([202]));
 	assert.equal(await clients.resolveInstallationId?.("acme/other"), 202);
-	assert.equal(installationLookups, 5);
-	assert.equal(await clients.resolveInstallationId?.("acme/app"), 106);
 	assert.equal(installationLookups, 6);
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), 107);
+	assert.equal(installationLookups, 7);
 
 	// 7. TTL expiry triggers a fresh lookup.
 	nowMs += 60_000;
-	currentInstallationId = 107;
-	assert.equal(await clients.resolveInstallationId?.("acme/app"), 107);
-	assert.equal(installationLookups, 7);
+	currentInstallationId = 108;
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), 108);
+	assert.equal(installationLookups, 8);
 });

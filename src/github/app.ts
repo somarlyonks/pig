@@ -120,13 +120,36 @@ export async function fetchRepositoryInstallationId(
 	}
 }
 
-function repoFromErrorInfo(info: GitHubRequestErrorInfo): string | null {
+const REPO_OR_INSTALLATION_PATH_RE = /^\/?repos\/[^/]+\/[^/]+(?:\/installation)?\/?$/;
+
+function basePathPrefix(baseUrl: string | undefined): string {
+	if (!baseUrl) return "";
+	try {
+		return new URL(baseUrl).pathname.replace(/\/+$/, "");
+	} catch {
+		return "";
+	}
+}
+
+function stripBasePath(path: string, basePath: string): string {
+	if (basePath && path.startsWith(`${basePath}/`)) {
+		return path.slice(basePath.length);
+	}
+	return path;
+}
+
+function isRepoOrInstallationPath(path: string, basePath: string): boolean {
+	return REPO_OR_INSTALLATION_PATH_RE.test(stripBasePath(path, basePath));
+}
+
+function repoFromErrorInfo(info: GitHubRequestErrorInfo, basePath: string): string | null {
 	const owner = info.params?.owner;
 	const repo = info.params?.repo;
 	if (typeof owner === "string" && owner !== "" && typeof repo === "string" && repo !== "") {
 		return repoKey(`${owner}/${repo}`);
 	}
-	const match = /^\/?repos\/([^/]+)\/([^/]+)(?:\/|$)/.exec(info.path);
+	const normalizedPath = stripBasePath(info.path, basePath);
+	const match = /^\/?repos\/([^/]+)\/([^/]+)(?:\/|$)/.exec(normalizedPath);
 	if (!match) return null;
 	try {
 		return repoKey(`${decodeURIComponent(match[1]!)}/${decodeURIComponent(match[2]!)}`);
@@ -170,6 +193,8 @@ export function createGitHubClients(
 		now: options?.now,
 	});
 
+	const basePath = basePathPrefix(options?.baseUrl);
+
 	const app = createGitHubClient({
 		getToken: getAppJwt,
 		logger,
@@ -177,7 +202,7 @@ export function createGitHubClients(
 		fetch: options?.fetch,
 		onError: (info) => {
 			if (info.status !== 401 && info.status !== 404) return;
-			const repo = repoFromErrorInfo(info);
+			const repo = repoFromErrorInfo(info, basePath);
 			if (repo) {
 				installationIdCache.delete(repo);
 			}
@@ -229,12 +254,12 @@ export function createGitHubClients(
 				onError: (info) => {
 					if (info.status === 401) {
 						evictInstallation(installationId);
-						const repo = repoFromErrorInfo(info);
+						const repo = repoFromErrorInfo(info, basePath);
 						if (repo) installationIdCache.delete(repo);
 						return;
 					}
-					if (info.status === 404 && !info.path.includes("/contents/")) {
-						const repo = repoFromErrorInfo(info);
+					if (info.status === 404 && isRepoOrInstallationPath(info.path, basePath)) {
+						const repo = repoFromErrorInfo(info, basePath);
 						if (repo) installationIdCache.delete(repo);
 					}
 				},
