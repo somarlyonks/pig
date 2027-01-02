@@ -221,31 +221,64 @@ test("runSpawnStream terminates immediately on a pre-aborted AbortSignal", async
 });
 
 test("runSpawnStream clears SIGKILL fallback timer once child exits after SIGTERM", async () => {
-	const controller = new AbortController();
-	const startedAt = Date.now();
-	const res = await runSpawnStream({
-		command: process.execPath,
-		args: [
-			"-e",
-			`
-				process.on("SIGTERM", () => process.exit(0));
-				process.stdout.write("ready");
-				setTimeout(() => {}, 10000);
-			`,
-		],
-		signal: controller.signal,
-		timeoutMs: 60_000,
-		maxStderrBytes: 1024,
-		sigkillGraceMs: 60_000,
-		onStdoutChunk: (chunk) => {
-			if (chunk.toString("utf8").includes("ready")) {
-				controller.abort();
-			}
-		},
-	});
+	const originalSetTimeout = globalThis.setTimeout;
+	const originalClearTimeout = globalThis.clearTimeout;
+	const activeTimers = new Map<ReturnType<typeof setTimeout>, number | undefined>();
+	const createdFallbackTimers: ReturnType<typeof setTimeout>[] = [];
+	const clearedTimers = new Set<ReturnType<typeof setTimeout>>();
+	const fallbackGraceMs = 45_000;
 
-	assert.equal(res.aborted, true);
-	assert.equal(res.timedOut, false);
-	assert.equal(res.code, 0);
-	assert.ok(Date.now() - startedAt < 3_000);
+	globalThis.setTimeout = Object.assign(
+		(callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+			const handle = originalSetTimeout(callback, ms, ...args);
+			activeTimers.set(handle, ms);
+			if (ms === fallbackGraceMs) {
+				createdFallbackTimers.push(handle);
+			}
+			return handle;
+		},
+		{ __promisify__: originalSetTimeout.__promisify__ },
+	) as typeof setTimeout;
+
+	globalThis.clearTimeout = ((handle?: ReturnType<typeof setTimeout>) => {
+		if (handle !== undefined) {
+			activeTimers.delete(handle);
+			clearedTimers.add(handle);
+		}
+		return originalClearTimeout(handle);
+	}) as typeof clearTimeout;
+
+	try {
+		const controller = new AbortController();
+		const res = await runSpawnStream({
+			command: process.execPath,
+			args: [
+				"-e",
+				`
+					process.on("SIGTERM", () => process.exit(0));
+					process.stdout.write("ready");
+					setTimeout(() => {}, 10000);
+				`,
+			],
+			signal: controller.signal,
+			timeoutMs: 60_000,
+			maxStderrBytes: 1024,
+			sigkillGraceMs: fallbackGraceMs,
+			onStdoutChunk: (chunk) => {
+				if (chunk.toString("utf8").includes("ready")) {
+					controller.abort();
+				}
+			},
+		});
+
+		assert.equal(res.aborted, true);
+		assert.equal(res.timedOut, false);
+		assert.equal(res.code, 0);
+		assert.equal(createdFallbackTimers.length, 1);
+		assert.equal(clearedTimers.has(createdFallbackTimers[0]!), true);
+		assert.equal(activeTimers.has(createdFallbackTimers[0]!), false);
+	} finally {
+		globalThis.setTimeout = originalSetTimeout;
+		globalThis.clearTimeout = originalClearTimeout;
+	}
 });

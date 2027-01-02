@@ -11,6 +11,11 @@ export interface SpawnStreamOptions {
 	maxStderrBytes: number;
 	sigkillGraceMs: number;
 	onStdoutChunk: (chunk: Buffer, stop: () => void) => void;
+	/**
+	 * Optional raw stderr chunk callback. When provided, `maxStderrBytes` is
+	 * ignored, the caller owns stderr retention/bounding, and `res.stderr`
+	 * remains `""`.
+	 */
 	onStderrChunk?: ((chunk: Buffer, stop: () => void) => void) | undefined;
 }
 
@@ -186,7 +191,10 @@ export function runSpawnStream(options: SpawnStreamOptions): Promise<SpawnStream
 	});
 }
 
-export interface SpawnDelimitedStreamOptions extends Omit<SpawnStreamOptions, "onStdoutChunk"> {
+export interface SpawnDelimitedStreamOptions
+	extends Omit<SpawnStreamOptions, "onStdoutChunk" | "cwd" | "env"> {
+	cwd: string;
+	env: NodeJS.ProcessEnv;
 	delimiter: string;
 	trimCarriageReturn?: boolean | undefined;
 	onRecord: (record: string, stop: () => void) => void;
