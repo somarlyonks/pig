@@ -3,6 +3,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import {
 	AssistantEntry,
 	type Conversation,
+	type EntryId,
 	type SettledSubmissionRecord,
 	type UserInput,
 } from "@earendil-works/pi-durable";
@@ -96,17 +97,31 @@ async function readAnswer(
 	input: ConversationTurnInput,
 	settled: SettledSubmissionRecord,
 ): Promise<EntrySlice> {
+	const sinceEntryId = input.sinceEntryId;
 	const page = await input.conversation.entries(
-		{},
+		sinceEntryId !== undefined ? { minEntryId: (sinceEntryId + 1) as EntryId } : {},
 		input.limit ?? 200,
 		undefined,
 		input.context,
 	);
-	const answer =
+	let answer =
 		settled.answer !== undefined
 			? page.items.find((entry) => entry.id === settled.answer)
 			: undefined;
-	const sinceEntryId = input.sinceEntryId;
+	if (
+		answer === undefined &&
+		sinceEntryId !== undefined &&
+		settled.answer !== undefined &&
+		settled.answer <= sinceEntryId
+	) {
+		const fallback = await input.conversation.entries(
+			{ minEntryId: settled.answer, maxEntryId: settled.answer },
+			1,
+			undefined,
+			input.context,
+		);
+		answer = fallback.items.find((entry) => entry.id === settled.answer);
+	}
 	const turnEntries =
 		sinceEntryId === undefined
 			? page.items

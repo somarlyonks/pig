@@ -202,3 +202,199 @@ test("throws the error a brief result stands for", () => {
 		(error: unknown) => error instanceof PermanentJobError && error.message === "took too long",
 	);
 });
+
+interface RecordedEntriesCall {
+	query: Parameters<Conversation["entries"]>[0];
+	limit: number;
+	returnedIds: number[];
+}
+
+function spyConversationEntries(conversation: Conversation): {
+	conversation: Conversation;
+	calls: RecordedEntriesCall[];
+} {
+	const calls: RecordedEntriesCall[] = [];
+	const wrapped = new Proxy(conversation, {
+		get(target, prop, receiver) {
+			if (prop === "entries") {
+				return async (
+					query: Parameters<Conversation["entries"]>[0],
+					limit: Parameters<Conversation["entries"]>[1],
+					cursor: Parameters<Conversation["entries"]>[2],
+					context: Parameters<Conversation["entries"]>[3],
+				) => {
+					const page = await target.entries(query, limit, cursor, context);
+					calls.push({
+						query,
+						limit,
+						returnedIds: page.items.map((entry) => entry.id),
+					});
+					return page;
+				};
+			}
+			const value: unknown = Reflect.get(target, prop, receiver);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	return { conversation: wrapped, calls };
+}
+
+test("bounds conversation.entries with minEntryId when sinceEntryId is set", async () => {
+	const { conversation, close } = await openConversation((faux) =>
+		faux.setResponses([
+			fauxAssistantMessage("first reply"),
+			fauxAssistantMessage("second reply"),
+		]),
+	);
+	try {
+		const first = await runConversationTurn({
+			conversation,
+			content: "Turn 1",
+			requestId: "turn:bounded-1",
+			timeoutMs: 10_000,
+			signal: new AbortController().signal,
+			context: BACKGROUND_CONTEXT,
+		});
+		assert.equal(first.kind, "done");
+
+		const beforePage = await conversation.entries({}, 1, undefined, BACKGROUND_CONTEXT);
+		const beforeEntryId = beforePage.items[0]?.id ?? 0;
+		assert.ok(beforeEntryId > 0);
+
+		const spy = spyConversationEntries(conversation);
+		const second = await runConversationTurn({
+			conversation: spy.conversation,
+			content: "Turn 2",
+			requestId: "turn:bounded-2",
+			timeoutMs: 10_000,
+			signal: new AbortController().signal,
+			context: BACKGROUND_CONTEXT,
+			limit: 100,
+			sinceEntryId: beforeEntryId,
+		});
+
+		assert.equal(second.kind, "done");
+		if (second.kind !== "done") return;
+		assert.equal(second.finalText, "second reply");
+		assert.equal(second.cacheMetrics.requests, 1);
+
+		assert.equal(spy.calls.length, 1);
+		assert.deepEqual(spy.calls[0]?.query, { minEntryId: beforeEntryId + 1 });
+		assert.equal(spy.calls[0]?.limit, 100);
+		assert.ok((spy.calls[0]?.returnedIds.length ?? 0) > 0);
+		for (const id of spy.calls[0]?.returnedIds ?? []) {
+			assert.ok(id > beforeEntryId, `expected entry ${id} > ${beforeEntryId}`);
+		}
+	} finally {
+		await close();
+	}
+});
+
+test("uses a 1-row fallback on idempotent requestId replay when settled.answer <= sinceEntryId", async () => {
+	const { conversation, close } = await openConversation((faux) =>
+		faux.setResponses([
+			fauxAssistantMessage("original answer"),
+			fauxAssistantMessage("later answer"),
+		]),
+	);
+	try {
+		const original = await runConversationTurn({
+			conversation,
+			content: "First prompt",
+			requestId: "turn:idempotent-replay",
+			timeoutMs: 10_000,
+			signal: new AbortController().signal,
+			context: BACKGROUND_CONTEXT,
+		});
+		assert.equal(original.kind, "done");
+		if (original.kind !== "done") return;
+		assert.equal(original.finalText, "original answer");
+		assert.ok(original.settled.answer !== undefined);
+		const originalAnswerId = original.settled.answer;
+
+		const later = await runConversationTurn({
+			conversation,
+			content: "Second prompt",
+			requestId: "turn:later",
+			timeoutMs: 10_000,
+			signal: new AbortController().signal,
+			context: BACKGROUND_CONTEXT,
+		});
+		assert.equal(later.kind, "done");
+
+		const beforePage = await conversation.entries({}, 1, undefined, BACKGROUND_CONTEXT);
+		const sinceEntryId = beforePage.items[0]?.id ?? 0;
+		assert.ok(originalAnswerId <= sinceEntryId);
+
+		const spy = spyConversationEntries(conversation);
+		const replay = await runConversationTurn({
+			conversation: spy.conversation,
+			content: "First prompt",
+			requestId: "turn:idempotent-replay",
+			timeoutMs: 10_000,
+			signal: new AbortController().signal,
+			context: BACKGROUND_CONTEXT,
+			limit: 100,
+			sinceEntryId,
+		});
+
+		assert.equal(replay.kind, "done");
+		if (replay.kind !== "done") return;
+		assert.equal(replay.finalText, "original answer");
+		assert.deepEqual(replay.cacheMetrics, original.cacheMetrics);
+
+		assert.equal(spy.calls.length, 2);
+		assert.deepEqual(spy.calls[0]?.query, { minEntryId: sinceEntryId + 1 });
+		assert.equal(spy.calls[0]?.limit, 100);
+		assert.deepEqual(spy.calls[0]?.returnedIds, []);
+		assert.deepEqual(spy.calls[1]?.query, {
+			minEntryId: originalAnswerId,
+			maxEntryId: originalAnswerId,
+		});
+		assert.equal(spy.calls[1]?.limit, 1);
+		assert.deepEqual(spy.calls[1]?.returnedIds, [originalAnswerId]);
+	} finally {
+		await close();
+	}
+});
+
+test("queries full conversation when sinceEntryId is omitted", async () => {
+	const { conversation, close } = await openConversation((faux) =>
+		faux.setResponses([
+			fauxAssistantMessage("first reply"),
+			fauxAssistantMessage("second reply"),
+		]),
+	);
+	try {
+		const first = await runConversationTurn({
+			conversation,
+			content: "Turn 1",
+			requestId: "turn:full-1",
+			timeoutMs: 10_000,
+			signal: new AbortController().signal,
+			context: BACKGROUND_CONTEXT,
+		});
+		assert.equal(first.kind, "done");
+
+		const spy = spyConversationEntries(conversation);
+		const second = await runConversationTurn({
+			conversation: spy.conversation,
+			content: "Turn 2",
+			requestId: "turn:full-2",
+			timeoutMs: 10_000,
+			signal: new AbortController().signal,
+			context: BACKGROUND_CONTEXT,
+		});
+
+		assert.equal(second.kind, "done");
+		if (second.kind !== "done") return;
+		assert.equal(second.finalText, "second reply");
+		assert.equal(second.cacheMetrics.requests, 2);
+
+		assert.equal(spy.calls.length, 1);
+		assert.deepEqual(spy.calls[0]?.query, {});
+		assert.equal(spy.calls[0]?.limit, 200);
+	} finally {
+		await close();
+	}
+});
