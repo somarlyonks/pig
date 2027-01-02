@@ -19,8 +19,11 @@ export type { RelayStatus } from "./session-state.ts";
 const MIN_LONG_POLL_MS = 5_000;
 const MAX_LONG_POLL_MS = 120_000;
 const DEFAULT_LONG_POLL_MS = 35_000;
+const DEFAULT_IDLE_REFRESH_MS = 30_000;
 const DEFAULT_MAX_IDLE_REFRESH_MS = 10 * 60_000;
+const DEFAULT_OUTBOX_WAIT_MS = 20_000;
 const DEFAULT_MIN_EMPTY_POLL_MS = 1_000;
+const DEFAULT_MAX_BACKOFF_MS = 30_000;
 export const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
 
 export interface RelayOptions {
@@ -57,6 +60,43 @@ export interface RunningRelay {
 	close(): Promise<void>;
 }
 
+export type RelayConfigInput = Pick<
+	RelayOptions,
+	| "now"
+	| "idleRefreshMs"
+	| "maxIdleRefreshMs"
+	| "stateRefreshMs"
+	| "outboxWaitMs"
+	| "minEmptyPollMs"
+	| "maxBackoffMs"
+	| "mediaConcurrency"
+	| "cdnBaseUrl"
+	| "fetch"
+>;
+
+export interface ResolvedRelayConfig {
+	now: () => number;
+	idleRefreshMs: number;
+	maxIdleRefreshMs: number;
+	stateRefreshMs: number | null;
+	outboxWaitMs: number;
+	minEmptyPollMs: number;
+	maxBackoffMs: number;
+	mediaConcurrency: number;
+	cdnBaseUrl: string | undefined;
+	fetch: typeof fetch | undefined;
+}
+
+interface RelayRuntimeContext {
+	config: ResolvedRelayConfig;
+	session: RelaySessionState;
+	outboxSignal: OutboxSignal;
+	idleBackoff: IdleBackoff;
+	stopSignal: AbortSignal;
+	worker: IlinkWorkerClient;
+	logger: Logger;
+}
+
 function clampLongPollMs(value: number): number {
 	if (!Number.isFinite(value)) return DEFAULT_LONG_POLL_MS;
 	return Math.min(MAX_LONG_POLL_MS, Math.max(MIN_LONG_POLL_MS, value));
@@ -77,6 +117,234 @@ export function nextExponentialBackoffMs(
 }
 
 /**
+ * Normalizes optional `RelayOptions` fields into a flat, fully-defaulted config object.
+ */
+export function resolveRelayConfig(options: RelayConfigInput): ResolvedRelayConfig {
+	const idleRefreshMs = options.idleRefreshMs ?? DEFAULT_IDLE_REFRESH_MS;
+	let maxIdleRefreshMs: number;
+	if (options.maxIdleRefreshMs !== undefined) {
+		maxIdleRefreshMs = options.maxIdleRefreshMs;
+	} else if (options.idleRefreshMs !== undefined) {
+		maxIdleRefreshMs = options.idleRefreshMs;
+	} else {
+		maxIdleRefreshMs = Math.max(idleRefreshMs, DEFAULT_MAX_IDLE_REFRESH_MS);
+	}
+	const stateRefreshMs =
+		options.stateRefreshMs !== undefined &&
+		options.stateRefreshMs !== null &&
+		options.stateRefreshMs > 0
+			? options.stateRefreshMs
+			: null;
+
+	return {
+		now: options.now ?? (() => Date.now()),
+		idleRefreshMs,
+		maxIdleRefreshMs,
+		stateRefreshMs,
+		outboxWaitMs: options.outboxWaitMs ?? DEFAULT_OUTBOX_WAIT_MS,
+		minEmptyPollMs: options.minEmptyPollMs ?? DEFAULT_MIN_EMPTY_POLL_MS,
+		maxBackoffMs: options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS,
+		mediaConcurrency: normalizeMediaConcurrency(options.mediaConcurrency),
+		cdnBaseUrl: options.cdnBaseUrl,
+		fetch: options.fetch,
+	};
+}
+
+/**
+ * Encapsulates exponential idle refresh backoff while the relay has no active credentials.
+ */
+export class IdleBackoff {
+	readonly #initialMs: number;
+	readonly #maxMs: number;
+	#delayMs: number;
+
+	constructor(initialMs: number, maxMs: number) {
+		this.#initialMs = initialMs;
+		this.#maxMs = maxMs;
+		this.#delayMs = initialMs;
+	}
+
+	current(): number {
+		return this.#delayMs;
+	}
+
+	advance(): number {
+		this.#delayMs = Math.min(this.#maxMs, this.#delayMs * 2);
+		return this.#delayMs;
+	}
+
+	reset(): void {
+		this.#delayMs = this.#initialMs;
+	}
+}
+
+async function pollOnce(
+	ctx: RelayRuntimeContext,
+	credentials: IlinkCredentialsInput,
+	current: IlinkRelayState,
+	longPollMs: number,
+	onLongPollMs: (ms: number) => void,
+): Promise<void> {
+	const { config, session, outboxSignal, stopSignal, worker, logger } = ctx;
+	const startedAt = config.now();
+	const updates = await session
+		.clientFor(credentials)
+		.getUpdates(session.currentPollCursor(), stopSignal, longPollMs);
+	onLongPollMs(clampLongPollMs(updates.longPollMs));
+	session.recordPoll();
+
+	const normalizedEntries: InboundMediaEntry[] = [];
+	for (const raw of updates.messages) {
+		const normalized = normalizeInbound(raw, config.now());
+		if (normalized.kind !== "message") {
+			logger.debug("Skipped an iLink message", { reason: normalized.reason });
+			continue;
+		}
+		const message = normalized.message;
+		if (message.contextToken) {
+			session.recordContextToken(message.fromUserId, message.contextToken);
+		}
+		normalizedEntries.push({ raw, message });
+	}
+
+	if (current.mediaEnabled && normalizedEntries.length > 0) {
+		const authorizedEntries = normalizedEntries.filter(({ message }) =>
+			isAllowedPeer(
+				message.fromUserId,
+				current.allowedUsers ?? null,
+				credentials.ownerUserId ?? null,
+			),
+		);
+		if (authorizedEntries.length > 0) {
+			await bridgeInboundMedia(authorizedEntries, {
+				putMedia: (key, bytes, contentType) => worker.putMedia(key, bytes, contentType),
+				logger,
+				signal: stopSignal,
+				mediaConcurrency: config.mediaConcurrency,
+				...(config.cdnBaseUrl ? { cdnBaseUrl: config.cdnBaseUrl } : {}),
+				...(config.fetch ? { fetch: config.fetch } : {}),
+			});
+			if (stopSignal.aborted) return;
+		}
+	}
+
+	const messages = normalizedEntries.map((entry) => entry.message);
+	if (messages.length === 0) {
+		// Keep cursor progress in memory when a poll brings no messages so an
+		// idle DO never wakes up just to write an empty cursor advance.
+		session.advancePollCursor(updates.cursor);
+		const elapsed = config.now() - startedAt;
+		if (config.minEmptyPollMs > 0 && elapsed < config.minEmptyPollMs) {
+			await sleep(config.minEmptyPollMs - elapsed, stopSignal);
+		}
+		return;
+	}
+
+	const ack = await worker.postUpdates({
+		cursor: session.currentPersistedCursor(),
+		nextCursor: updates.cursor,
+		messages,
+	});
+	session.commitBatch(current, ack.cursor, ack.cursorAccepted);
+	outboxSignal.sync(ack.activeTurns, ack.nextWakeAt, ack.admitted > 0 ? 1 : 0, {
+		bumpEpoch: true,
+	});
+}
+
+async function runPollLoop(ctx: RelayRuntimeContext): Promise<void> {
+	const { config, session, idleBackoff, stopSignal, logger } = ctx;
+	let backoffMs = 0;
+	let longPollMs = DEFAULT_LONG_POLL_MS;
+	while (!stopSignal.aborted) {
+		try {
+			const current = await session.ensureState(config.stateRefreshMs);
+			const credentials = session.activeCredentials();
+			if (!credentials) {
+				await sleep(idleBackoff.current(), stopSignal);
+				idleBackoff.advance();
+				session.invalidateRefresh();
+				continue;
+			}
+			idleBackoff.reset();
+			const announced = await session.ensureAnnounced(credentials, stopSignal);
+			if (!announced) continue;
+			await pollOnce(ctx, credentials, current, longPollMs, (nextLongPollMs) => {
+				longPollMs = nextLongPollMs;
+			});
+			backoffMs = 0;
+			session.setLastError(null);
+		} catch (error) {
+			if (stopSignal.aborted) break;
+			const message = errorMessage(error);
+			session.setLastError(message);
+			if (error instanceof IlinkApiError && error.sessionExpired) {
+				await session.markExpired(error.message);
+				continue;
+			}
+			backoffMs = nextExponentialBackoffMs(backoffMs, config.maxBackoffMs);
+			logger.warn("iLink relay poll failed; backing off", {
+				error: message,
+				backoffMs,
+			});
+			await sleep(backoffMs, stopSignal);
+		}
+	}
+}
+
+/**
+ * On-demand outbound transport loop: when the DO has no `PIG_ILINK_RELAY_URL`,
+ * it holds outbound deliveries in its `OutboxBridge`. This loop stays parked
+ * with zero DO traffic while idle, wakes only when turns are active, and
+ * sleeps locally during retry backoffs so the Durable Object can hibernate.
+ */
+async function runOutboxLoop(ctx: RelayRuntimeContext): Promise<void> {
+	const { config, session, outboxSignal, stopSignal, worker, logger } = ctx;
+	let backoffMs = 0;
+	while (!stopSignal.aborted) {
+		try {
+			if (!session.isOutboundActive() || !outboxSignal.hasActiveTurns()) {
+				backoffMs = 0;
+				await outboxSignal.wait(null);
+				continue;
+			}
+			if (await outboxSignal.waitUntilDue()) {
+				continue;
+			}
+			const syncPollResult = outboxSignal.captureSync();
+			const poll = await worker.pollOutbox(config.outboxWaitMs, stopSignal);
+			if (!poll.item) {
+				syncPollResult(poll.activeTurns, poll.nextWakeAt, 1);
+				backoffMs = 0;
+				continue;
+			}
+			let deliveryError: string | null = null;
+			try {
+				await session.deliverOutboxItem(poll.item);
+			} catch (error) {
+				deliveryError = errorMessage(error);
+			}
+			const syncAckResult = outboxSignal.captureSync();
+			const ack = await worker.ackOutbox(poll.item.id, deliveryError, true);
+			syncAckResult(ack.activeTurns, ack.nextWakeAt, 1);
+			backoffMs = 0;
+		} catch (error) {
+			if (stopSignal.aborted) break;
+			if (error instanceof WorkerClientError && error.status === 404) {
+				outboxSignal.clear();
+				session.invalidateRefresh();
+				continue;
+			}
+			backoffMs = nextExponentialBackoffMs(backoffMs, config.maxBackoffMs);
+			logger.warn("iLink outbox poll failed; backing off", {
+				error: errorMessage(error),
+				backoffMs,
+			});
+			await sleep(backoffMs, stopSignal);
+		}
+	}
+}
+
+/**
  * The stateless iLink relay: holds the single `getupdates` long poll, turns
  * each batch into a signed push to the durable host, optionally decrypts
  * inbound media to R2, and delivers outbound messages either via inbound HTTP
@@ -84,200 +352,33 @@ export function nextExponentialBackoffMs(
  */
 export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 	const { logger, worker } = options;
-	const now = options.now ?? (() => Date.now());
-	const idleRefreshMs = options.idleRefreshMs ?? 30_000;
-	const maxIdleRefreshMs =
-		options.maxIdleRefreshMs ??
-		(options.idleRefreshMs !== undefined
-			? options.idleRefreshMs
-			: Math.max(idleRefreshMs, DEFAULT_MAX_IDLE_REFRESH_MS));
-	const stateRefreshMs =
-		options.stateRefreshMs !== undefined && options.stateRefreshMs !== null && options.stateRefreshMs > 0
-			? options.stateRefreshMs
-			: null;
-	const outboxWaitMs = options.outboxWaitMs ?? 20_000;
-	const minEmptyPollMs = options.minEmptyPollMs ?? DEFAULT_MIN_EMPTY_POLL_MS;
-	const maxBackoffMs = options.maxBackoffMs ?? 30_000;
-	const mediaConcurrency = normalizeMediaConcurrency(options.mediaConcurrency);
-
+	const config = resolveRelayConfig(options);
 	const stop = new AbortController();
-	const outboxSignal = new OutboxSignal({ signal: stop.signal, now });
-	let idleDelayMs = idleRefreshMs;
+	const outboxSignal = new OutboxSignal({ signal: stop.signal, now: config.now });
+	const idleBackoff = new IdleBackoff(config.idleRefreshMs, config.maxIdleRefreshMs);
 	const session = new RelaySessionState({
 		worker,
 		logger,
-		now,
-		...(options.fetch ? { fetch: options.fetch } : {}),
+		now: config.now,
+		...(config.fetch ? { fetch: config.fetch } : {}),
 		...(options.channelVersion ? { channelVersion: options.channelVersion } : {}),
 		onActivity: (activeTurns, nextWakeAt, fallbackActive, syncOptions) => {
 			outboxSignal.sync(activeTurns, nextWakeAt, fallbackActive, syncOptions);
 		},
 		onSessionExpired: () => {
-			idleDelayMs = idleRefreshMs;
+			idleBackoff.reset();
 		},
 	});
 
-	async function pollOnce(
-		credentials: IlinkCredentialsInput,
-		current: IlinkRelayState,
-		longPollMs: number,
-		onLongPollMs: (ms: number) => void,
-	): Promise<void> {
-		const startedAt = now();
-		const updates = await session
-			.clientFor(credentials)
-			.getUpdates(session.currentPollCursor(), stop.signal, longPollMs);
-		onLongPollMs(clampLongPollMs(updates.longPollMs));
-		session.recordPoll();
-
-		const normalizedEntries: InboundMediaEntry[] = [];
-		for (const raw of updates.messages) {
-			const normalized = normalizeInbound(raw, now());
-			if (normalized.kind !== "message") {
-				logger.debug("Skipped an iLink message", { reason: normalized.reason });
-				continue;
-			}
-			const message = normalized.message;
-			if (message.contextToken) {
-				session.recordContextToken(message.fromUserId, message.contextToken);
-			}
-			normalizedEntries.push({ raw, message });
-		}
-
-		if (current.mediaEnabled && normalizedEntries.length > 0) {
-			const authorizedEntries = normalizedEntries.filter(({ message }) =>
-				isAllowedPeer(
-					message.fromUserId,
-					current.allowedUsers ?? null,
-					credentials.ownerUserId ?? null,
-				),
-			);
-			if (authorizedEntries.length > 0) {
-				await bridgeInboundMedia(authorizedEntries, {
-					putMedia: (key, bytes, contentType) => worker.putMedia(key, bytes, contentType),
-					logger,
-					signal: stop.signal,
-					mediaConcurrency,
-					...(options.cdnBaseUrl ? { cdnBaseUrl: options.cdnBaseUrl } : {}),
-					...(options.fetch ? { fetch: options.fetch } : {}),
-				});
-				if (stop.signal.aborted) return;
-			}
-		}
-
-		const messages = normalizedEntries.map((entry) => entry.message);
-		if (messages.length === 0) {
-			// Keep cursor progress in memory when a poll brings no messages so an
-			// idle DO never wakes up just to write an empty cursor advance.
-			session.advancePollCursor(updates.cursor);
-			const elapsed = now() - startedAt;
-			if (minEmptyPollMs > 0 && elapsed < minEmptyPollMs) {
-				await sleep(minEmptyPollMs - elapsed, stop.signal);
-			}
-			return;
-		}
-
-		const ack = await worker.postUpdates({
-			cursor: session.currentPersistedCursor(),
-			nextCursor: updates.cursor,
-			messages,
-		});
-		session.commitBatch(current, ack.cursor, ack.cursorAccepted);
-		outboxSignal.sync(ack.activeTurns, ack.nextWakeAt, ack.admitted > 0 ? 1 : 0, {
-			bumpEpoch: true,
-		});
-	}
-
-	async function pollLoop(): Promise<void> {
-		let backoffMs = 0;
-		let longPollMs = DEFAULT_LONG_POLL_MS;
-		while (!stop.signal.aborted) {
-			try {
-				const current = await session.ensureState(stateRefreshMs);
-				const credentials = session.activeCredentials();
-				if (!credentials) {
-					await sleep(idleDelayMs, stop.signal);
-					idleDelayMs = Math.min(maxIdleRefreshMs, idleDelayMs * 2);
-					session.invalidateRefresh();
-					continue;
-				}
-				idleDelayMs = idleRefreshMs;
-				const announced = await session.ensureAnnounced(credentials, stop.signal);
-				if (!announced) continue;
-				await pollOnce(credentials, current, longPollMs, (nextLongPollMs) => {
-					longPollMs = nextLongPollMs;
-				});
-				backoffMs = 0;
-				session.setLastError(null);
-			} catch (error) {
-				if (stop.signal.aborted) break;
-				const message = errorMessage(error);
-				session.setLastError(message);
-				if (error instanceof IlinkApiError && error.sessionExpired) {
-					await session.markExpired(error.message);
-					continue;
-				}
-				backoffMs = nextExponentialBackoffMs(backoffMs, maxBackoffMs);
-				logger.warn("iLink relay poll failed; backing off", {
-					error: message,
-					backoffMs,
-				});
-				await sleep(backoffMs, stop.signal);
-			}
-		}
-	}
-
-	/**
-	 * On-demand outbound transport loop: when the DO has no `PIG_ILINK_RELAY_URL`,
-	 * it holds outbound deliveries in its `OutboxBridge`. This loop stays parked
-	 * with zero DO traffic while idle, wakes only when turns are active, and
-	 * sleeps locally during retry backoffs so the Durable Object can hibernate.
-	 */
-	async function outboxLoop(): Promise<void> {
-		let backoffMs = 0;
-		while (!stop.signal.aborted) {
-			try {
-				if (!session.isOutboundActive() || !outboxSignal.hasActiveTurns()) {
-					backoffMs = 0;
-					await outboxSignal.wait(null);
-					continue;
-				}
-				if (await outboxSignal.waitUntilDue()) {
-					continue;
-				}
-				const syncPollResult = outboxSignal.captureSync();
-				const poll = await worker.pollOutbox(outboxWaitMs, stop.signal);
-				if (!poll.item) {
-					syncPollResult(poll.activeTurns, poll.nextWakeAt, 1);
-					backoffMs = 0;
-					continue;
-				}
-				let deliveryError: string | null = null;
-				try {
-					await session.deliverOutboxItem(poll.item);
-				} catch (error) {
-					deliveryError = errorMessage(error);
-				}
-				const syncAckResult = outboxSignal.captureSync();
-				const ack = await worker.ackOutbox(poll.item.id, deliveryError, true);
-				syncAckResult(ack.activeTurns, ack.nextWakeAt, 1);
-				backoffMs = 0;
-			} catch (error) {
-				if (stop.signal.aborted) break;
-				if (error instanceof WorkerClientError && error.status === 404) {
-					outboxSignal.clear();
-					session.invalidateRefresh();
-					continue;
-				}
-				backoffMs = nextExponentialBackoffMs(backoffMs, maxBackoffMs);
-				logger.warn("iLink outbox poll failed; backing off", {
-					error: errorMessage(error),
-					backoffMs,
-				});
-				await sleep(backoffMs, stop.signal);
-			}
-		}
-	}
+	const ctx: RelayRuntimeContext = {
+		config,
+		session,
+		outboxSignal,
+		idleBackoff,
+		stopSignal: stop.signal,
+		worker,
+		logger,
+	};
 
 	const httpServer =
 		options.port !== null
@@ -286,7 +387,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 					...(options.host !== undefined ? { host: options.host } : {}),
 					secret: options.secret,
 					logger,
-					now,
+					now: config.now,
 					status: () => session.statusSnapshot(),
 					ensureStateLoaded: async () => {
 						if (session.currentState() === null) {
@@ -297,8 +398,8 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 				})
 			: null;
 
-	const poll = pollLoop();
-	const outbox = outboxLoop();
+	const poll = runPollLoop(ctx);
+	const outbox = runOutboxLoop(ctx);
 
 	return {
 		port: httpServer?.port ?? null,

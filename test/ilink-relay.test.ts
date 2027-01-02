@@ -18,7 +18,12 @@ import {
 } from "../src/ilink/relay/media-bridge.ts";
 import { encryptIlinkMedia } from "../src/ilink/relay/media-crypto.ts";
 import { OutboxSignal } from "../src/ilink/relay/outbox-signal.ts";
-import { nextExponentialBackoffMs, startRelay } from "../src/ilink/relay/relay.ts";
+import {
+	IdleBackoff,
+	nextExponentialBackoffMs,
+	resolveRelayConfig,
+	startRelay,
+} from "../src/ilink/relay/relay.ts";
 import {
 	RelayDeliveryError,
 	RelaySessionState,
@@ -113,6 +118,67 @@ test("nextExponentialBackoffMs doubles from initial delay and caps at maxBackoff
 	assert.equal(nextExponentialBackoffMs(0, 10_000, 500), 500);
 	assert.equal(nextExponentialBackoffMs(-100, 5_000, 250), 250);
 	assert.equal(nextExponentialBackoffMs(1_000, -10), 0);
+});
+
+test("resolveRelayConfig normalizes defaults, idleRefreshMs bounds, and stateRefreshMs", () => {
+	const defaults = resolveRelayConfig({});
+	assert.equal(typeof defaults.now, "function");
+	assert.equal(defaults.idleRefreshMs, 30_000);
+	assert.equal(defaults.maxIdleRefreshMs, 10 * 60_000);
+	assert.equal(defaults.stateRefreshMs, null);
+	assert.equal(defaults.outboxWaitMs, 20_000);
+	assert.equal(defaults.minEmptyPollMs, 1_000);
+	assert.equal(defaults.maxBackoffMs, 30_000);
+	assert.equal(defaults.mediaConcurrency, 4);
+	assert.equal(defaults.cdnBaseUrl, undefined);
+	assert.equal(defaults.fetch, undefined);
+
+	// Setting idleRefreshMs without maxIdleRefreshMs caps maxIdleRefreshMs to idleRefreshMs.
+	const idleOnly = resolveRelayConfig({ idleRefreshMs: 500 });
+	assert.equal(idleOnly.idleRefreshMs, 500);
+	assert.equal(idleOnly.maxIdleRefreshMs, 500);
+
+	// Explicit maxIdleRefreshMs overrides the derived cap.
+	const idleWithMax = resolveRelayConfig({ idleRefreshMs: 500, maxIdleRefreshMs: 5_000 });
+	assert.equal(idleWithMax.idleRefreshMs, 500);
+	assert.equal(idleWithMax.maxIdleRefreshMs, 5_000);
+
+	// Non-positive and null stateRefreshMs normalize to null; positive values are preserved.
+	assert.equal(resolveRelayConfig({ stateRefreshMs: null }).stateRefreshMs, null);
+	assert.equal(resolveRelayConfig({ stateRefreshMs: 0 }).stateRefreshMs, null);
+	assert.equal(resolveRelayConfig({ stateRefreshMs: -50 }).stateRefreshMs, null);
+	assert.equal(resolveRelayConfig({ stateRefreshMs: 250 }).stateRefreshMs, 250);
+
+	const customNow = () => 123_456;
+	const customFetch: typeof fetch = async () => new Response("ok");
+	const custom = resolveRelayConfig({
+		now: customNow,
+		outboxWaitMs: 5_000,
+		minEmptyPollMs: 0,
+		maxBackoffMs: 1_500,
+		mediaConcurrency: 0,
+		cdnBaseUrl: "https://cdn.example.test",
+		fetch: customFetch,
+	});
+	assert.equal(custom.now, customNow);
+	assert.equal(custom.outboxWaitMs, 5_000);
+	assert.equal(custom.minEmptyPollMs, 0);
+	assert.equal(custom.maxBackoffMs, 1_500);
+	assert.equal(custom.mediaConcurrency, 1);
+	assert.equal(custom.cdnBaseUrl, "https://cdn.example.test");
+	assert.equal(custom.fetch, customFetch);
+});
+
+test("IdleBackoff doubles up to maxMs and resets to initialMs", () => {
+	const backoff = new IdleBackoff(100, 350);
+	assert.equal(backoff.current(), 100);
+	assert.equal(backoff.advance(), 200);
+	assert.equal(backoff.current(), 200);
+	assert.equal(backoff.advance(), 350);
+	assert.equal(backoff.current(), 350);
+	assert.equal(backoff.advance(), 350);
+	backoff.reset();
+	assert.equal(backoff.current(), 100);
 });
 
 // ---------------------------------------------------------------------------
@@ -534,6 +600,71 @@ test("startRelay applies server-advertised longPollMs even when worker.postUpdat
 	// second getUpdates must use the clamped 12_000 + 10_000 = 22_000 even though postUpdates threw.
 	const pollTimeouts = observedTimeouts.filter((ms) => ms === 45_000 || ms === 22_000);
 	assert.deepEqual(pollTimeouts.slice(0, 2), [45_000, 22_000]);
+});
+
+test("startRelay resets idle backoff on session expiry and re-polls state promptly", async () => {
+	const { logger } = captureLogger();
+	let stateCalls = 0;
+	let expiredPosted = false;
+	const stateRefreshedAfterExpiry = deferred<void>();
+
+	const fakeFetch: typeof fetch = async (input) => {
+		const url = String(input);
+		if (url.endsWith("/ilink/bot/getupdates")) {
+			return new Response(
+				JSON.stringify({ ret: 0, errcode: -14, errmsg: "session expired" }),
+				{ status: 200 },
+			);
+		}
+		return new Response(JSON.stringify({ ret: 0 }), { status: 200 });
+	};
+
+	const relay = await startRelay({
+		port: null,
+		secret: "relay-secret",
+		logger,
+		fetch: fakeFetch,
+		idleRefreshMs: 10,
+		maxIdleRefreshMs: 10_000,
+		maxBackoffMs: 10,
+		minEmptyPollMs: 0,
+		worker: {
+			state: async () => {
+				stateCalls += 1;
+				if (stateCalls === 1) {
+					return sampleState({ mediaEnabled: false });
+				}
+				if (stateCalls >= 2 && expiredPosted) {
+					stateRefreshedAfterExpiry.resolve();
+				}
+				return sampleState({ status: "expired", credentials: null, mediaEnabled: false });
+			},
+			postUpdates: async () => ({
+				cursor: "cur-1",
+				cursorAccepted: true,
+				admitted: 0,
+				activeTurns: 0,
+				nextWakeAt: null,
+			}),
+			postStatus: async (status: string) => {
+				if (status === "expired") {
+					expiredPosted = true;
+				}
+				return { ok: true };
+			},
+			putMedia: async () => ({ ok: true, key: "k", size: 0 }),
+			pollOutbox: async () => ({ item: null, activeTurns: 0, nextWakeAt: null }),
+			ackOutbox: async () => ({ ok: true, activeTurns: 0, nextWakeAt: null }),
+		} as unknown as IlinkWorkerClient,
+	});
+
+	try {
+		await stateRefreshedAfterExpiry.promise;
+		assert.equal(expiredPosted, true);
+		assert.equal(relay.status().status, "expired");
+	} finally {
+		await relay.close();
+	}
 });
 
 // ---------------------------------------------------------------------------
