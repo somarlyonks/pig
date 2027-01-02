@@ -129,6 +129,12 @@ export async function createPigRuntime(
 		allowedActors: config.allowedActors,
 		servedRepos: config.servedRepos,
 		schedulePolicy: config,
+		...(options.clients.rememberInstallationId
+			? {
+					onInstallationResolved: (repo: string, installationId: number) =>
+						options.clients.rememberInstallationId?.(repo, installationId),
+				}
+			: {}),
 		...(codingHost.kind === "none"
 			? { filterAdmission: constrainAdmissionWithoutCodingHost }
 			: {}),
@@ -140,7 +146,17 @@ export async function createPigRuntime(
 		admit: (input) => admitWebhook(deps, input),
 		admitPlanned: (input) => admitPlannedWebhook(deps, input),
 		dispatch: (input) =>
-			dispatchCommand({ app: options.clients.app, input, deps }),
+			dispatchCommand({
+				app: options.clients.app,
+				input,
+				deps,
+				...(options.clients.resolveInstallationId
+					? {
+							resolveInstallationId: (repo: string) =>
+								options.clients.resolveInstallationId!(repo),
+						}
+					: {}),
+			}),
 		listJobs: (repo, limit) => listJobsForRepo(harness, taskName, repo, limit),
 		getJobByCommandKey: (key) => findJobByCommandKey(harness, taskName, key),
 		getJob: (id, repo) => getJobDetail(harness, taskName, id, repo),

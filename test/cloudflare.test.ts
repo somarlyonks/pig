@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
@@ -34,7 +34,11 @@ import { RunnerCallQueueDoc } from "../src/durable/outbound-runner.ts";
 import { wrapModelsWithCacheRetention } from "../src/durable/prompt-cache.ts";
 import { extractRepository } from "../src/webhooks/extract.ts";
 import type { AppConfig } from "../src/config.ts";
-import type { GitHubClient, GitHubClients } from "../src/github/app.ts";
+import {
+	createGitHubClients,
+	type GitHubClient,
+	type GitHubClients,
+} from "../src/github/app.ts";
 import type { Logger } from "../src/logger.ts";
 import { planWebhook, type AdmissionPlan } from "../src/webhooks/plan.ts";
 import { verifyWebhookSignatureWebCrypto } from "../src/webhooks/verify-webcrypto.ts";
@@ -1546,4 +1550,174 @@ test("CLOUDFLARE_PROVIDERS is the shared catalog for models and model-proxy", as
 		"https://generativelanguage.googleapis.com/v1beta/models",
 	);
 	assert.equal(forwardedHeaders[0]?.headers.get("x-goog-api-key"), "gem-real-key");
+});
+
+test("Cloudflare runtime pre-validates dispatches, caches installation IDs, and warms cache from admitPlanned", async () => {
+	const { privateKey } = generateKeyPairSync("rsa", {
+		modulusLength: 2048,
+		publicKeyEncoding: { type: "spki", format: "pem" },
+		privateKeyEncoding: { type: "pkcs8", format: "pem" },
+	});
+	let nowMs = 1_700_000_000_000;
+	let installationLookups = 0;
+
+	const clients = createGitHubClients(
+		{ appId: 123, privateKey },
+		undefined,
+		{
+			now: () => nowMs,
+			installationIdTtlMs: 60_000,
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.pathname === "/repos/acme/app/installation") {
+					installationLookups += 1;
+					return Response.json({ id: 42 });
+				}
+				if (url.pathname === "/repos/acme/warm/installation") {
+					installationLookups += 1;
+					return Response.json({ id: 77 });
+				}
+				if (url.pathname.endsWith("/access_tokens") && init?.method === "POST") {
+					return Response.json({
+						token: "ghs_cf_test",
+						expires_at: new Date(nowMs + 60 * 60 * 1000).toISOString(),
+					});
+				}
+				if (url.pathname.endsWith("/collaborators/alice/permission")) {
+					return Response.json({ permission: "write" });
+				}
+				return Response.json({ ok: true });
+			},
+		},
+	);
+	const logger: Logger = {
+		debug: () => {},
+		info: () => {},
+		warn: () => {},
+		error: () => {},
+		child: () => logger,
+	};
+	const config: AppConfig = {
+		appId: 123,
+		privateKey,
+		webhookSecret: SECRET,
+		appSlug: "pig",
+		port: 0,
+		databasePath: ":memory:",
+		workspaceRoot: "/tmp/pig-test",
+		model: undefined,
+		thinking: undefined,
+		tablePrefix: "pig_",
+		jobTimeoutMs: 60_000,
+		logLevel: "error",
+		adminToken: undefined,
+		allowedActors: ["alice"],
+		servedRepos: ["acme/app", "acme/warm"],
+		modelGateway: null,
+		decisionModel: undefined,
+	};
+	const runtime = await createCloudflareRuntime({
+		storage: new MemoryStorage(),
+		config,
+		clients,
+		logger,
+		models: noModels(),
+		now: () => nowMs,
+	});
+	try {
+		// Invalid and expired dispatches issue 0 GitHub installation lookups.
+		const invalid = await runtime.dispatch({
+			capability: "pig.work",
+			params: { repo: "acme/app" },
+			dispatchKey: "cf-invalid",
+			actor: "alice",
+			receivedAt: nowMs,
+			notAfter: null,
+		});
+		assert.equal(invalid.status, 400);
+		assert.equal(installationLookups, 0);
+
+		const expired = await runtime.dispatch({
+			capability: "pig.cancel",
+			params: { repo: "acme/app" },
+			dispatchKey: "cf-expired",
+			actor: "alice",
+			receivedAt: nowMs,
+			notAfter: nowMs - 1,
+		});
+		assert.equal(expired.status, 410);
+		assert.equal(installationLookups, 0);
+
+		// First valid dispatch resolves once; duplicate and second valid dispatch reuse cache.
+		const first = await runtime.dispatch({
+			capability: "pig.cancel",
+			params: { repo: "acme/app" },
+			dispatchKey: "cf-valid-1",
+			actor: "alice",
+			receivedAt: nowMs,
+			notAfter: null,
+		});
+		assert.equal(first.status, 202);
+		assert.equal(installationLookups, 1);
+
+		const duplicate = await runtime.dispatch({
+			capability: "pig.cancel",
+			params: { repo: "acme/app" },
+			dispatchKey: "cf-valid-1",
+			actor: "alice",
+			receivedAt: nowMs,
+			notAfter: null,
+		});
+		assert.equal(duplicate.status, 202);
+		assert.equal(duplicate.body.duplicate, true);
+		assert.equal(installationLookups, 1);
+
+		const second = await runtime.dispatch({
+			capability: "pig.cancel",
+			params: { repo: "acme/app" },
+			dispatchKey: "cf-valid-2",
+			actor: "alice",
+			receivedAt: nowMs,
+			notAfter: null,
+		});
+		assert.equal(second.status, 202);
+		assert.equal(installationLookups, 1);
+
+		// admitPlanned warms the installation cache for acme/warm so dispatch needs 0 lookups.
+		const planned = planWebhook(
+			"issue_comment",
+			{
+				action: "created",
+				repository: { full_name: "acme/warm" },
+				installation: { id: 77 },
+				issue: { number: 3, title: "t", body: "b", user: { login: "alice" } },
+				comment: { id: 99, body: "@pig help", user: { login: "alice", type: "User" } },
+			},
+			"pig",
+			nowMs,
+			["alice"],
+			["acme/app", "acme/warm"],
+		);
+		assert.equal(planned.kind, "admit");
+		if (planned.kind !== "admit") throw new Error("expected admit");
+		const admitted = await runtime.admitPlanned({
+			event: "issue_comment",
+			deliveryId: "cf-warm-webhook",
+			admission: planned.admission,
+		});
+		assert.equal(admitted.status, 202);
+
+		const warmDispatch = await runtime.dispatch({
+			capability: "pig.cancel",
+			params: { repo: "acme/warm" },
+			dispatchKey: "cf-warm-dispatch",
+			actor: "alice",
+			receivedAt: nowMs,
+			notAfter: null,
+		});
+		assert.equal(warmDispatch.status, 202);
+		assert.equal(installationLookups, 1);
+	} finally {
+		await runtime.shutdown();
+	}
 });

@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { CommandDoc, DeliveryDoc, JobDoc, RepoDoc } from "../src/durable/docs.ts";
+import { dispatchCommand } from "../src/dispatch/admit.ts";
 import {
 	admitDispatch,
 	admitPlannedWebhook,
@@ -17,6 +18,7 @@ import {
 	type AdmissionDecision,
 	type DispatchInput,
 } from "../src/durable/admission.ts";
+import { InstallationIdCache, type GitHubClient } from "../src/github/app.ts";
 import {
 	cancelJobsForRepo,
 	getJobDetail,
@@ -1444,5 +1446,354 @@ test("cancelJobsForRepo rethrows falsy abort rejection reasons after all aborts 
 	releaseSecond.resolve();
 	await assert.rejects(cancelPromise, (error) => error === "");
 	assert.equal(secondSettled, true);
+});
+
+test("dispatchCommand avoids GitHub installation lookups for invalid, expired, ignored, duplicate, and disallowed dispatches while preserving 403 precedence", async () => {
+	const registry = createRegistry();
+	registry.install({ name: "probe", tasks: [Probe] });
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{ models: createModels(), registry },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		let installationLookups = 0;
+		const app = {
+			request: async (route: string) => {
+				if (route === "GET /repos/{owner}/{repo}/installation") {
+					installationLookups += 1;
+					return { data: { id: 42 } };
+				}
+				throw new Error(`unexpected route: ${route}`);
+			},
+		} as unknown as GitHubClient;
+
+		const deps = {
+			harness,
+			rootId: root.id,
+			appSlug: "pig",
+			logger: silentLogger(),
+			task: Probe,
+			allowedActors: ["alice"],
+			servedRepos: ["acme/app"],
+			filterAdmission: (admission: AdmissionPlan): AdmissionDecision =>
+				admission.request.kind === "review"
+					? { kind: "ignore", reason: "reviews ignored" }
+					: admission,
+		};
+
+		// 1. Disallowed actor returns 403 before payload validation (0 lookups).
+		const badActor = await dispatchCommand({
+			deps,
+			app,
+			input: {
+				capability: "pig.nope",
+				params: { repo: "acme/other" },
+				dispatchKey: "bad key!",
+				actor: "mallory",
+				receivedAt: 10_000,
+				notAfter: null,
+			},
+		});
+		assert.equal(badActor.status, 403);
+		assert.equal(installationLookups, 0);
+
+		// 2. Unserved repo returns 403 before payload validation (0 lookups).
+		const unserved = await dispatchCommand({
+			deps,
+			app,
+			input: {
+				capability: "pig.nope",
+				params: { repo: "acme/other" },
+				dispatchKey: "bad key!",
+				actor: "alice",
+				receivedAt: 10_000,
+				notAfter: null,
+			},
+		});
+		assert.equal(unserved.status, 403);
+		assert.equal(installationLookups, 0);
+
+		// 3. Invalid payloads (400) make 0 lookups.
+		const invalidCases = [
+			{
+				capability: "pig.work",
+				params: { repo: "acme/app" },
+				dispatchKey: "invalid-1",
+				actor: "alice",
+				receivedAt: 10_000,
+				notAfter: null,
+			},
+			{
+				capability: "pig.nope",
+				params: { repo: "acme/app" },
+				dispatchKey: "invalid-2",
+				actor: "alice",
+				receivedAt: 10_000,
+				notAfter: null,
+			},
+			{
+				capability: "pig.work",
+				params: { repo: "acme/app", instructions: "ok" },
+				dispatchKey: "bad key!",
+				actor: "alice",
+				receivedAt: 10_000,
+				notAfter: null,
+			},
+			{
+				capability: "pig.work",
+				params: { repo: "acme/app", instructions: "ok" },
+				dispatchKey: "invalid-notafter",
+				actor: "alice",
+				receivedAt: 10_000,
+				notAfter: Number.NaN,
+			},
+		];
+		for (const input of invalidCases) {
+			const res = await dispatchCommand({ deps, app, input });
+			assert.equal(res.status, 400);
+		}
+		assert.equal(installationLookups, 0);
+
+		// 4. Expired dispatch (410) makes 0 lookups.
+		const expired = await dispatchCommand({
+			deps,
+			app,
+			input: {
+				capability: "pig.work",
+				params: { repo: "acme/app", instructions: "Add a test" },
+				dispatchKey: "expired-1",
+				actor: "alice",
+				receivedAt: 10_000,
+				notAfter: 9_999,
+			},
+		});
+		assert.equal(expired.status, 410);
+		assert.equal(installationLookups, 0);
+
+		// 5. Ignored dispatch (202 ignored) records delivery locally with 0 lookups.
+		const ignored = await dispatchCommand({
+			deps,
+			app,
+			input: {
+				capability: "pig.review",
+				params: { repo: "acme/app", pullRequest: 5 },
+				dispatchKey: "ignored-1",
+				actor: "alice",
+				receivedAt: 10_000,
+				notAfter: null,
+			},
+		});
+		assert.equal(ignored.status, 202);
+		assert.equal(ignored.body.ignored, "reviews ignored");
+		assert.equal(installationLookups, 0);
+
+		// 6. Valid dispatch resolves once; duplicate dispatchKey retry (202) makes 0 additional lookups.
+		const first = await dispatchCommand({
+			deps,
+			app,
+			input: {
+				capability: "pig.work",
+				params: { repo: "acme/app", instructions: "Add a test" },
+				dispatchKey: "valid-1",
+				actor: "alice",
+				receivedAt: 10_000,
+				notAfter: 20_000,
+			},
+		});
+		assert.equal(first.status, 202);
+		assert.equal(installationLookups, 1);
+
+		const duplicate = await dispatchCommand({
+			deps,
+			app,
+			input: {
+				capability: "pig.work",
+				params: { repo: "acme/app", instructions: "Add a test" },
+				dispatchKey: "valid-1",
+				actor: "alice",
+				receivedAt: 25_000,
+				notAfter: 20_000,
+			},
+		});
+		assert.equal(duplicate.status, 202);
+		assert.equal(duplicate.body.duplicate, true);
+		assert.equal(duplicate.body.jobId, first.body.jobId);
+		assert.equal(installationLookups, 1);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+test("repeated valid dispatches reuse cached installation ID within TTL, refresh after expiry, and warm from admitted webhooks", async () => {
+	const registry = createRegistry();
+	registry.install({ name: "probe", tasks: [Probe] });
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{ models: createModels(), registry },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		let nowMs = 1_000;
+		let installationLookups = 0;
+		let remoteInstallationId = 42;
+		const cache = new InstallationIdCache({ ttlMs: 60_000, now: () => nowMs });
+		const app = {
+			request: async (route: string) => {
+				if (route === "GET /repos/{owner}/{repo}/installation") {
+					installationLookups += 1;
+					return { data: { id: remoteInstallationId } };
+				}
+				throw new Error(`unexpected route: ${route}`);
+			},
+		} as unknown as GitHubClient;
+		const resolveCached = async (repo: string): Promise<number | null> => {
+			const cached = cache.get(repo);
+			if (cached !== null) return cached;
+			const response = await app.request("GET /repos/{owner}/{repo}/installation", {
+				owner: repo.split("/")[0],
+				repo: repo.split("/")[1],
+			});
+			const id = (response.data as { id: number }).id;
+			cache.set(repo, id);
+			return id;
+		};
+
+		const deps = {
+			harness,
+			rootId: root.id,
+			appSlug: "pig",
+			logger: silentLogger(),
+			task: Probe,
+			onInstallationResolved: (repo: string, id: number) => cache.set(repo, id),
+		};
+
+		// 1. Repeated valid dispatches within TTL make only one GitHub lookup.
+		const d1 = await dispatchCommand({
+			deps,
+			app,
+			resolveInstallationId: resolveCached,
+			input: {
+				capability: "pig.work",
+				params: { repo: "Acme/App", instructions: "First" },
+				dispatchKey: "warm-1",
+				actor: "alice",
+				receivedAt: nowMs,
+				notAfter: null,
+			},
+		});
+		assert.equal(d1.status, 202);
+		assert.equal(installationLookups, 1);
+
+		nowMs += 30_000;
+		const d2 = await dispatchCommand({
+			deps,
+			app,
+			resolveInstallationId: resolveCached,
+			input: {
+				capability: "pig.work",
+				params: { repo: "acme/app", instructions: "Second" },
+				dispatchKey: "warm-2",
+				actor: "alice",
+				receivedAt: nowMs,
+				notAfter: null,
+			},
+		});
+		assert.equal(d2.status, 202);
+		assert.equal(installationLookups, 1);
+
+		// 2. After TTL expiry, next valid dispatch refreshes the installation ID.
+		nowMs += 30_000;
+		remoteInstallationId = 99;
+		const d3 = await dispatchCommand({
+			deps,
+			app,
+			resolveInstallationId: resolveCached,
+			input: {
+				capability: "pig.work",
+				params: { repo: "acme/app", instructions: "Third" },
+				dispatchKey: "warm-3",
+				actor: "alice",
+				receivedAt: nowMs,
+				notAfter: null,
+			},
+		});
+		assert.equal(d3.status, 202);
+		assert.equal(installationLookups, 2);
+		const d3Task = await harness.getTask(Number(d3.body.jobId) as TaskId, BACKGROUND_CONTEXT);
+		assert.equal((d3Task?.input as unknown as JobTaskInput).installationId, 99);
+
+		// 3. Admitting a verified webhook warms the cache for a fresh repository (0 lookups on dispatch).
+		const webhook = await admitWebhook(deps, {
+			event: "issue_comment",
+			deliveryId: "warm-webhook-1",
+			payload: {
+				...issueComment("@pig help", 5001),
+				repository: { full_name: "acme/webhook-repo" },
+				installation: { id: 77 },
+			},
+		});
+		assert.equal(webhook.status, 202);
+		const d4 = await dispatchCommand({
+			deps,
+			app,
+			resolveInstallationId: resolveCached,
+			input: {
+				capability: "pig.cancel",
+				params: { repo: "acme/webhook-repo" },
+				dispatchKey: "warm-from-webhook",
+				actor: "alice",
+				receivedAt: nowMs,
+				notAfter: null,
+			},
+		});
+		assert.equal(d4.status, 202);
+		assert.equal(installationLookups, 2);
+		const d4Task = await harness.getTask(Number(d4.body.jobId) as TaskId, BACKGROUND_CONTEXT);
+		assert.equal((d4Task?.input as unknown as JobTaskInput).installationId, 77);
+
+		// 4. admitPlannedWebhook also warms the cache (Cloudflare DO path).
+		const planned = planWebhook(
+			"issue_comment",
+			{
+				...issueComment("@pig help", 5002),
+				repository: { full_name: "acme/planned-repo" },
+				installation: { id: 88 },
+			},
+			"pig",
+			nowMs,
+			[],
+			[],
+		);
+		assert.equal(planned.kind, "admit");
+		if (planned.kind !== "admit") throw new Error("expected admit");
+		const plannedResult = await admitPlannedWebhook(deps, {
+			event: "issue_comment",
+			deliveryId: "warm-planned-1",
+			admission: planned.admission,
+		});
+		assert.equal(plannedResult.status, 202);
+		const d5 = await dispatchCommand({
+			deps,
+			app,
+			resolveInstallationId: resolveCached,
+			input: {
+				capability: "pig.cancel",
+				params: { repo: "acme/planned-repo" },
+				dispatchKey: "warm-from-planned",
+				actor: "alice",
+				receivedAt: nowMs,
+				notAfter: null,
+			},
+		});
+		assert.equal(d5.status, 202);
+		assert.equal(installationLookups, 2);
+		const d5Task = await harness.getTask(Number(d5.body.jobId) as TaskId, BACKGROUND_CONTEXT);
+		assert.equal((d5Task?.input as unknown as JobTaskInput).installationId, 88);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
 });
 

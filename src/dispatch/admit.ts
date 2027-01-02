@@ -1,8 +1,7 @@
-import type { GitHubClient } from "../github/app.ts";
+import { fetchRepositoryInstallationId, type GitHubClient } from "../github/app.ts";
 import {
 	admitDispatch,
 	type AdmissionDeps,
-	type DispatchInput,
 	type WebhookResult,
 } from "../durable/admission.ts";
 import { servesRepo } from "../repositories.ts";
@@ -12,25 +11,14 @@ export async function resolveInstallationId(
 	app: GitHubClient,
 	repo: string,
 ): Promise<number | null> {
-	const slash = repo.indexOf("/");
-	if (slash <= 0) return null;
-	try {
-		const response = await app.request("GET /repos/{owner}/{repo}/installation", {
-			owner: repo.slice(0, slash),
-			repo: repo.slice(slash + 1),
-		});
-		const data = response.data as { id?: unknown };
-		return typeof data.id === "number" ? data.id : null;
-	} catch (error) {
-		if ((error as { status?: number }).status === 404) return null;
-		throw error;
-	}
+	return fetchRepositoryInstallationId(app, repo);
 }
 
 export async function dispatchCommand<S extends { phase: string }, R>(options: {
 	deps: AdmissionDeps<S, R>;
 	app: GitHubClient;
 	input: DispatchPlanInput;
+	resolveInstallationId?: (repo: string) => Promise<number | null>;
 }): Promise<WebhookResult> {
 	const allowed = options.deps.allowedActors ?? [];
 	if (allowed.length > 0 && !allowed.includes(options.input.actor.toLowerCase())) {
@@ -44,13 +32,11 @@ export async function dispatchCommand<S extends { phase: string }, R>(options: {
 	if (served.length > 0 && !servesRepo(served, repo)) {
 		return { status: 403, body: { error: "repo not served by this PiG" } };
 	}
-	const installationId = await resolveInstallationId(options.app, repo);
-	if (installationId === null) {
-		return {
-			status: 404,
-			body: { error: "PiG is not installed on this repository" },
-		};
-	}
-	const input: DispatchInput = { ...options.input, installationId };
-	return admitDispatch(options.deps, input);
+	const resolve =
+		options.resolveInstallationId ??
+		((targetRepo: string) => resolveInstallationId(options.app, targetRepo));
+	return admitDispatch(options.deps, {
+		...options.input,
+		resolveInstallationId: resolve,
+	});
 }

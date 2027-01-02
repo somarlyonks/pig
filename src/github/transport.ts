@@ -9,11 +9,19 @@ export const DEFAULT_GITHUB_API_URL = "https://api.github.com";
 export const GITHUB_API_VERSION = "2022-11-28";
 export const GITHUB_USER_AGENT = "pig-github-app";
 
+export interface GitHubRequestErrorInfo {
+	route: string;
+	path: string;
+	params?: Record<string, unknown> | undefined;
+	status: number;
+}
+
 export interface GitHubTransportOptions {
 	getToken: () => Promise<string>;
 	baseUrl?: string | undefined;
 	fetch?: typeof globalThis.fetch | undefined;
 	logger?: Logger | undefined;
+	onError?: ((info: GitHubRequestErrorInfo) => void) | undefined;
 }
 
 export type GitHubRequestFn = <T = unknown>(
@@ -233,6 +241,7 @@ export function createGitHubTransport(options: GitHubTransportOptions): GitHubRe
 
 		if (!response.ok) {
 			const error = await parseErrorResponse(response, resolvedUrl, responseHeaders);
+			options.onError?.({ route, path, params, status: response.status });
 			// Route non-2xx diagnostics to debug so expected 404s like an absent
 			// .pig.yml do not pollute info/warn logs.
 			logger?.debug(`${method} ${url.pathname} - ${response.status} - ${error.message}`);
