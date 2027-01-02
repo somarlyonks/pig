@@ -11,6 +11,7 @@ import {
 	classifyGitHubError,
 	createGitHubClients,
 	GitHubRequestError,
+	InstallationIdCache,
 } from "../src/github/app.ts";
 import {
 	createGitHubClient,
@@ -1036,4 +1037,192 @@ test("runWithConcurrency bounds concurrency, preserves order, and supports fail-
 			{ item: 4, index: 3, message: "bad-4" },
 		],
 	);
+});
+
+test("InstallationIdCache caches positive IDs by canonical repoKey with TTL and bounded LRU eviction", () => {
+	let nowMs = 1_000;
+	const cache = new InstallationIdCache({
+		ttlMs: 10_000,
+		maxEntries: 2,
+		now: () => nowMs,
+	});
+
+	// Non-positive or non-integer IDs are ignored.
+	cache.set("acme/bad", 0);
+	cache.set("acme/bad", -5);
+	cache.set("acme/bad", 1.5);
+	assert.equal(cache.size, 0);
+
+	// Canonical repoKey folding.
+	cache.set("Acme/One", 11);
+	cache.set("acme/two", 22);
+	assert.equal(cache.size, 2);
+	assert.equal(cache.get("ACME/ONE"), 11); // Touches acme/one so acme/two is LRU.
+
+	// Adding a third entry evicts acme/two while keeping acme/one.
+	cache.set("acme/three", 33);
+	assert.equal(cache.size, 2);
+	assert.equal(cache.get("acme/two"), null);
+	assert.equal(cache.get("acme/one"), 11);
+	assert.equal(cache.get("acme/three"), 33);
+
+	// Entries expire at TTL boundary.
+	nowMs += 9_999;
+	assert.equal(cache.get("acme/one"), 11);
+	nowMs += 1;
+	assert.equal(cache.get("acme/one"), null);
+	assert.equal(cache.get("acme/three"), null);
+	assert.equal(cache.size, 0);
+});
+
+test("createGitHubClients caches installation IDs with TTL, never caches 404s, and evicts on 401, 404, and pruneInstallations", async () => {
+	const { privateKey } = generateRsaKeyPair("pkcs1");
+	let nowMs = 1_700_000_000_000;
+	let installationLookups = 0;
+	let currentInstallationId: number | null = null;
+	let tokenExchangeStatus = 200;
+	let repoGetStatus = 200;
+
+	const clients = createGitHubClients(
+		{ appId: 888, privateKey },
+		undefined,
+		{
+			now: () => nowMs,
+			installationIdTtlMs: 60_000,
+			maxCachedInstallationIds: 2,
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.pathname === "/repos/acme/app/installation") {
+					installationLookups += 1;
+					if (currentInstallationId === null) {
+						return Response.json({ message: "Not Found" }, { status: 404 });
+					}
+					return Response.json({ id: currentInstallationId });
+				}
+				if (url.pathname === "/repos/acme/other/installation") {
+					installationLookups += 1;
+					return Response.json({ id: 202 });
+				}
+				if (url.pathname.endsWith("/access_tokens") && init?.method === "POST") {
+					if (tokenExchangeStatus !== 200) {
+						return Response.json({ message: "error" }, { status: tokenExchangeStatus });
+					}
+					return Response.json({
+						token: "ghs_test",
+						expires_at: new Date(nowMs + 60 * 60 * 1000).toISOString(),
+					});
+				}
+				if (url.pathname === "/repos/acme/app") {
+					if (repoGetStatus !== 200) {
+						return Response.json({ message: "error" }, { status: repoGetStatus });
+					}
+					return Response.json({
+						full_name: "acme/app",
+						default_branch: "main",
+						archived: false,
+					});
+				}
+				if (url.pathname === "/repos/acme/app/contents/.pig.yml") {
+					return Response.json({ message: "Not Found" }, { status: 404 });
+				}
+				return Response.json({ message: "Not Found" }, { status: 404 });
+			},
+		},
+	);
+
+	// 1. HTTP 404 is not cached so installing the app works immediately on the next lookup.
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), null);
+	assert.equal(installationLookups, 1);
+	currentInstallationId = 101;
+	assert.equal(await clients.resolveInstallationId?.("Acme/App"), 101);
+	assert.equal(installationLookups, 2);
+
+	// 2. Subsequent lookups within TTL reuse the cached value without hitting GitHub.
+	nowMs += 30_000;
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), 101);
+	assert.equal(installationLookups, 2);
+
+	// 3. Routine sub-resource 404s (.pig.yml, collaborator permission, deleted comment, missing issue,
+	//    and absolute pagination URLs) do not evict the cached installation ID.
+	const inst = clients.installation(101);
+	await assert.rejects(
+		() => inst.repos.getContent({ owner: "acme", repo: "app", path: ".pig.yml" }),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
+	await assert.rejects(
+		() =>
+			inst.repos.getCollaboratorPermissionLevel({
+				owner: "acme",
+				repo: "app",
+				username: "stranger",
+			}),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
+	await assert.rejects(
+		() =>
+			inst.issues.updateComment({
+				owner: "acme",
+				repo: "app",
+				comment_id: 999,
+				body: "progress",
+			}),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
+	await assert.rejects(
+		() => inst.issues.get({ owner: "acme", repo: "app", issue_number: 404 }),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
+	await assert.rejects(
+		() => inst.request("GET https://api.github.com/repos/acme/app/issues?page=2"),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), 101);
+	assert.equal(installationLookups, 2);
+
+	// 4. Repository-level 404 (both relative route and absolute URL) evicts the stale repoKey(repo) entry.
+	repoGetStatus = 404;
+	await assert.rejects(
+		() => inst.repos.get({ owner: "acme", repo: "app" }),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
+	repoGetStatus = 200;
+	currentInstallationId = 105;
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), 105);
+	assert.equal(installationLookups, 3);
+
+	repoGetStatus = 404;
+	await assert.rejects(
+		() => clients.installation(105).request("GET https://api.github.com/repos/acme/app"),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+	);
+	repoGetStatus = 200;
+	currentInstallationId = 106;
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), 106);
+	assert.equal(installationLookups, 4);
+
+	// 5. Token exchange 401 evicts cached repo entries for that installation ID.
+	tokenExchangeStatus = 401;
+	await assert.rejects(
+		() => clients.installation(106).repos.get({ owner: "acme", repo: "app" }),
+		(error: unknown) => error instanceof GitHubRequestError && error.status === 401,
+	);
+	tokenExchangeStatus = 200;
+	currentInstallationId = 107;
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), 107);
+	assert.equal(installationLookups, 5);
+
+	// 6. pruneInstallations clears cached repo entries whose installation IDs are no longer active.
+	assert.equal(await clients.resolveInstallationId?.("acme/other"), 202);
+	assert.equal(installationLookups, 6);
+	clients.pruneInstallations?.(new Set([202]));
+	assert.equal(await clients.resolveInstallationId?.("acme/other"), 202);
+	assert.equal(installationLookups, 6);
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), 107);
+	assert.equal(installationLookups, 7);
+
+	// 7. TTL expiry triggers a fresh lookup.
+	nowMs += 60_000;
+	currentInstallationId = 108;
+	assert.equal(await clients.resolveInstallationId?.("acme/app"), 108);
+	assert.equal(installationLookups, 8);
 });

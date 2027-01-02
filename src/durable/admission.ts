@@ -33,6 +33,10 @@ export interface DispatchInput extends DispatchPlanInput {
 	installationId: number;
 }
 
+export interface LazyDispatchInput extends DispatchPlanInput {
+	resolveInstallationId: (repo: string) => Promise<number | null>;
+}
+
 export interface WebhookResult {
 	status: number;
 	body: Record<string, unknown>;
@@ -47,6 +51,8 @@ export interface AdmissionDeps<S extends { phase: string }, R> {
 	logger: Logger;
 	task: Task<JobTaskInput, S, R, object>;
 	filterAdmission?: (admission: AdmissionPlan) => AdmissionDecision;
+	/** Called when a verified webhook supplies a repository installation ID. */
+	onInstallationResolved?: (repo: string, installationId: number) => void;
 	/** When non-empty, PiG acts only for these GitHub logins. */
 	allowedActors?: readonly string[];
 	/** When non-empty, PiG serves only these repositories. */
@@ -273,6 +279,7 @@ export async function admitPlannedWebhook<S extends { phase: string }, R>(
 	if (!repoServed(servedRepos, input.admission.repo)) {
 		decision = { kind: "ignore", reason: "repo not served" };
 	} else {
+		deps.onInstallationResolved?.(input.admission.repo, input.admission.installationId);
 		const isAutoReview =
 			input.admission.request.kind === "review" && input.admission.request.auto;
 		const actorReason =
@@ -311,6 +318,10 @@ export async function admitWebhook<S extends { phase: string }, R>(
 		deps.servedRepos ?? [],
 	);
 
+	if (plan.kind === "admit") {
+		deps.onInstallationResolved?.(plan.admission.repo, plan.admission.installationId);
+	}
+
 	const decision: AdmissionDecision =
 		plan.kind === "ignore"
 			? plan
@@ -328,7 +339,7 @@ export async function admitWebhook<S extends { phase: string }, R>(
 
 export async function admitDispatch<S extends { phase: string }, R>(
 	deps: AdmissionDeps<S, R>,
-	input: DispatchInput,
+	input: DispatchInput | LazyDispatchInput,
 ): Promise<WebhookResult> {
 	if (!isValidDispatchKey(input.dispatchKey)) {
 		return { status: 400, body: { error: "dispatchKey is required and must be stable" } };
@@ -337,7 +348,8 @@ export async function admitDispatch<S extends { phase: string }, R>(
 		return { status: 400, body: { error: "notAfter must be a timestamp" } };
 	}
 
-	const planned = planDispatch(input, input.installationId);
+	const initialInstallationId = "installationId" in input ? input.installationId : 0;
+	const planned = planDispatch(input, initialInstallationId);
 	if (planned.kind === "reject") {
 		return { status: planned.status, body: { error: planned.error } };
 	}
@@ -346,17 +358,76 @@ export async function admitDispatch<S extends { phase: string }, R>(
 		? deps.filterAdmission(planned.admission)
 		: planned.admission;
 	const key = dispatchDeliveryKey(input.dispatchKey);
-	const admission = isIgnoredDecision(decision) ? null : decision;
-	const ignoredReason = isIgnoredDecision(decision) ? decision.reason : null;
 
-	const outcome = admission
-		? await commitAdmission(deps, {
-				deliveryDocKey: key,
-				admission,
-				expiresAt: input.notAfter,
-				now: input.receivedAt,
-			})
-		: { duplicate: (await recordIgnoredDelivery(deps, key, input.receivedAt)).duplicate, taskId: null, expired: false };
+	if (isIgnoredDecision(decision)) {
+		const ignoredOutcome = await recordIgnoredDelivery(deps, key, input.receivedAt);
+		deps.logger.info("Dispatch admitted", {
+			capability: input.capability,
+			dispatchKey: input.dispatchKey,
+			taskId: null,
+			ignored: decision.reason,
+			duplicate: ignoredOutcome.duplicate,
+		});
+		return {
+			status: 202,
+			body: {
+				...accepted(ignoredOutcome.duplicate, null),
+				ignored: decision.reason,
+			},
+		};
+	}
+
+	// Pre-check DeliveryDoc and CommandDoc outside any write transaction so
+	// duplicates and expired new dispatches return locally without calling GitHub.
+	const existingDelivery = await deps.harness.snapshot(DeliveryDoc, key, BACKGROUND_CONTEXT);
+	if (existingDelivery?.processed) {
+		deps.logger.info("Dispatch admitted", {
+			capability: input.capability,
+			dispatchKey: input.dispatchKey,
+			taskId: existingDelivery.taskId,
+			ignored: null,
+			duplicate: true,
+		});
+		return {
+			status: 202,
+			body: accepted(true, existingDelivery.taskId),
+		};
+	}
+
+	const existingCommand = await deps.harness.snapshot(
+		CommandDoc,
+		commandDocKey(decision.idempotencyKey),
+		BACKGROUND_CONTEXT,
+	);
+	let admission = decision;
+	if (!existingCommand || existingCommand.taskId === 0) {
+		if (input.notAfter !== null && input.receivedAt > input.notAfter) {
+			deps.logger.info("Dispatch rejected as expired", {
+				dispatchKey: input.dispatchKey,
+			});
+			return {
+				status: 410,
+				body: { error: "dispatch expired", dispatchKey: input.dispatchKey },
+			};
+		}
+		if ("resolveInstallationId" in input) {
+			const installationId = await input.resolveInstallationId(decision.repo);
+			if (installationId === null) {
+				return {
+					status: 404,
+					body: { error: "PiG is not installed on this repository" },
+				};
+			}
+			admission = { ...decision, installationId };
+		}
+	}
+
+	const outcome = await commitAdmission(deps, {
+		deliveryDocKey: key,
+		admission,
+		expiresAt: input.notAfter,
+		now: input.receivedAt,
+	});
 
 	if (outcome.expired) {
 		deps.logger.info("Dispatch rejected as expired", {
@@ -372,16 +443,13 @@ export async function admitDispatch<S extends { phase: string }, R>(
 		capability: input.capability,
 		dispatchKey: input.dispatchKey,
 		taskId: outcome.taskId,
-		ignored: ignoredReason,
+		ignored: null,
 		duplicate: outcome.duplicate,
 	});
 
 	return {
 		status: 202,
-		body: {
-			...accepted(outcome.duplicate, outcome.taskId),
-			...(ignoredReason ? { ignored: ignoredReason } : {}),
-		},
+		body: accepted(outcome.duplicate, outcome.taskId),
 	};
 }
 

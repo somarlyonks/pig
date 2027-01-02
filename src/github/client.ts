@@ -1,6 +1,10 @@
 import type { Logger } from "../logger.ts";
 import { createPaginator, type PaginateOptions } from "./paginate.ts";
-import { createGitHubTransport, DEFAULT_GITHUB_API_URL } from "./transport.ts";
+import {
+	createGitHubTransport,
+	DEFAULT_GITHUB_API_URL,
+	type GitHubRequestErrorInfo,
+} from "./transport.ts";
 import type { GitHubResponse, GitHubRestNamespaces, PaginatedItem } from "./types.ts";
 
 export * from "./concurrency.ts";
@@ -13,6 +17,7 @@ export {
 	DEFAULT_GITHUB_API_URL,
 	GITHUB_API_VERSION,
 	GITHUB_USER_AGENT,
+	type GitHubRequestErrorInfo,
 } from "./transport.ts";
 export * from "./types.ts";
 
@@ -33,6 +38,7 @@ export interface CreateGitHubClientOptions {
 	logger?: Logger | undefined;
 	baseUrl?: string | undefined;
 	fetch?: typeof globalThis.fetch | undefined;
+	onError?: ((info: GitHubRequestErrorInfo) => void) | undefined;
 }
 
 export function createGitHubClient(options: CreateGitHubClientOptions): GitHubClient {
@@ -42,6 +48,7 @@ export function createGitHubClient(options: CreateGitHubClientOptions): GitHubCl
 		baseUrl,
 		fetch: options.fetch,
 		logger: options.logger,
+		onError: options.onError,
 	});
 	const paginate = createPaginator({
 		baseUrl,
