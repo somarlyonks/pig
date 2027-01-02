@@ -4293,6 +4293,117 @@ test("AppleContainerSandboxProvider.reapOrphans() bounds concurrency, preserves 
 	}
 });
 
+test("AppleContainerSandboxProvider.exec() streams interleaved output, masks secrets, truncates at 64 KiB, and handles abort, signal, timeout, and spawn errors", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pig-sbx-exec-"));
+	const repoDir = join(root, "repo");
+	mkdirSync(repoDir, { recursive: true });
+
+	const stubPath = join(root, "fake-container.mjs");
+	writeFileSync(
+		stubPath,
+		[
+			`#!${process.execPath}`,
+			`const args = process.argv.slice(2);`,
+			`const sub = args[0];`,
+			`if (sub === "run" || sub === "stop" || sub === "delete") process.exit(0);`,
+			`if (sub !== "exec") process.exit(2);`,
+			`// Expected: exec -w /work <name> timeout -k 5 <timeoutSec> /bin/bash -lc <command>`,
+			`if (args[1] !== "-w" || args[2] !== "/work" || args[4] !== "timeout" || args[5] !== "-k" || args[6] !== "5" || args[8] !== "/bin/bash" || args[9] !== "-lc") {`,
+			`  process.stderr.write("bad-args:" + JSON.stringify(args));`,
+			`  process.exit(3);`,
+			`}`,
+			`const cmd = args[10];`,
+			`if (cmd === "interleaved-secret") {`,
+			`  process.stdout.write("out-1 super-secret-val\\n");`,
+			`  setTimeout(() => {`,
+			`    process.stderr.write("err-2 super-secret-val\\n");`,
+			`    setTimeout(() => {`,
+			`      process.stdout.write("out-3\\n");`,
+			`    }, 25);`,
+			`  }, 25);`,
+			`} else if (cmd === "truncate") {`,
+			`  process.stdout.write("a".repeat(40 * 1024));`,
+			`  setTimeout(() => {`,
+			`    process.stderr.write("b".repeat(40 * 1024));`,
+			`  }, 15);`,
+			`} else if (cmd === "abort-inflight" || cmd === "abort-pre" || cmd === "host-timeout") {`,
+			`  process.on("SIGTERM", () => process.exit(143));`,
+			`  process.stdout.write("running");`,
+			`  setTimeout(() => {}, 30000);`,
+			`} else if (cmd === "signal-kill") {`,
+			`  process.stdout.write("dying", () => process.kill(process.pid, "SIGKILL"));`,
+			`} else {`,
+			`  process.exit(1);`,
+			`}`,
+		].join("\n"),
+		"utf8",
+	);
+	chmodSync(stubPath, 0o755);
+
+	const provider = new AppleContainerSandboxProvider({
+		image: "pig-runner:latest",
+		containerBin: stubPath,
+		logger: silentLogger(),
+		secrets: new SecretMasker(["super-secret-val"]),
+	});
+
+	const sandbox = await provider.start({
+		briefId: "exec-test-1",
+		repoDir,
+		mode: "readonly",
+	});
+
+	try {
+		const interleaved = await sandbox.exec({ command: "interleaved-secret" });
+		assert.equal(interleaved.exitCode, 0);
+		assert.equal(interleaved.truncated, false);
+		assert.equal(interleaved.output, "out-1 [secret]\nerr-2 [secret]\nout-3\n");
+
+		const truncated = await sandbox.exec({ command: "truncate" });
+		assert.equal(truncated.exitCode, 0);
+		assert.equal(truncated.truncated, true);
+		assert.equal(Buffer.byteLength(truncated.output, "utf8"), 64 * 1024);
+		assert.ok(truncated.output.startsWith("a".repeat(40 * 1024)));
+		assert.ok(truncated.output.endsWith("b".repeat(24 * 1024)));
+
+		const preAborted = new AbortController();
+		preAborted.abort();
+		const preAbortRes = await sandbox.exec({
+			command: "abort-pre",
+			signal: preAborted.signal,
+		});
+		assert.equal(preAbortRes.exitCode, 130);
+		assert.ok(preAbortRes.output.includes("[command cancelled]"));
+
+		const inflightAbort = new AbortController();
+		setTimeout(() => inflightAbort.abort(), 80);
+		const inflightAbortRes = await sandbox.exec({
+			command: "abort-inflight",
+			signal: inflightAbort.signal,
+		});
+		assert.equal(inflightAbortRes.exitCode, 130);
+		assert.ok(inflightAbortRes.output.endsWith("[command cancelled]"));
+
+		const signalRes = await sandbox.exec({ command: "signal-kill" });
+		assert.equal(signalRes.exitCode, 1);
+		assert.equal(signalRes.output, "dying\n[terminated by SIGKILL]");
+
+		const timeoutRes = await sandbox.exec({ command: "host-timeout", timeoutMs: 1_000 });
+		assert.equal(timeoutRes.exitCode, 124);
+		assert.ok(timeoutRes.output.endsWith("[command timed out after 1s]"));
+
+		// Remove the stub binary to trigger a spawn ENOENT error.
+		rmSync(stubPath);
+		await assert.rejects(
+			() => sandbox.exec({ command: "missing-bin" }),
+			(err: NodeJS.ErrnoException) => err.code === "ENOENT",
+		);
+	} finally {
+		await sandbox.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("prepareReviewSetup runs diff and checkout concurrently and overlaps parseDiff with sandbox start", async () => {
 	const controller = new AbortController();
 	const events: string[] = [];

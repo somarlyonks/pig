@@ -4,13 +4,19 @@ import { StringDecoder } from "node:string_decoder";
 export interface SpawnStreamOptions {
 	command: string;
 	args: string[];
-	cwd: string;
-	env: NodeJS.ProcessEnv;
+	cwd?: string | undefined;
+	env?: NodeJS.ProcessEnv | undefined;
 	signal?: AbortSignal | undefined;
 	timeoutMs?: number | undefined;
 	maxStderrBytes: number;
 	sigkillGraceMs: number;
 	onStdoutChunk: (chunk: Buffer, stop: () => void) => void;
+	/**
+	 * Optional raw stderr chunk callback. When provided, `maxStderrBytes` is
+	 * ignored, the caller owns stderr retention/bounding, and `res.stderr`
+	 * remains `""`.
+	 */
+	onStderrChunk?: ((chunk: Buffer, stop: () => void) => void) | undefined;
 }
 
 export interface SpawnStreamResult {
@@ -26,14 +32,15 @@ export interface SpawnStreamResult {
 }
 
 /**
- * Node-only child-process stdout streamer with bounded stderr capture, early
- * stop, AbortSignal cancellation, timeout, and SIGTERM -> SIGKILL fallback.
+ * Node-only child-process stdout/stderr streamer with bounded stderr capture
+ * (or custom `onStderrChunk` callback), early stop, AbortSignal cancellation,
+ * timeout, and SIGTERM -> SIGKILL fallback.
  */
 export function runSpawnStream(options: SpawnStreamOptions): Promise<SpawnStreamResult> {
 	return new Promise<SpawnStreamResult>((resolvePromise) => {
 		const child = spawn(options.command, options.args, {
-			cwd: options.cwd,
-			env: options.env,
+			...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+			...(options.env !== undefined ? { env: options.env } : {}),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 
@@ -101,11 +108,19 @@ export function runSpawnStream(options: SpawnStreamOptions): Promise<SpawnStream
 			terminateChild();
 		};
 
+		child.stdout.on("error", () => {});
+		child.stderr.on("error", () => {});
+
 		if (options.signal) {
-			options.signal.addEventListener("abort", onAbort, { once: true });
+			if (options.signal.aborted) {
+				onAbort();
+			} else {
+				options.signal.addEventListener("abort", onAbort, { once: true });
+			}
 		}
 
 		if (
+			!aborted &&
 			options.timeoutMs !== undefined &&
 			options.timeoutMs > 0 &&
 			Number.isFinite(options.timeoutMs)
@@ -118,9 +133,6 @@ export function runSpawnStream(options: SpawnStreamOptions): Promise<SpawnStream
 			timeoutTimer.unref();
 		}
 
-		child.stdout.on("error", () => {});
-		child.stderr.on("error", () => {});
-
 		child.stdout.on("data", (chunk: Buffer) => {
 			if (stoppedEarly || aborted || timedOut || hasCallbackError) return;
 			try {
@@ -132,7 +144,19 @@ export function runSpawnStream(options: SpawnStreamOptions): Promise<SpawnStream
 			}
 		});
 
+		const onStderrChunk = options.onStderrChunk;
 		child.stderr.on("data", (chunk: Buffer) => {
+			if (onStderrChunk) {
+				if (stoppedEarly || aborted || timedOut || hasCallbackError) return;
+				try {
+					onStderrChunk(chunk, stop);
+				} catch (error) {
+					hasCallbackError = true;
+					callbackError = error;
+					stop();
+				}
+				return;
+			}
 			if (stoppedEarly || stderrBytes >= options.maxStderrBytes) return;
 			const remaining = options.maxStderrBytes - stderrBytes;
 			const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
@@ -167,7 +191,10 @@ export function runSpawnStream(options: SpawnStreamOptions): Promise<SpawnStream
 	});
 }
 
-export interface SpawnDelimitedStreamOptions extends Omit<SpawnStreamOptions, "onStdoutChunk"> {
+export interface SpawnDelimitedStreamOptions
+	extends Omit<SpawnStreamOptions, "onStdoutChunk" | "cwd" | "env"> {
+	cwd: string;
+	env: NodeJS.ProcessEnv;
 	delimiter: string;
 	trimCarriageReturn?: boolean | undefined;
 	onRecord: (record: string, stop: () => void) => void;
@@ -217,6 +244,7 @@ export async function runSpawnDelimitedStream(
 		timeoutMs: options.timeoutMs,
 		maxStderrBytes: options.maxStderrBytes,
 		sigkillGraceMs: options.sigkillGraceMs,
+		onStderrChunk: options.onStderrChunk,
 		onStdoutChunk: (chunk, stop) => {
 			pending += decoder.write(chunk);
 			let start = 0;
