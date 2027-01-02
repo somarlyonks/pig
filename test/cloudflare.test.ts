@@ -36,7 +36,8 @@ import { extractRepository } from "../src/webhooks/extract.ts";
 import type { AppConfig } from "../src/config.ts";
 import type { GitHubClient, GitHubClients } from "../src/github/app.ts";
 import type { Logger } from "../src/logger.ts";
-import { planWebhook, type AdmissionPlan } from "../src/webhooks/plan.ts";
+import type { AdmissionPlan } from "../src/jobs/admission.ts";
+import { planWebhook } from "../src/webhooks/plan.ts";
 import { verifyWebhookSignatureWebCrypto } from "../src/webhooks/verify-webcrypto.ts";
 import { createNoModels as noModels } from "./support/no-models.ts";
 

@@ -2,9 +2,10 @@ import type { PigApp } from "../durable/runtime-types.ts";
 import { parseAllowedActors, parseServedRepos } from "../env-config.ts";
 import { MAX_JSON_BODY_BYTES } from "../http-api.ts";
 import { readVerifiedWebhook, type VerifiedWebhook } from "../http-router.ts";
+import { isAdmissionPlan } from "../jobs/admission.ts";
 import { asRecord } from "../json.ts";
 import { repoKey } from "../repositories.ts";
-import { isAdmissionPlan, planWebhook } from "../webhooks/plan.ts";
+import { planWebhook } from "../webhooks/plan.ts";
 import { json, type RepoNamespace } from "./http.ts";
 
 export interface WebhookEnv<Id = unknown> {
