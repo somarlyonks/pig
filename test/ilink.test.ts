@@ -866,7 +866,49 @@ test("AES-128-ECB media crypto and signed R2 edge media routes work end-to-end",
 		detectMediaFormat(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]), "image", null),
 		{ contentType: "image/jpeg", ext: "jpg" },
 	);
+	assert.deepEqual(
+		detectMediaFormat(Uint8Array.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]), "file", null),
+		{ contentType: "image/gif", ext: "gif" },
+	);
+	assert.deepEqual(
+		detectMediaFormat(
+			Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]),
+			"file",
+			null,
+		),
+		{ contentType: "image/webp", ext: "webp" },
+	);
+	assert.deepEqual(
+		detectMediaFormat(Uint8Array.from([0x25, 0x50, 0x44, 0x46, 0x2d]), "file", null),
+		{ contentType: "application/pdf", ext: "pdf" },
+	);
+	assert.deepEqual(detectMediaFormat(Uint8Array.from([0x01, 0x02]), "image", null), {
+		contentType: "image/jpeg",
+		ext: "jpg",
+	});
+	assert.deepEqual(detectMediaFormat(Uint8Array.from([0x01, 0x02]), "voice", null), {
+		contentType: "audio/silk",
+		ext: "silk",
+	});
+	assert.deepEqual(detectMediaFormat(Uint8Array.from([0x01, 0x02]), "video", null), {
+		contentType: "video/mp4",
+		ext: "mp4",
+	});
+	assert.deepEqual(detectMediaFormat(Uint8Array.from([0x01, 0x02]), "file", "report.TAR_GZ!!123456"), {
+		contentType: "application/octet-stream",
+		ext: "targz123456",
+	});
+	assert.deepEqual(detectMediaFormat(Uint8Array.from([0x01, 0x02]), "file", "archive.ABCDEFGHIJKLMN"), {
+		contentType: "application/octet-stream",
+		ext: "abcdefghijkl",
+	});
+	assert.deepEqual(detectMediaFormat(Uint8Array.from([0x01, 0x02]), "file", ".env"), {
+		contentType: "application/octet-stream",
+		ext: "bin",
+	});
 	assert.match(randomMediaKey(0, "png"), /^[0-9a-f]{32}-0\.png$/);
+	assert.match(randomMediaKey(1, "../PNG!@#"), /^[0-9a-f]{32}-1\.PNG$/);
+	assert.match(randomMediaKey(2, "!!!"), /^[0-9a-f]{32}-2\.bin$/);
 
 	const objects = new Map<string, { body: ArrayBuffer; contentType: string }>();
 	const mediaStore: IlinkMediaStore = {
@@ -3434,6 +3476,105 @@ test("downloadAndDecryptMedia enforces maxBytes via Content-Length and bounded s
 		},
 	);
 	assert.deepEqual(decrypted, plaintext);
+});
+
+test("downloadAndDecryptMedia enforces redirect limits, trusted hosts, and caller abort propagation", async () => {
+	const descriptor = {
+		kind: "image",
+		encryptQueryParam: "abc",
+		fullUrl: null,
+		aesKey: null,
+		fileName: null,
+		contentType: "image/jpeg",
+	};
+
+	// Trusted redirect chain up to the 3-hop limit succeeds.
+	let hopCount = 0;
+	const okPayload = await downloadAndDecryptMedia(descriptor, {
+		fetch: async () => {
+			hopCount += 1;
+			if (hopCount <= 3) {
+				return new Response(null, {
+					status: 302,
+					headers: { location: `https://mmbiz.qpic.cn/hop-${hopCount}` },
+				});
+			}
+			return new Response(Buffer.from("final-bytes"), { status: 200 });
+		},
+	});
+	assert.equal(hopCount, 4);
+	assert.deepEqual(okPayload, Buffer.from("final-bytes"));
+
+	// Exceeding the 3-hop redirect limit rejects.
+	await assert.rejects(
+		() =>
+			downloadAndDecryptMedia(descriptor, {
+				fetch: async () =>
+					new Response(null, {
+						status: 302,
+						headers: { location: "https://mmbiz.qpic.cn/loop" },
+					}),
+			}),
+		/redirected too many times/,
+	);
+
+	// Trusted hop redirecting to an untrusted host rejects before fetching the untrusted target.
+	const requestedUrls: string[] = [];
+	await assert.rejects(
+		() =>
+			downloadAndDecryptMedia(descriptor, {
+				fetch: async (input) => {
+					requestedUrls.push(String(input));
+					return new Response(null, {
+						status: 302,
+						headers: { location: "https://evil.example.com/payload" },
+					});
+				},
+			}),
+		/Untrusted iLink CDN media URL/,
+	);
+	assert.equal(requestedUrls.length, 1);
+
+	// Caller AbortSignal propagates into fetch and rejects with the caller's abort reason.
+	const callerAbort = new AbortController();
+	let observedAbortReason: unknown;
+	const inFlight = downloadAndDecryptMedia(descriptor, {
+		signal: callerAbort.signal,
+		fetch: async (_input, init) =>
+			await new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener("abort", () => {
+					observedAbortReason = init.signal?.reason;
+					reject(init.signal?.reason ?? new Error("aborted"));
+				});
+			}),
+	});
+	const cancelReason = new Error("caller-cancelled");
+	callerAbort.abort(cancelReason);
+	await assert.rejects(() => inFlight, /caller-cancelled/);
+	assert.equal(observedAbortReason, cancelReason);
+
+	// Combining caller signal with local bodyAbort still aborts oversized streams.
+	const liveCaller = new AbortController();
+	let oversizedAborted = false;
+	await assert.rejects(
+		() =>
+			downloadAndDecryptMedia(descriptor, {
+				signal: liveCaller.signal,
+				maxBytes: 16,
+				fetch: async (_input, init) => {
+					init?.signal?.addEventListener("abort", () => {
+						oversizedAborted = true;
+					});
+					return new Response(new Uint8Array(32), {
+						status: 200,
+						headers: { "content-length": "32" },
+					});
+				},
+			}),
+		/exceeds maximum size/,
+	);
+	assert.equal(oversizedAborted, true);
+	assert.equal(liveCaller.signal.aborted, false);
 });
 
 test("src/ilink/ has zero import cycles and src/ilink/relay/ never pulls durable runtime modules", () => {
