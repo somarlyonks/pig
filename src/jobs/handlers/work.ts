@@ -9,6 +9,7 @@ import { checkpointFrom, type WorkCheckpoint } from "./work/checkpoint.ts";
 import {
 	assertPullRequestStillAtHead,
 	fetchIssueContext,
+	fetchIssueContextFromResolved,
 	fetchPullRequestContext,
 	publishWorkPullRequest,
 	resolveAnchor,
@@ -151,7 +152,13 @@ async function fetchWorkPreflight(
 				? await fetchPullRequestContext(context, anchor.number, {
 						allowFork: target === "patch",
 					})
-				: await fetchIssueContext(context, anchor.number);
+				: anchor.issue
+					? await fetchIssueContextFromResolved(
+							context,
+							anchor.issue,
+							Boolean(anchor.newlyCreated),
+						)
+					: await fetchIssueContext(context, anchor.number);
 		return { anchor, source };
 	});
 	const authorPromise = settleCall(() => resolveBotCommitAuthor(context));

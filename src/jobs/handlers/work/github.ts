@@ -1,4 +1,5 @@
 import { errorMessage } from "../../../error-text.ts";
+import type { GitHubIssue, GitHubIssueComment } from "../../../github/types.ts";
 import type { CodingJobContext } from "../../context.ts";
 import { PermanentJobError, TransientJobError } from "../../errors.ts";
 import type { WorkJobRequest, WorkTarget } from "../../types.ts";
@@ -20,6 +21,8 @@ export interface ResolvedAnchor {
 	type: "issue" | "pull_request";
 	number: number;
 	title: string | null;
+	issue?: GitHubIssue;
+	newlyCreated?: boolean;
 }
 
 export interface PublishResult {
@@ -89,26 +92,23 @@ function anchorMarker(jobId: string): string {
 	return `<!-- pig-anchor-${jobId} -->`;
 }
 
-export async function fetchIssueContext(
-	context: CodingJobContext,
-	number: number,
-): Promise<WorkSourceContext> {
-	const { owner, name: repo, defaultBranch } = context.repoInfo;
-	const issuePromise = settleCall(() =>
-		context.octokit.issues.get({ owner, repo, issue_number: number }),
-	);
-	const commentsPromise = settleCall(() =>
-		context.octokit.issues.listComments({ owner, repo, issue_number: number, per_page: 50 }),
-	);
-	const { data: issue } = await unwrapSettled(issuePromise);
+function assertIssueOpen(issue: GitHubIssue): void {
 	if (issue.pull_request) {
 		throw new PermanentJobError("This comment is on a pull request, not an issue.");
 	}
 	if (issue.state !== "open") {
 		throw new PermanentJobError("This issue is closed.");
 	}
-	const { data: comments } = await unwrapSettled(commentsPromise);
+}
 
+function buildIssueContext(
+	context: CodingJobContext,
+	issue: GitHubIssue,
+	comments: GitHubIssueComment[],
+	number = issue.number,
+): WorkSourceContext {
+	assertIssueOpen(issue);
+	const { defaultBranch } = context.repoInfo;
 	return {
 		sourceType: "issue",
 		number,
@@ -121,6 +121,42 @@ export async function fetchIssueContext(
 		reviewThread: "",
 		branch: "",
 	};
+}
+
+export async function fetchIssueContext(
+	context: CodingJobContext,
+	number: number,
+): Promise<WorkSourceContext> {
+	const { owner, name: repo } = context.repoInfo;
+	const issuePromise = settleCall(() =>
+		context.octokit.issues.get({ owner, repo, issue_number: number }),
+	);
+	const commentsPromise = settleCall(() =>
+		context.octokit.issues.listComments({ owner, repo, issue_number: number, per_page: 50 }),
+	);
+	const { data: issue } = await unwrapSettled(issuePromise);
+	assertIssueOpen(issue);
+	const { data: comments } = await unwrapSettled(commentsPromise);
+	return buildIssueContext(context, issue, comments, number);
+}
+
+export async function fetchIssueContextFromResolved(
+	context: CodingJobContext,
+	issue: GitHubIssue,
+	newlyCreated: boolean,
+): Promise<WorkSourceContext> {
+	if (newlyCreated) {
+		return buildIssueContext(context, issue, []);
+	}
+	assertIssueOpen(issue);
+	const { owner, name: repo } = context.repoInfo;
+	const { data: comments } = await context.octokit.issues.listComments({
+		owner,
+		repo,
+		issue_number: issue.number,
+		per_page: 50,
+	});
+	return buildIssueContext(context, issue, comments);
 }
 
 export async function fetchPullRequestContext(
@@ -234,7 +270,10 @@ export async function publishWorkPullRequest(options: {
 	return { prUrl: created.html_url, prNumber: created.number };
 }
 
-async function findAnchorIssue(context: CodingJobContext, marker: string): Promise<number | null> {
+async function findAnchorIssue(
+	context: CodingJobContext,
+	marker: string,
+): Promise<GitHubIssue | null> {
 	const { owner, name } = context.repoInfo;
 	const { data } = await context.octokit.issues.listForRepo({
 		owner,
@@ -249,30 +288,38 @@ async function findAnchorIssue(context: CodingJobContext, marker: string): Promi
 	const match = data.find(
 		(issue) => typeof issue.body === "string" && issue.body.includes(marker),
 	);
-	return match?.number ?? null;
+	return match ?? null;
 }
 
 async function createAnchorIssue(
 	context: CodingJobContext,
 	request: WorkJobRequest,
 	marker: string,
-): Promise<number> {
+): Promise<GitHubIssue> {
 	const title =
 		truncateText(request.source.title, 200).replace(/\s+/g, " ").trim() ||
 		DEFAULT_ANCHOR_TITLE;
+	const body = [
+		request.instructions,
+		"",
+		`_Requested by @${request.actor} through the PiG console._`,
+		marker,
+	].join("\n");
 	const { owner, name } = context.repoInfo;
 	const { data } = await context.octokit.issues.create({
 		owner,
 		repo: name,
 		title,
-		body: [
-			request.instructions,
-			"",
-			`_Requested by @${request.actor} through the PiG console._`,
-			marker,
-		].join("\n"),
+		body,
 	});
-	return data.number;
+	return {
+		number: data.number,
+		title: data.title ?? title,
+		body: data.body ?? body,
+		state: "open",
+		...(data.html_url ? { html_url: data.html_url } : {}),
+		user: { login: `${context.appSlug}[bot]` },
+	};
 }
 
 export async function resolveAnchor(
@@ -290,13 +337,20 @@ export async function resolveAnchor(
 	}
 	const marker = anchorMarker(context.job.id);
 	const found = await findAnchorIssue(context, marker);
-	const number = found ?? (await createAnchorIssue(context, request, marker));
-	if (found === null) {
-		await context.addEvent("info", `Created anchor issue #${number}`);
+	const newlyCreated = found === null;
+	const issue = found ?? (await createAnchorIssue(context, request, marker));
+	if (newlyCreated) {
+		await context.addEvent("info", `Created anchor issue #${issue.number}`);
 	}
-	await context.setCheckpoint({ anchorNumber: number });
-	context.setProgressAnchor(number);
-	return { type: "issue", number, title: source.title };
+	await context.setCheckpoint({ anchorNumber: issue.number });
+	context.setProgressAnchor(issue.number);
+	return {
+		type: "issue",
+		number: issue.number,
+		title: source.title,
+		issue,
+		newlyCreated,
+	};
 }
 
 /**
