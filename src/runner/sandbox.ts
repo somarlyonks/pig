@@ -1,8 +1,9 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import type { Logger } from "../logger.ts";
 import type { SecretMasker } from "../secrets.ts";
+import { runSpawnStream } from "../spawn-stream.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -312,7 +313,7 @@ export class AppleContainerSandboxProvider implements BriefSandboxProvider {
 	}
 }
 
-function runInContainer(params: {
+async function runInContainer(params: {
 	bin: string;
 	containerName: string;
 	command: string;
@@ -326,117 +327,73 @@ function runInContainer(params: {
 			: DEFAULT_EXEC_TIMEOUT_MS;
 	const timeoutMs = Math.max(1_000, Math.min(MAX_EXEC_TIMEOUT_MS, rawTimeout));
 	const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1_000));
-	return new Promise((resolvePromise, rejectPromise) => {
-		// Enforce the timeout inside the microVM so runaway processes are killed
-		// inside the guest instead of outliving the host-side `container exec` client.
-		const child = spawn(
-			params.bin,
-			[
-				"exec",
-				"-w",
-				"/work",
-				params.containerName,
-				"timeout",
-				"-k",
-				"5",
-				String(timeoutSec),
-				"/bin/bash",
-				"-lc",
-				params.command,
-			],
-			{ stdio: ["ignore", "pipe", "pipe"] },
-		);
 
-		const chunks: Buffer[] = [];
-		let totalBytes = 0;
-		let truncated = false;
-		let timedOut = false;
-		let aborted = false;
+	const chunks: Buffer[] = [];
+	let totalBytes = 0;
+	let truncated = false;
 
-		const append = (chunk: Buffer) => {
-			if (totalBytes >= MAX_EXEC_OUTPUT_BYTES) {
-				truncated = true;
-				return;
-			}
-			const remaining = MAX_EXEC_OUTPUT_BYTES - totalBytes;
-			if (chunk.length > remaining) {
-				chunks.push(chunk.subarray(0, remaining));
-				totalBytes += remaining;
-				truncated = true;
-			} else {
-				chunks.push(chunk);
-				totalBytes += chunk.length;
-			}
-		};
-
-		child.stdout.on("data", append);
-		child.stderr.on("data", append);
-
-		const killChild = () => {
-			try {
-				child.kill("SIGTERM");
-			} catch {
-				// ignore
-			}
-			setTimeout(() => {
-				try {
-					child.kill("SIGKILL");
-				} catch {
-					// ignore
-				}
-			}, 2_000).unref();
-		};
-
-		const timer = setTimeout(() => {
-			timedOut = true;
-			killChild();
-		}, timeoutMs + 5_000);
-		timer.unref();
-
-		const onAbort = () => {
-			aborted = true;
-			killChild();
-		};
-		if (params.signal) {
-			if (params.signal.aborted) {
-				onAbort();
-			} else {
-				params.signal.addEventListener("abort", onAbort, { once: true });
-			}
+	const append = (chunk: Buffer): void => {
+		if (totalBytes >= MAX_EXEC_OUTPUT_BYTES) {
+			truncated = true;
+			return;
 		}
+		const remaining = MAX_EXEC_OUTPUT_BYTES - totalBytes;
+		if (chunk.length > remaining) {
+			chunks.push(chunk.subarray(0, remaining));
+			totalBytes += remaining;
+			truncated = true;
+		} else {
+			chunks.push(chunk);
+			totalBytes += chunk.length;
+		}
+	};
 
-		const cleanup = () => {
-			clearTimeout(timer);
-			if (params.signal) {
-				params.signal.removeEventListener("abort", onAbort);
-			}
-		};
-
-		child.on("error", (error) => {
-			cleanup();
-			rejectPromise(error);
-		});
-
-		child.on("close", (code, signalName) => {
-			cleanup();
-			let output = Buffer.concat(chunks).toString("utf8");
-			if (params.secrets) {
-				output = params.secrets.mask(output);
-			}
-			if (timedOut) {
-				output = `${output}${output ? "\n" : ""}[command timed out after ${Math.round(timeoutMs / 1000)}s]`;
-			} else if (aborted) {
-				output = `${output}${output ? "\n" : ""}[command cancelled]`;
-			} else if (signalName && code === null) {
-				output = `${output}${output ? "\n" : ""}[terminated by ${signalName}]`;
-			}
-			resolvePromise({
-				output,
-				exitCode: timedOut ? 124 : aborted ? 130 : (code ?? 1),
-				truncated,
-			});
-		});
+	// Enforce the timeout inside the microVM so runaway processes are killed
+	// inside the guest instead of outliving the host-side `container exec` client.
+	const res = await runSpawnStream({
+		command: params.bin,
+		args: [
+			"exec",
+			"-w",
+			"/work",
+			params.containerName,
+			"timeout",
+			"-k",
+			"5",
+			String(timeoutSec),
+			"/bin/bash",
+			"-lc",
+			params.command,
+		],
+		timeoutMs: timeoutMs + 5_000,
+		sigkillGraceMs: 2_000,
+		maxStderrBytes: 0,
+		signal: params.signal,
+		onStdoutChunk: append,
+		onStderrChunk: append,
 	});
+
+	if (res.spawnError) {
+		throw res.spawnError;
+	}
+
+	let output = Buffer.concat(chunks, totalBytes).toString("utf8");
+	if (params.secrets) {
+		output = params.secrets.mask(output);
+	}
+	if (res.timedOut) {
+		output = `${output}${output ? "\n" : ""}[command timed out after ${Math.round(timeoutMs / 1000)}s]`;
+	} else if (res.aborted) {
+		output = `${output}${output ? "\n" : ""}[command cancelled]`;
+	} else if (res.signal && res.code === null) {
+		output = `${output}${output ? "\n" : ""}[terminated by ${res.signal}]`;
+	}
+
+	return {
+		output,
+		exitCode: res.timedOut ? 124 : res.aborted ? 130 : (res.code ?? 1),
+		truncated,
+	};
 }
 
 function parseOptionalPositiveInt(raw: string | undefined): number | undefined {

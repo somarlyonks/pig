@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isCleanStreamExit, runSpawnDelimitedStream } from "../src/spawn-stream.ts";
+import { isCleanStreamExit, runSpawnDelimitedStream, runSpawnStream } from "../src/spawn-stream.ts";
 
 function runNodeScript(
 	script: string,
@@ -118,4 +118,134 @@ test("runSpawnDelimitedStream does not flush trailing incomplete record on non-z
 	assert.equal(res.code, 1);
 	assert.equal(isCleanStreamExit(res), false);
 	assert.deepEqual(records, ["complete"]);
+});
+
+test("runSpawnStream streams stderr via onStderrChunk in arrival order with optional cwd/env", async () => {
+	const received: string[] = [];
+	const script = `
+		process.stdout.write("out-1\\n");
+		setTimeout(() => {
+			process.stderr.write("err-2\\n");
+			setTimeout(() => {
+				process.stdout.write("out-3\\n");
+				setTimeout(() => {
+					process.stderr.write("err-4\\n");
+				}, 25);
+			}, 25);
+		}, 25);
+	`;
+	const res = await runSpawnStream({
+		command: process.execPath,
+		args: ["-e", script],
+		timeoutMs: 5_000,
+		maxStderrBytes: 0,
+		sigkillGraceMs: 500,
+		onStdoutChunk: (chunk) => received.push(chunk.toString("utf8")),
+		onStderrChunk: (chunk) => received.push(chunk.toString("utf8")),
+	});
+
+	assert.equal(isCleanStreamExit(res), true);
+	assert.equal(res.stderr, "");
+	assert.equal(received.join(""), "out-1\nerr-2\nout-3\nerr-4\n");
+});
+
+test("runSpawnStream honors early stop and captures callback errors from onStderrChunk", async () => {
+	const seen: string[] = [];
+	const stopRes = await runSpawnStream({
+		command: process.execPath,
+		args: [
+			"-e",
+			`
+				process.stderr.on("error", () => process.exit(0));
+				process.stderr.write("first");
+				setTimeout(() => {
+					process.stderr.write("second");
+				}, 500);
+				setTimeout(() => {}, 5000);
+			`,
+		],
+		timeoutMs: 5_000,
+		maxStderrBytes: 4 * 1024,
+		sigkillGraceMs: 500,
+		onStdoutChunk: () => {},
+		onStderrChunk: (chunk, stop) => {
+			seen.push(chunk.toString("utf8"));
+			stop();
+		},
+	});
+
+	assert.equal(stopRes.stoppedEarly, true);
+	assert.equal(stopRes.hasCallbackError, false);
+	assert.equal(stopRes.stderr, "");
+	assert.deepEqual(seen, ["first"]);
+
+	const boom = new Error("stderr callback failed");
+	const errRes = await runSpawnStream({
+		command: process.execPath,
+		args: ["-e", `process.stderr.write("trigger"); setTimeout(() => {}, 5000);`],
+		timeoutMs: 5_000,
+		maxStderrBytes: 4 * 1024,
+		sigkillGraceMs: 500,
+		onStdoutChunk: () => {},
+		onStderrChunk: () => {
+			throw boom;
+		},
+	});
+
+	assert.equal(errRes.stoppedEarly, true);
+	assert.equal(errRes.hasCallbackError, true);
+	assert.equal(errRes.callbackError, boom);
+});
+
+test("runSpawnStream terminates immediately on a pre-aborted AbortSignal", async () => {
+	const controller = new AbortController();
+	controller.abort();
+	const received: string[] = [];
+	const startedAt = Date.now();
+	const res = await runSpawnStream({
+		command: process.execPath,
+		args: ["-e", `setTimeout(() => { process.stdout.write("late"); }, 10000);`],
+		signal: controller.signal,
+		timeoutMs: 10_000,
+		maxStderrBytes: 1024,
+		sigkillGraceMs: 500,
+		onStdoutChunk: (chunk) => received.push(chunk.toString("utf8")),
+		onStderrChunk: (chunk) => received.push(chunk.toString("utf8")),
+	});
+
+	assert.equal(res.aborted, true);
+	assert.equal(res.timedOut, false);
+	assert.equal(res.spawnError, null);
+	assert.deepEqual(received, []);
+	assert.ok(Date.now() - startedAt < 3_000);
+});
+
+test("runSpawnStream clears SIGKILL fallback timer once child exits after SIGTERM", async () => {
+	const controller = new AbortController();
+	const startedAt = Date.now();
+	const res = await runSpawnStream({
+		command: process.execPath,
+		args: [
+			"-e",
+			`
+				process.on("SIGTERM", () => process.exit(0));
+				process.stdout.write("ready");
+				setTimeout(() => {}, 10000);
+			`,
+		],
+		signal: controller.signal,
+		timeoutMs: 60_000,
+		maxStderrBytes: 1024,
+		sigkillGraceMs: 60_000,
+		onStdoutChunk: (chunk) => {
+			if (chunk.toString("utf8").includes("ready")) {
+				controller.abort();
+			}
+		},
+	});
+
+	assert.equal(res.aborted, true);
+	assert.equal(res.timedOut, false);
+	assert.equal(res.code, 0);
+	assert.ok(Date.now() - startedAt < 3_000);
 });
