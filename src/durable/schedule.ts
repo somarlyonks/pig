@@ -29,16 +29,16 @@ export interface JobSchedulePolicy {
 	maxConcurrentWork?: number | undefined;
 }
 
+function resolvePositiveIntLimit(value: number | undefined, fallback: number): number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : fallback;
+}
+
 export function resolveMaxConcurrentReviews(value: number | undefined): number {
-	return typeof value === "number" && Number.isInteger(value) && value >= 1
-		? value
-		: DEFAULT_MAX_CONCURRENT_REVIEWS;
+	return resolvePositiveIntLimit(value, DEFAULT_MAX_CONCURRENT_REVIEWS);
 }
 
 export function resolveMaxConcurrentWork(value: number | undefined): number {
-	return typeof value === "number" && Number.isInteger(value) && value >= 1
-		? value
-		: DEFAULT_MAX_CONCURRENT_WORK;
+	return resolvePositiveIntLimit(value, DEFAULT_MAX_CONCURRENT_WORK);
 }
 
 export function workLaneForRequest(
@@ -90,18 +90,16 @@ function ensureLanes(doc: RepoDocValue): Record<string, number> {
 	return doc.lanes;
 }
 
-function ensureActiveSlots(doc: RepoDocValue): Record<string, number[]> {
-	if (!doc.activeSlots || typeof doc.activeSlots !== "object") {
-		doc.activeSlots = {};
-	}
-	return doc.activeSlots;
-}
+type PoolListField = "activeSlots" | "poolWaiters";
 
-function ensurePoolWaiters(doc: RepoDocValue): Record<string, number[]> {
-	if (!doc.poolWaiters || typeof doc.poolWaiters !== "object") {
-		doc.poolWaiters = {};
+function ensurePoolMap(doc: RepoDocValue, field: PoolListField): Record<string, number[]> {
+	const existing = doc[field];
+	if (!existing || typeof existing !== "object") {
+		const map: Record<string, number[]> = {};
+		doc[field] = map;
+		return map;
 	}
-	return doc.poolWaiters;
+	return existing;
 }
 
 function isConcurrencyPool(pool: string): pool is ConcurrencyPool {
@@ -151,11 +149,6 @@ export function setLaneTails(
 	}
 }
 
-export function getPoolSlots(doc: RepoDocValue, pool: ConcurrencyPool): number[] {
-	const slots = (doc.activeSlots as Record<string, number[]> | undefined)?.[pool];
-	return Array.isArray(slots) ? slots.filter((id) => typeof id === "number") : [];
-}
-
 function arraysEqual(a: readonly unknown[], b: readonly number[]): boolean {
 	if (a.length !== b.length) return false;
 	for (let i = 0; i < a.length; i++) {
@@ -164,26 +157,43 @@ function arraysEqual(a: readonly unknown[], b: readonly number[]): boolean {
 	return true;
 }
 
-export function setPoolSlots(
+function getPoolList(doc: RepoDocValue, field: PoolListField, pool: ConcurrencyPool): number[] {
+	const list = (doc[field] as Record<string, number[]> | undefined)?.[pool];
+	return Array.isArray(list) ? list.filter((id) => typeof id === "number") : [];
+}
+
+function setPoolList(
 	doc: RepoDocValue,
+	field: PoolListField,
 	pool: ConcurrencyPool,
 	taskIds: number[],
 ): void {
-	const currentRaw = (doc.activeSlots as Record<string, number[]> | undefined)?.[pool];
+	const currentRaw = (doc[field] as Record<string, number[]> | undefined)?.[pool];
 	if (taskIds.length === 0) {
 		if (currentRaw === undefined) return;
-		delete ensureActiveSlots(doc)[pool];
+		delete ensurePoolMap(doc, field)[pool];
 		return;
 	}
 	if (Array.isArray(currentRaw) && arraysEqual(currentRaw, taskIds)) {
 		return;
 	}
-	ensureActiveSlots(doc)[pool] = taskIds;
+	ensurePoolMap(doc, field)[pool] = taskIds;
+}
+
+export function getPoolSlots(doc: RepoDocValue, pool: ConcurrencyPool): number[] {
+	return getPoolList(doc, "activeSlots", pool);
+}
+
+export function setPoolSlots(
+	doc: RepoDocValue,
+	pool: ConcurrencyPool,
+	taskIds: number[],
+): void {
+	setPoolList(doc, "activeSlots", pool, taskIds);
 }
 
 export function getPoolWaiters(doc: RepoDocValue, pool: ConcurrencyPool): number[] {
-	const waiters = (doc.poolWaiters as Record<string, number[]> | undefined)?.[pool];
-	return Array.isArray(waiters) ? waiters.filter((id) => typeof id === "number") : [];
+	return getPoolList(doc, "poolWaiters", pool);
 }
 
 export function setPoolWaiters(
@@ -191,16 +201,7 @@ export function setPoolWaiters(
 	pool: ConcurrencyPool,
 	taskIds: number[],
 ): void {
-	const currentRaw = (doc.poolWaiters as Record<string, number[]> | undefined)?.[pool];
-	if (taskIds.length === 0) {
-		if (currentRaw === undefined) return;
-		delete ensurePoolWaiters(doc)[pool];
-		return;
-	}
-	if (Array.isArray(currentRaw) && arraysEqual(currentRaw, taskIds)) {
-		return;
-	}
-	ensurePoolWaiters(doc)[pool] = taskIds;
+	setPoolList(doc, "poolWaiters", pool, taskIds);
 }
 
 export function enqueuePoolWaiter(
@@ -232,35 +233,36 @@ export function removePoolWaiter(
 	}
 }
 
+function pruneTaskFromPoolMap(
+	poolMap: Record<string, number[]> | undefined,
+	taskId: number,
+): ConcurrencyPool[] {
+	if (!poolMap || typeof poolMap !== "object") return [];
+	const prunedPools: ConcurrencyPool[] = [];
+	for (const pool of Object.keys(poolMap)) {
+		const current = poolMap[pool];
+		if (!Array.isArray(current)) continue;
+		const next = current.filter((id) => id !== taskId);
+		if (next.length !== current.length) {
+			if (isConcurrencyPool(pool)) {
+				prunedPools.push(pool);
+			}
+			if (next.length === 0) delete poolMap[pool];
+			else poolMap[pool] = next;
+		}
+	}
+	return prunedPools;
+}
+
 export function releaseTaskScheduling(doc: RepoDocValue, taskId: number): ConcurrencyPool[] {
-	const releasedPools: ConcurrencyPool[] = [];
-	const activeSlots = doc.activeSlots as Record<string, number[]> | undefined;
-	if (activeSlots && typeof activeSlots === "object") {
-		for (const pool of Object.keys(activeSlots)) {
-			const current = activeSlots[pool];
-			if (!Array.isArray(current)) continue;
-			const next = current.filter((id) => id !== taskId);
-			if (next.length !== current.length) {
-				if (isConcurrencyPool(pool)) {
-					releasedPools.push(pool);
-				}
-				if (next.length === 0) delete activeSlots[pool];
-				else activeSlots[pool] = next;
-			}
-		}
-	}
-	const poolWaiters = doc.poolWaiters as Record<string, number[]> | undefined;
-	if (poolWaiters && typeof poolWaiters === "object") {
-		for (const pool of Object.keys(poolWaiters)) {
-			const current = poolWaiters[pool];
-			if (!Array.isArray(current)) continue;
-			const next = current.filter((id) => id !== taskId);
-			if (next.length !== current.length) {
-				if (next.length === 0) delete poolWaiters[pool];
-				else poolWaiters[pool] = next;
-			}
-		}
-	}
+	const releasedPools = pruneTaskFromPoolMap(
+		doc.activeSlots as Record<string, number[]> | undefined,
+		taskId,
+	);
+	pruneTaskFromPoolMap(
+		doc.poolWaiters as Record<string, number[]> | undefined,
+		taskId,
+	);
 	const lanes = doc.lanes as Record<string, number> | undefined;
 	if (lanes && typeof lanes === "object") {
 		for (const lane of Object.keys(lanes)) {

@@ -16,7 +16,14 @@ import {
 	patchBoundedIndex,
 	upsertBoundedIndex,
 } from "./summary-index.ts";
-import type { JobRuntime, JobTaskInput } from "./task-types.ts";
+import type { JobSchedulePolicy } from "./schedule.ts";
+import type {
+	JobRuntime,
+	JobTask,
+	JobTaskCheckpoint,
+	JobTaskInput,
+	JobTx,
+} from "./task-types.ts";
 
 export function jobKey(taskId: TaskId): string {
 	return String(taskId);
@@ -136,4 +143,65 @@ export async function backfillRepoJobIndex(
 		toRepoJobIndexEntry,
 		isTerminalJobStatus,
 	);
+}
+
+export interface SchedulingDeps {
+	config: JobSchedulePolicy;
+}
+
+export function fallbackIndexEntry(
+	task: JobTask,
+	doc: Pick<JobDocValue, "attempt" | "summary" | "error" | "resolvedIntent">,
+): RepoJobIndexEntry {
+	return {
+		id: jobKey(task.id),
+		kind: resolvedJobKind(task.input, doc.resolvedIntent),
+		origin: task.input.request.origin,
+		status: "queued",
+		attempts: doc.attempt > 0 ? doc.attempt : task.state.checkpoint.attempt,
+		maxAttempts: task.input.maxAttempts,
+		createdAt: task.input.createdAt,
+		summary: doc.summary ?? "",
+		error: doc.error ?? null,
+	};
+}
+
+export async function applyJobDocUpdate(params: {
+	tx: JobTx;
+	task: JobTask;
+	now: number;
+	doc?: JobDocValue;
+	mutate?: (doc: JobDocValue) => void;
+	touchUpdatedAt?: boolean;
+	index: RepoJobIndexPatch | ((doc: JobDocValue) => RepoJobIndexPatch);
+}): Promise<JobDocValue> {
+	const doc = params.doc ?? (await params.tx.doc(JobDoc, jobKey(params.task.id), null));
+	if (params.mutate) {
+		params.mutate(doc);
+		doc.updatedAt = params.now;
+	} else if (params.touchUpdatedAt) {
+		doc.updatedAt = params.now;
+	}
+	const patch = typeof params.index === "function" ? params.index(doc) : params.index;
+	await patchRepoJobIndex(params.tx, params.task.input.repo, params.task.id, patch, () =>
+		fallbackIndexEntry(params.task, doc),
+	);
+	return doc;
+}
+
+export function clearPredecessors(checkpoint: JobTaskCheckpoint): JobTaskCheckpoint {
+	return {
+		phase: checkpoint.phase,
+		previousTaskId: null,
+		attempt: checkpoint.attempt,
+		...(checkpoint.chained ? { chained: true } : {}),
+		...(checkpoint.poolWaitSeq !== undefined ? { poolWaitSeq: checkpoint.poolWaitSeq } : {}),
+	};
+}
+
+export function pendingPredecessors(checkpoint: JobTaskCheckpoint): number[] {
+	if (checkpoint.previousTaskIds && checkpoint.previousTaskIds.length > 0) {
+		return checkpoint.previousTaskIds;
+	}
+	return checkpoint.previousTaskId !== null ? [checkpoint.previousTaskId] : [];
 }
