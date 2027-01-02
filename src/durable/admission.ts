@@ -7,14 +7,10 @@ import {
 	planDispatch,
 	type DispatchPlanInput,
 } from "../dispatch/plan.ts";
+import type { AdmissionPlan } from "../jobs/admission.ts";
+import { actorIgnoreReason, isOwnBot, repoServed } from "../jobs/policy.ts";
 import { repoKey } from "../repositories.ts";
-import {
-	actorIgnoreReason,
-	isOwnBot,
-	planWebhook,
-	repoServed,
-	type AdmissionPlan,
-} from "../webhooks/plan.ts";
+import { planWebhook } from "../webhooks/plan.ts";
 import { CommandDoc, DeliveryDoc, JobDoc, RepoJobIndexDoc } from "./docs.ts";
 import { upsertRepoJobIndex } from "./job-docs.ts";
 import { attachRepoChain } from "./repo-chain.ts";

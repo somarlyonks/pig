@@ -1,3 +1,4 @@
+import type { AdmissionPlan } from "../jobs/admission.ts";
 import type {
 	JobKind,
 	JobRequest,
@@ -8,7 +9,6 @@ import type {
 	WorkTarget,
 } from "../jobs/types.ts";
 import { isRepositoryName, repoKey } from "../repositories.ts";
-import type { AdmissionPlan } from "../webhooks/plan.ts";
 
 export const MAX_DISPATCH_KEY_LENGTH = 200;
 const MAX_INSTRUCTIONS_LENGTH = 20_000;

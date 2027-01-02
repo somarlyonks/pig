@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isAdmissionPlan, planWebhook, type AdmissionPlan, type WebhookPlan } from "../src/webhooks/plan.ts";
+import { isAdmissionPlan, type AdmissionPlan } from "../src/jobs/admission.ts";
+import { planWebhook, type WebhookPlan } from "../src/webhooks/plan.ts";
 import type {
 	ControlJobRequest,
 	ReviewJobRequest,

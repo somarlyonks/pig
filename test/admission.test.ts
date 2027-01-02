@@ -22,7 +22,8 @@ import {
 	getJobDetail,
 	listJobsForRepo,
 } from "../src/durable/inspect.ts";
-import { planWebhook, type AdmissionPlan } from "../src/webhooks/plan.ts";
+import type { AdmissionPlan } from "../src/jobs/admission.ts";
+import { planWebhook } from "../src/webhooks/plan.ts";
 import type { JobTaskInput } from "../src/durable/job-task.ts";
 import type { Logger } from "../src/logger.ts";
 

@@ -12,7 +12,7 @@ import type { GitHubClients } from "../github/app.ts";
 import { RepoMetadataLoader } from "../github/repo.ts";
 import { RepoConfigLoader } from "../github/repo-config.ts";
 import type { Logger } from "../logger.ts";
-import type { AdmissionPlan } from "../webhooks/plan.ts";
+import type { AdmissionPlan } from "../jobs/admission.ts";
 import { dispatchCommand } from "../dispatch/admit.ts";
 import {
 	admissionNotice,
