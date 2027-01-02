@@ -9,11 +9,8 @@ import {
 	type RouteDefinition,
 	type SharedApiHost,
 } from "../http-router.ts";
-import {
-	ILINK_ROUTE_PREFIX,
-	ilinkDoRequest,
-	routeIlinkRequest,
-} from "../ilink/http.ts";
+import { ILINK_ROUTE_PREFIX, routeIlinkRequest } from "../ilink/http.ts";
+import { ilinkDoRequest } from "../ilink/wire.ts";
 import { isRepositoryName, repoKey } from "../repositories.ts";
 import { r2MediaStore } from "./do-host.ts";
 import type { CloudflareEnv } from "./env.ts";

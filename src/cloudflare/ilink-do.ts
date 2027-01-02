@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { dispatchRepository, type DispatchPlanInput } from "../dispatch/plan.ts";
 import type { IlinkGitHubBridge } from "../ilink/github-tools.ts";
-import { handleIlinkDoRequest } from "../ilink/http.ts";
+import { handleIlinkDoRequest } from "../ilink/do-http.ts";
 import { createIlinkRuntime, type IlinkRuntime } from "../ilink/runtime.ts";
 import { OutboundRelaySender, OutboxBridge, RelaySender } from "../ilink/sender.ts";
 import { repoKey } from "../repositories.ts";

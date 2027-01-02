@@ -36,7 +36,8 @@ import {
 	MAX_ILINK_TURN_INDEX_ENTRIES,
 	upsertIlinkTurnIndex,
 } from "../src/ilink/docs.ts";
-import { handleIlinkDoRequest, ilinkDoRequest } from "../src/ilink/http.ts";
+import { handleIlinkDoRequest } from "../src/ilink/do-http.ts";
+import { ilinkDoRequest } from "../src/ilink/wire.ts";
 import {
 	createIlinkRuntime,
 	type IlinkRuntime,
